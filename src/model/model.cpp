@@ -1,0 +1,454 @@
+#include "model.hpp"
+#include "backend/cuda/linear/dense.hpp"
+#include "backend/cuda/moe/gpu_moe.hpp"
+#include <algorithm>
+#include "ggml-cpu.h"
+#ifdef SLAVE_HAS_CUDA
+#include "ggml-cuda.h"
+#include <future>
+extern "C" { GGML_BACKEND_API void slave_cuda_prepare_prefill_blas(ggml_backend_t, int, int, int); }
+#endif
+#include <array>
+#include <charconv>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <limits>
+#include <cstdio>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
+namespace slave::native {
+size_t expert_pack_budget() {
+    uint64_t available = 0;
+#ifdef _WIN32
+    MEMORYSTATUSEX status{};
+    status.dwLength = sizeof(status);
+    if (GlobalMemoryStatusEx(&status))
+        available = status.ullAvailPhys;
+#else
+    std::ifstream mem("/proc/meminfo");
+    std::string line;
+    while (std::getline(mem, line)) {
+        if (!line.starts_with("MemAvailable:"))
+            continue;
+        unsigned long long kib = 0;
+        if (std::sscanf(line.c_str(), "MemAvailable: %llu", &kib) == 1)
+            available = kib * 1024;
+        break;
+    }
+    auto cap = [&](const char *limit, const char *used) {
+        uint64_t n = 0, u = 0;
+        if (std::ifstream(limit) >> n && std::ifstream(used) >> u && n < (uint64_t(1) << 60))
+            available = std::min<uint64_t>(available, n > u ? n - u : 0);
+    };
+    cap("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory.current");
+    cap("/sys/fs/cgroup/memory/memory.limit_in_bytes", "/sys/fs/cgroup/memory/memory.usage_in_bytes");
+#endif
+    return size_t(std::min<uint64_t>(available - available / 4, SIZE_MAX));
+}
+void discard_mapped_pages(const Tensor &tensor) {
+    const size_t bytes = ggml_nbytes(&tensor);
+#ifdef _WIN32
+    // An unlocked file view is removed from the working set but remains mapped.
+    VirtualUnlock(tensor.data, bytes);
+#else
+    const long page = sysconf(_SC_PAGESIZE);
+    if (page <= 0)
+        return;
+    const auto first = reinterpret_cast<uintptr_t>(tensor.data);
+    const auto begin = (first + page - 1) / page * page, end = (first + bytes) / page * page;
+    if (end > begin)
+        madvise(reinterpret_cast<void *>(begin), end - begin, MADV_DONTNEED);
+#endif
+}
+class Mapping {
+  public:
+    void *base = nullptr;
+    size_t size = 0;
+    explicit Mapping(const std::string &path) {
+        auto name = std::filesystem::path(std::u8string(path.begin(), path.end()));
+        auto n = std::filesystem::file_size(name);
+        if (n < 24 || n > std::numeric_limits<size_t>::max())
+            throw std::runtime_error("Invalid GGUF size");
+        size = size_t(n);
+#ifdef _WIN32
+        HANDLE f = CreateFileW(name.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                               FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (f != INVALID_HANDLE_VALUE) {
+            HANDLE view = CreateFileMappingW(f, nullptr, PAGE_READONLY, 0, 0, nullptr);
+            CloseHandle(f);
+            if (view) {
+                base = MapViewOfFile(view, FILE_MAP_READ, 0, 0, 0);
+                CloseHandle(view);
+            }
+        }
+#else
+        int fd = open(name.c_str(), O_RDONLY);
+        if (fd >= 0) {
+            base = mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0);
+            close(fd);
+            if (base == MAP_FAILED)
+                base = nullptr;
+        }
+#endif
+        if (!base)
+            throw std::runtime_error("Could not map " + path);
+    }
+    ~Mapping() {
+#ifdef _WIN32
+        UnmapViewOfFile(base);
+#else
+        munmap(base, size);
+#endif
+    }
+};
+Arena arena(size_t bytes) {
+    Arena a(ggml_init({bytes, nullptr, true}));
+    if (!a)
+        throw std::bad_alloc();
+    return a;
+}
+Devices::Devices(int threads, int layers) {
+    cpu.reset(ggml_backend_cpu_init());
+    if (!cpu)
+        throw std::runtime_error("Could not initialize CPU backend");
+    ggml_backend_cpu_set_n_threads(cpu.get(), threads);
+    if (layers != 0) {
+#ifdef SLAVE_HAS_CUDA
+        if (ggml_backend_cuda_get_device_count() > 0)
+            gpu.reset(ggml_backend_cuda_init(0));
+#endif
+        if (!gpu && layers > 0)
+            throw std::runtime_error("No visible CUDA backend");
+        if (gpu)
+            order.push_back(gpu.get());
+    }
+    order.push_back(cpu.get());
+}
+Part::~Part() = default;
+std::string shard_path(const std::string &first, int index, int count) {
+    if (count == 1)
+        return first;
+    if (count < 1 || count > 99999 || index < 1 || index > count)
+        throw std::runtime_error("Invalid GGUF shard count or index");
+    auto suffix = [count](int part) {
+        char text[32];
+        std::snprintf(text, sizeof text, "-%05d-of-%05d.gguf", part, count);
+        return std::string(text);
+    };
+    auto initial = suffix(1);
+    if (!first.ends_with(initial))
+        throw std::runtime_error("Open the first GGUF shard");
+    return first.substr(0, first.size() - initial.size()) + suffix(index);
+}
+Part::Part(const std::string &path) {
+    file = std::make_unique<Mapping>(path);
+    ggml_context *ctx = nullptr;
+    header.reset(gguf_init_from_file(path.c_str(), {true, &ctx}));
+    directory.reset(ctx);
+    if (!header || !directory)
+        throw std::runtime_error("Invalid GGUF tensor directory");
+}
+Weights::Weights(const std::string &path)
+    : Part(path), architecture(architecture_for(text("general.architecture"))), dimensions(*this) {
+    const int shards = number("split.count", 1);
+    if (shards < 1 || shards > 99999 || number("split.no", 0) != 0)
+        throw std::runtime_error("Open the first GGUF shard");
+    for (int i = 1; i < shards; ++i) {
+        auto part = std::make_unique<Part>(shard_path(path, i + 1, shards));
+        auto *h = part->header.get();
+        auto key = gguf_find_key(h, "split.no");
+        if (key < 0 || gguf_get_kv_type(h, key) != GGUF_TYPE_UINT16 || gguf_get_val_u16(h, key) != i)
+            throw std::runtime_error("Inconsistent GGUF shard numbering");
+        parts.push_back(std::move(part));
+    }
+}
+Weights::Weights(const std::string &path, Devices &dev, int gpu_layers, bool cpu_experts, bool draft)
+    : Weights(path) {
+    place_tensors(dev, gpu_layers, cpu_experts, draft);
+}
+void Weights::place_tensors(Devices &dev, int gpu_layers, bool cpu_experts, bool draft) {
+    const int layers = dimensions.blocks;
+    const int first = draft && !architecture.feature_draft() ? dimensions.target_blocks() : 0;
+    const int stored_layers = layers - first;
+    int64_t tensor_count = gguf_get_n_tensors(header.get());
+    for (const auto &part : parts) tensor_count += gguf_get_n_tensors(part->header.get());
+    if (stored_layers > tensor_count)
+        throw std::runtime_error("GGUF tensor directory cannot cover the declared layers");
+    if (gpu_layers < 0) gpu_layers = layers;
+    const bool group = dev.gpu && gpu_layers >= layers && !cpu_experts &&
+                       architecture.group_projections();
+#ifdef SLAVE_HAS_CUDA
+    std::future<void> blas;
+    if (group && !draft && architecture.graph == BlockGraph::Hybrid) {
+        auto *router = ggml_get_tensor(directory.get(), "blk.0.ffn_gate_inp.weight");
+        auto *alpha = ggml_get_tensor(directory.get(), "blk.0.ssm_alpha.weight");
+        if (router && alpha && router->type == GGML_TYPE_F32 && alpha->type == GGML_TYPE_F32 &&
+            ggml_is_matrix(router) && ggml_is_matrix(alpha) && router->ne[0] == dimensions.hidden &&
+            router->ne[1] == dimensions.experts && alpha->ne[0] == router->ne[0] &&
+            alpha->ne[1] > 0 && alpha->ne[1] <= INT32_MAX) {
+            try {
+                blas = std::async(std::launch::async, [backend = dev.fast(), router, alpha] {
+                    slave_cuda_prepare_prefill_blas(backend, int(router->ne[0]), int(alpha->ne[1]), int(router->ne[1]));
+                });
+            } catch (const std::system_error &) {
+                // The regular forward pass initializes the handle if threads are exhausted.
+            }
+        }
+    }
+#endif
+    if (group)
+        projection_views = arena((size_t(stored_layers) * 7 + 1) * ggml_tensor_overhead());
+    auto bind = [&](Part &part) {
+        auto &file = part.file;
+        auto &header = part.header;
+        auto &host = part.host;
+        auto &device_buffer = part.device_buffer;
+        if (!gguf_get_n_tensors(header.get()))
+            return;
+        host.reset(ggml_backend_cpu_buffer_from_ptr(file->base, file->size));
+        if (!host)
+            throw std::bad_alloc();
+        ggml_backend_buffer_set_usage(host.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        auto offset = gguf_get_data_offset(header.get());
+        const int main_layers = dimensions.target_blocks();
+        auto buft = ggml_backend_get_default_buffer_type(dev.fast());
+        const size_t alignment = ggml_backend_buft_get_alignment(buft);
+        struct Upload {
+            Tensor *tensor;
+            const char *data;
+            size_t offset;
+        };
+        std::vector<Upload> uploads;
+        size_t bytes = 0;
+        for (int64_t i = 0; i < gguf_get_n_tensors(header.get()); ++i) {
+            std::string name = gguf_get_tensor_name(header.get(), i);
+            auto *t = ggml_get_tensor(part.directory.get(), name.c_str());
+            if (!t || !by_name.emplace(name, t).second)
+                throw std::runtime_error("Duplicate or invalid tensor " + name);
+            auto rel = gguf_get_tensor_offset(header.get(), i);
+            if (offset > file->size || rel > file->size - offset ||
+                ggml_nbytes(t) > file->size - offset - rel)
+                throw std::runtime_error("Truncated tensor " + name);
+            auto *data = static_cast<char *>(file->base) + offset + rel;
+            int layer = layers;
+            std::string_view suffix;
+            if (name.starts_with("blk.")) {
+                auto [e, err] = std::from_chars(name.data() + 4, name.data() + name.size(), layer);
+                if (err != std::errc{} || e == name.data() + name.size() || *e != '.' || layer < 0 ||
+                    layer >= layers)
+                    throw std::runtime_error("Invalid layer tensor " + name);
+                suffix = std::string_view(e + 1, name.data() + name.size() - (e + 1));
+            }
+            bool gpu = dev.gpu && gpu_layers > 0 && layer >= layers - gpu_layers &&
+                       !(cpu_experts && architecture.routed && architecture.routed->contains(suffix));
+            if (name == "per_layer_token_embd.weight")
+                gpu = false;
+            if (draft && !architecture.feature_draft() && (layer < main_layers || layer == layers))
+                continue;
+            if (gpu) {
+                auto size = ggml_backend_buft_get_alloc_size(buft, t);
+                if (size > SIZE_MAX - bytes || SIZE_MAX - bytes - size < alignment)
+                    throw std::runtime_error("Weights exceed address space");
+                bytes = (bytes + alignment - 1) / alignment * alignment;
+                uploads.push_back({t, data, bytes});
+                bytes += size;
+            } else if (ggml_backend_tensor_alloc(host.get(), t, data) != GGML_STATUS_SUCCESS)
+                throw std::runtime_error("Could not bind " + name);
+        }
+        // Place projections that consume the same activation in consecutive device rows.
+        // Individual GGUF tensors and their original representations remain usable by prefill.
+        std::vector<std::pair<Tensor *, Tensor *>> aliases;
+        if (group) {
+            static constexpr std::array<std::array<const char *, 3>, 6> groups{{
+                {"attn_qkv.weight", "attn_gate.weight", nullptr},
+                {"attn_q.weight", "attn_k.weight", "attn_v.weight"},
+                {"ssm_alpha.weight", "ssm_beta.weight", nullptr},
+                {"ffn_gate_shexp.weight", "ffn_up_shexp.weight", nullptr},
+                {"ffn_gate.weight", "ffn_up.weight", nullptr},
+                {"ffn_gate_inp.weight", "ffn_gate_inp_shexp.weight", nullptr},
+            }};
+            std::unordered_map<const Tensor *, Upload *> location;
+            for (auto &up : uploads)
+                location.emplace(up.tensor, &up);
+            std::vector<Upload *> order;
+            for (int l = first; l < layers; ++l) {
+                const auto prefix = "blk." + std::to_string(l) + ".";
+                for (const auto &names : groups) {
+                    std::array<Upload *, 3> members{};
+                    int count = 0;
+                    int64_t rows = 0;
+                    for (const char *name : names) {
+                        if (!name) break;
+                        auto *m = find(prefix + name);
+                        if (!m || !location.contains(m) || !ggml_is_matrix(m) || !ggml_is_contiguous(m) ||
+                            (count && (m->type != members[0]->tensor->type || m->ne[0] != members[0]->tensor->ne[0])) ||
+                            ggml_nbytes(m) % alignment || ggml_backend_buft_get_alloc_size(buft, m) != ggml_nbytes(m)) {
+                            count = 0;
+                            break;
+                        }
+                        members[count++] = location.at(m);
+                        rows += m->ne[1];
+                    }
+                    if (count < 2) continue;
+                    auto *first = members[0]->tensor;
+                    auto *joint = ggml_new_tensor_2d(projection_views.get(), first->type, first->ne[0], rows);
+                    if (ggml_backend_buft_get_alloc_size(buft, joint) != ggml_nbytes(joint)) continue;
+                    ggml_format_name(joint, "%s.joined", first->name);
+                    aliases.emplace_back(joint, first);
+                    if (architecture.feature_draft() && count == 3 && std::string_view(names[0]) == "attn_q.weight") {
+                        auto *key = members[1]->tensor, *value = members[2]->tensor;
+                        auto *kv = ggml_new_tensor_2d(projection_views.get(), key->type, key->ne[0], key->ne[1] + value->ne[1]);
+                        if (ggml_backend_buft_get_alloc_size(buft, kv) == ggml_nbytes(kv)) {
+                            ggml_format_name(kv, "%s.kv", key->name);
+                            aliases.emplace_back(kv, key);
+                            kv_projections.emplace(key, ProjectionSlice{kv, 0});
+                            kv_projections.emplace(value, ProjectionSlice{kv, key->ne[1]});
+                        }
+                    }
+                    int64_t start = 0;
+                    for (int j = 0; j < count; ++j) {
+                        auto *m = members[j];
+                        projections.emplace(m->tensor, ProjectionSlice{joint, start});
+                        start += m->tensor->ne[1];
+                        order.push_back(m);
+                    }
+                }
+            }
+            for (auto &up : uploads)
+                if (!projections.contains(up.tensor)) order.push_back(&up);
+            bytes = 0;
+            for (auto *up : order) {
+                bytes = (bytes + alignment - 1) / alignment * alignment;
+                up->offset = bytes;
+                bytes += ggml_backend_buft_get_alloc_size(buft, up->tensor);
+            }
+        }
+        if (bytes) {
+            device_buffer.reset(ggml_backend_buft_alloc_buffer(buft, bytes));
+            if (!device_buffer)
+                throw std::runtime_error("Insufficient device memory for packed weights");
+            ggml_backend_buffer_set_usage(device_buffer.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+            auto *base = static_cast<char *>(ggml_backend_buffer_get_base(device_buffer.get()));
+            for (auto &entry : uploads) {
+                if (ggml_backend_tensor_alloc(device_buffer.get(), entry.tensor, base + entry.offset) !=
+                    GGML_STATUS_SUCCESS)
+                    throw std::runtime_error("Could not bind packed device weight");
+                ggml_backend_tensor_set(entry.tensor, entry.data, 0, ggml_nbytes(entry.tensor));
+            }
+            for (auto [joint, first] : aliases) {
+                if (ggml_backend_tensor_alloc(device_buffer.get(), joint, first->data) != GGML_STATUS_SUCCESS)
+                    throw std::runtime_error("Could not bind joined projections");
+            }
+        }
+    };
+    bind(*this);
+    for (auto &part : parts)
+        bind(*part);
+    if (!parts.empty() && size_t(number("split.tensors.count")) != by_name.size())
+        throw std::runtime_error("Incomplete sharded GGUF");
+#ifdef SLAVE_HAS_CUDA
+    if (blas.valid()) blas.get();
+    resident_backbone = dev.gpu && !cpu_experts && !draft && gpu_layers >= layers;
+    if (resident_backbone && architecture.graph == BlockGraph::Hybrid) {
+        canonical_q6 = supports_dense_q6();
+        gpu_moe = prepare_gpu_moe(*this, layers);
+    }
+#endif
+}
+Weights::~Weights() = default;
+std::string Weights::layer_name(int i, const char *tensor) {
+    return "blk." + std::to_string(i) + "." + tensor;
+}
+Tensor *Weights::find(const std::string &name) const {
+    auto it = by_name.find(name);
+    return it == by_name.end() ? nullptr : it->second;
+}
+Tensor *Weights::get(const std::string &name) const {
+    auto *t = find(name);
+    if (!t)
+        throw std::runtime_error("Missing tensor " + name);
+    return t;
+}
+int Weights::number(const std::string &k, int def) const {
+    auto *h = header.get();
+    auto i = gguf_find_key(h, k.c_str());
+    if (i < 0)
+        return def;
+    if (gguf_get_kv_type(h, i) == GGUF_TYPE_UINT16)
+        return int(gguf_get_val_u16(h, i));
+    if (gguf_get_kv_type(h, i) == GGUF_TYPE_INT32)
+        return gguf_get_val_i32(h, i);
+    if (gguf_get_kv_type(h, i) != GGUF_TYPE_UINT32 || gguf_get_val_u32(h, i) > uint32_t(INT32_MAX))
+        throw std::runtime_error("Invalid integer " + k);
+    return int(gguf_get_val_u32(h, i));
+}
+float Weights::real(const std::string &k, float def) const {
+    auto *h = header.get();
+    auto i = gguf_find_key(h, k.c_str());
+    if (i < 0)
+        return def;
+    if (gguf_get_kv_type(h, i) != GGUF_TYPE_FLOAT32)
+        throw std::runtime_error("Invalid float " + k);
+    return gguf_get_val_f32(h, i);
+}
+std::string Weights::text(const std::string &k) const {
+    auto *h = header.get();
+    auto i = gguf_find_key(h, k.c_str());
+    return i >= 0 && gguf_get_kv_type(h, i) == GGUF_TYPE_STRING ? gguf_get_val_str(h, i) : "";
+}
+std::vector<int> Weights::integers(const std::string &k) const {
+    auto *h = header.get();
+    auto i = gguf_find_key(h, k.c_str());
+    if (i < 0)
+        return {};
+    if (gguf_get_kv_type(h, i) != GGUF_TYPE_ARRAY)
+        throw std::runtime_error("Expected array " + k);
+    std::vector<int> v(gguf_get_arr_n(h, i));
+    auto p = gguf_get_arr_data(h, i);
+    for (size_t j = 0; j < v.size(); ++j)
+        switch (gguf_get_arr_type(h, i)) {
+        case GGUF_TYPE_UINT32:
+            v[j] = static_cast<const uint32_t *>(p)[j];
+            break;
+        case GGUF_TYPE_INT32:
+            v[j] = static_cast<const int32_t *>(p)[j];
+            break;
+        case GGUF_TYPE_UINT64:
+            if (static_cast<const uint64_t *>(p)[j] > INT32_MAX)
+                throw std::runtime_error("Array value too large");
+            v[j] = int(static_cast<const uint64_t *>(p)[j]);
+            break;
+        case GGUF_TYPE_BOOL:
+            v[j] = static_cast<const uint8_t *>(p)[j] != 0;
+            break;
+        default:
+            throw std::runtime_error("Invalid array " + k);
+        }
+    return v;
+}
+std::vector<uint64_t> Weights::longs(const std::string &k) const {
+    auto *h = header.get();
+    auto i = gguf_find_key(h, k.c_str());
+    if (i < 0 || gguf_get_kv_type(h, i) != GGUF_TYPE_ARRAY)
+        throw std::runtime_error("Missing array " + k);
+    if (gguf_get_arr_type(h, i) == GGUF_TYPE_UINT64 || gguf_get_arr_type(h, i) == GGUF_TYPE_INT64) {
+        std::vector<uint64_t> result(gguf_get_arr_n(h, i));
+        std::memcpy(result.data(), gguf_get_arr_data(h, i), result.size() * sizeof(uint64_t));
+        return result;
+    }
+    auto v = integers(k);
+    return {v.begin(), v.end()};
+}
+} // namespace slave::native

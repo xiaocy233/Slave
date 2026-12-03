@@ -1,0 +1,119 @@
+#pragma once
+#include "model/model.hpp"
+#include "offload/experts.hpp"
+#include <array>
+#include <map>
+#include <future>
+#include <span>
+
+namespace slave::native {
+struct LayerState {
+    Tensor *k = nullptr, *v = nullptr, *conv = nullptr, *recurrent = nullptr, *feature = nullptr;
+    Tensor *ple = nullptr, *index_keys = nullptr;
+};
+struct Memory {
+    Arena fast_arena, host_arena;
+    Buffer fast_buffer, host_buffer;
+    std::vector<LayerState> layers;
+    std::vector<int> token_history;
+    Tensor *final_hidden = nullptr, *pending = nullptr, *chain = nullptr;
+    int capacity, slots;
+    Memory(Devices &, const Weights &, const Shape &, int capacity, int snapshots, bool host_kv,
+           std::span<const int> capture, bool capture_final, const slave_callbacks &, bool is_draft);
+};
+enum class Pass { Prefill, Verify, Propose, ProposeScored, Inject, MtpSeed, MtpFirst, MtpNext, DraftVerify, WarmPrefill };
+struct DraftContext {
+    const Weights &model;
+    const Shape &shape;
+    Memory &memory;
+};
+class Plan {
+    Devices &devices;
+    const Weights &model, &target;
+    const Shape &s;
+    Memory &mem;
+    const Memory *source;
+    Experts *split;
+    Pass pass;
+    int n, window, max_nodes;
+    int independent_queries = -1;
+    Arena arena_;
+    ggml_context *c;
+    ggml_cgraph *graph;
+    Buffer transfer_buffer;
+    Schedule owned_schedule;
+    ggml_backend_sched_t sched;
+    std::vector<Tensor *> captured_features;
+    const std::vector<Tensor *> *direct_features = nullptr;
+    Tensor *control = nullptr, *draft_ids = nullptr, *active_rows = nullptr;
+    Plan(Plan &owner, const DraftContext &draft);
+    Tensor *make_mask(int sliding);
+    Tensor *snapshot_index();
+    Tensor *ids = nullptr, *positions = nullptr, *snapshot = nullptr, *mask = nullptr, *swa_mask = nullptr,
+           *picks = nullptr, *confidence = nullptr;
+    Tensor *hash_rows = nullptr;
+    std::vector<int32_t> position_values;
+    std::unordered_map<Tensor *, Tensor *> ggml_q8;
+    std::map<std::pair<Tensor *, Tensor *>, Tensor *> joint_outputs;
+    std::vector<ggml_fp16_t> mask_values;
+    Tensor *input(ggml_type, int, int = 1);
+    void expand(Tensor *);
+    Tensor *norm(Tensor *, Tensor *);
+    Tensor *mm(Tensor *, Tensor *);
+    Tensor *project(int, const char *, Tensor *, bool contiguous = true);
+    Tensor *weight(int, const char *) const;
+    Tensor *rope(Tensor *);
+    Tensor *cache(Tensor *, Tensor *);
+    Tensor *attention(int, Tensor *);
+    Tensor *linear(int, Tensor *);
+    Tensor *ffn(int, Tensor *, Tensor **shared = nullptr, Tensor **shared_gate = nullptr);
+    void build();
+    void inject();
+    Tensor *mtp(Tensor *conditioning = nullptr);
+    void mtp_verify(const DraftContext &draft);
+    void qwen4();
+    Tensor *qsa(int, Tensor *);
+    Tensor *mix(Tensor *, int, std::string, Tensor **);
+    Tensor *combine(Tensor *, Tensor *, Tensor *);
+    Tensor *ple(int, Tensor *);
+    void hash(int, std::span<const int>);
+
+  public:
+    Plan(Devices &, const Weights &, const Weights &target, const Shape &, Memory &,
+         const Memory *source, Experts *, Pass, int, int, const DraftContext *draft = nullptr);
+    bool prepare_replay();
+    std::vector<int> run(int pos, int rollback, std::span<const int>, std::vector<float> *);
+};
+class Runner {
+    Devices &devices;
+    Weights &model, &target;
+    const Memory *source;
+    Experts *split;
+    int bucket = 0;
+
+  public:
+    Shape shape;
+    Memory memory;
+
+  private:
+    // A separate backend owns the recording stream and workspace; both backends
+    // reference the same model weights and persistent KV/recurrent buffers.
+    std::unique_ptr<Devices> recording_devices;
+    struct PendingRound {
+        int window = 0, rows = 0;
+        std::future<std::unique_ptr<Plan>> plan;
+    } pending;
+    // Graphs reference state buffers. Release the graphs first.
+    std::map<std::pair<Pass, int>, std::unique_ptr<Plan>> plans;
+
+  public:
+    int builds = 0, runs = 0;
+    void start_recording(int pos, int rows, Runner &draft);
+    void finish_recording();
+    Runner(Devices &, Weights &, Weights &, int cap, int width, bool cpu_kv, const slave_callbacks &,
+           std::span<const int> taps, const Memory *source = nullptr, Experts *split = nullptr,
+           bool capture_final = false);
+    std::vector<int> run(Pass, int pos, int rollback, std::span<const int>,
+                         std::vector<float> *confidence = nullptr, Runner *draft = nullptr);
+};
+} // namespace slave::native

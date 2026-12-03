@@ -1,0 +1,56 @@
+#pragma once
+#include <string>
+#include <string_view>
+#include <vector>
+#include <cstdint>
+
+namespace slave::native {
+struct Weights;
+
+enum class BlockGraph { Hybrid, HyperConnection, FeatureDraft };
+struct RoutedWeights {
+    const char *gate, *up, *down;
+    bool contains(std::string_view name) const { return name == gate || name == up || name == down; }
+};
+
+struct ChatFormat {
+    const char *start, *end, *end_text;
+    const char *user_prefix, *assistant_prefix;
+    const char *think_start, *think_end;
+};
+
+struct Architecture {
+    std::string name;
+    BlockGraph graph;
+    const RoutedWeights *routed;
+    bool gated_query;
+    int full_attention_interval;
+    const char *ffn_norm;
+    const ChatFormat *chat;
+
+    bool feature_draft() const { return graph == BlockGraph::FeatureDraft; }
+    bool accepts_feature_draft() const { return graph == BlockGraph::Hybrid; }
+    bool group_projections() const { return graph != BlockGraph::HyperConnection; }
+    std::string key(const char *field) const { return name + "." + field; }
+};
+const Architecture &architecture_for(std::string_view name);
+
+struct ModelDimensions {
+    int blocks, mtp_blocks, hidden, experts, used;
+    explicit ModelDimensions(const Weights &);
+    int target_blocks() const { return blocks - mtp_blocks; }
+};
+
+struct Shape {
+    int layers, hidden, heads, kv_heads, head_dim, rot, experts, used, state_dim, k_groups, v_groups;
+    int interval, window, mtp_layers, first_layer = 0;
+    float eps, base;
+    std::vector<int> swa, recurrent, taps;
+    int hc = 1, ple_layer = -1, ngram = 0, per_gram = 0, eos = 0, index_budget = 0, index_heads = 0,
+        index_dim = 0;
+    std::vector<uint64_t> multipliers, offsets, moduli;
+    std::vector<int> ratios;
+    explicit Shape(const Weights &, bool head_only = false);
+    int warmup_layers() const;
+};
+} // namespace slave::native

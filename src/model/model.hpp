@@ -1,0 +1,86 @@
+#pragma once
+#include "architecture.hpp"
+#include "ggml.h"
+#include "gguf.h"
+#include "ggml-backend.h"
+#include "ggml-alloc.h"
+#include <memory>
+#include <string>
+#include <vector>
+#include <stdexcept>
+#include <unordered_map>
+
+namespace slave::native {
+using Tensor = ggml_tensor;
+template <class T, auto Free> struct Deleter {
+    void operator()(T *p) const { Free(p); }
+};
+template <class T, auto Free> using Owner = std::unique_ptr<T, Deleter<T, Free>>;
+using Arena = Owner<ggml_context, ggml_free>;
+using Buffer = Owner<ggml_backend_buffer, ggml_backend_buffer_free>;
+using Device = Owner<ggml_backend, ggml_backend_free>;
+using Schedule = Owner<ggml_backend_sched, ggml_backend_sched_free>;
+Arena arena(size_t bytes);
+size_t expert_pack_budget();
+void discard_mapped_pages(const Tensor &tensor);
+std::string shard_path(const std::string &first, int one_based_index, int count);
+struct Devices {
+    Device cpu, gpu;
+    std::vector<ggml_backend_t> order;
+    Devices(int threads, int layers);
+    ggml_backend_t fast() const { return order.front(); }
+};
+class Mapping;
+class GpuMoe;
+struct Part {
+    std::unique_ptr<Mapping> file;
+    Owner<gguf_context, gguf_free> header;
+    Arena directory;
+    Buffer host;
+    Buffer device_buffer;
+    explicit Part(const std::string &path);
+    ~Part();
+};
+struct Weights : Part {
+    std::vector<std::unique_ptr<Part>> parts;
+    bool canonical_q6 = false, resident_backbone = false;
+    std::unique_ptr<GpuMoe> gpu_moe;
+    struct ProjectionSlice {
+        Tensor *matrix;
+        int64_t offset;
+    };
+    Arena projection_views;
+    std::unordered_map<const Tensor *, ProjectionSlice> projections, kv_projections;
+    std::unordered_map<std::string, Tensor *> by_name;
+    const Architecture &architecture;
+    const ModelDimensions dimensions;
+    explicit Weights(const std::string &path);
+    Weights(const std::string &path, Devices &dev, int gpu_layers, bool cpu_experts, bool draft = false);
+    void place_tensors(Devices &dev, int gpu_layers, bool cpu_experts, bool draft = false);
+    ~Weights();
+    static std::string layer_name(int i, const char *tensor);
+    Tensor *find(const std::string &name) const;
+    Tensor *get(const std::string &name) const;
+    int number(const std::string &key, int fallback = -1) const;
+    float real(const std::string &key, float fallback) const;
+    std::string text(const std::string &key) const;
+    std::vector<int> integers(const std::string &key) const;
+    std::vector<uint64_t> longs(const std::string &key) const;
+};
+class Vocab {
+    std::vector<std::string> words;
+    std::unordered_map<std::string, int> ids;
+    std::unordered_map<uint64_t, int> ranks;
+    const std::vector<std::string> &expression;
+    const ChatFormat *chat_format;
+    int eos, eot, eom, endtext, start, end, think_start, think_end;
+    void append(const std::string &text, std::vector<int> &out) const;
+
+  public:
+    explicit Vocab(const Weights &m);
+    std::vector<int> tokenize(const std::string &text, bool chat, bool following = false) const;
+    std::string piece(int id) const;
+    bool stop(int id) const { return id == eos || id == eot || id == eom || id == endtext || id == end; }
+    int size() const { return int(words.size()); }
+};
+} // namespace slave::native

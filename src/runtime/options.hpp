@@ -1,0 +1,22 @@
+#pragma once
+#include <string>
+#include <memory>
+#include "slave/inference.h"
+
+namespace slave {
+struct GenerationOptions {
+    std::string model, draft, prompt;
+    int tokens = 32, context = 512, threads = 8, width = -1, gpu_layers = -1, resident = -1;
+    bool cpu_kv = false, chat = false;
+};
+class Session {
+    struct State;
+    std::unique_ptr<State> state;
+
+  public:
+    Session(const GenerationOptions &, const slave_callbacks &);
+    ~Session();
+    slave_result append(const std::string &text, int max_tokens);
+};
+slave_result generate(const GenerationOptions &options, const slave_callbacks &callbacks);
+} // namespace slave
