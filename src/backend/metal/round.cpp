@@ -46,9 +46,17 @@ static ggml_tensor *op(ggml_context *c, slave_metal_op kind, ggml_type type, int
 }
 ggml_tensor *metal_gdn128(ggml_context *c, ggml_tensor *q, ggml_tensor *k, ggml_tensor *v,
                           ggml_tensor *alpha, ggml_tensor *beta, ggml_tensor *bias, ggml_tensor *rate,
-                          ggml_tensor *bank, ggml_tensor *back) {
-    return op(c, SM_GDN128, GGML_TYPE_F32, v->ne[0], v->ne[1], v->ne[2],
-              {q, k, v, alpha, beta, bias, rate, bank, back});
+                          ggml_tensor *storage, ggml_tensor *control, int update_slots) {
+    auto *node = op(c, SM_GDN128, GGML_TYPE_F32, v->ne[0], v->ne[1], v->ne[2],
+                    {q, k, v, alpha, beta, bias, rate, storage, control});
+    node->op_params[7] = update_slots;
+    return node;
+}
+ggml_tensor *metal_restore_gdn(ggml_context *c, ggml_tensor *bank, ggml_tensor *updates, ggml_tensor *control,
+                               int slots) {
+    auto *node = op(c, SM_GDN_RESTORE, GGML_TYPE_F32, bank->ne[0], 1, 1, {updates, control});
+    node->op_params[7] = slots;
+    return node;
 }
 ggml_tensor *metal_mtp_pick(ggml_context *c, ggml_tensor *head, ggml_tensor *hidden) {
     constexpr int tile = 128;

@@ -21,6 +21,20 @@ foreach(name IN ITEMS ggml-metal-device.m ggml-metal-context.m ggml-metal-device
         string(REPLACE "    res->slave_cb = cmd_buf;" "    id recording = sm_recording_encoder(); if (recording) { res->obj = [recording retain]; return res; }\n    res->slave_cb = cmd_buf;" source "${source}")
         string(APPEND source "\n#include \"device.inc\"\n")
     elseif(name STREQUAL "ggml-metal-device.cpp")
+        set(tiling_marker "    ggml_metal_mma_tiling tiling = ggml_metal_op_mul_mat_mma_tiling(op);")
+        string(FIND "${source}" "${tiling_marker}" found)
+        if(found EQUAL -1)
+            message(FATAL_ERROR "Pinned Metal MMA tiling ABI changed")
+        endif()
+        set(m6_tiling [=[
+    // On Apple11, a single eight-channel tile per group gives the few-row
+    // K-quant path more independent work. Keep its existing K reduction.
+    const auto type = op->src[0]->type;
+    if (op->src[1]->ne[1] <= 8 && (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K) &&
+        ggml_metal_device_get_props(ggml_metal_library_get_device(lib))->gpu_family == 11)
+        tiling.nt = 1;
+]=])
+        string(REPLACE "${tiling_marker}" "${tiling_marker}\n${m6_tiling}" source "${source}")
         set(marker [=[    snprintf(base, 256, "kernel_mul_mv_%s_%s%s",]=])
         set(replacement [=[    // Four SIMD groups compute four adjacent output rows each. Only select full tiles.
     if ((tsrc0 == GGML_TYPE_Q4_K || tsrc0 == GGML_TYPE_Q5_K || tsrc0 == GGML_TYPE_Q6_K) &&

@@ -3,7 +3,8 @@
 namespace slave::native {
 ggml_tensor *metal_gdn128(ggml_context *c, ggml_tensor *q, ggml_tensor *k, ggml_tensor *v,
                           ggml_tensor *alpha, ggml_tensor *beta, ggml_tensor *bias, ggml_tensor *rate,
-                          ggml_tensor *bank, ggml_tensor *back);
+                          ggml_tensor *storage, ggml_tensor *control, int update_slots);
+ggml_tensor *metal_restore_gdn(ggml_context *, ggml_tensor *bank, ggml_tensor *updates, ggml_tensor *control, int slots);
 ggml_tensor *metal_mtp_pick(ggml_context *, ggml_tensor *head, ggml_tensor *hidden);
 ggml_tensor *metal_add_norm(ggml_context *, ggml_tensor *residual, ggml_tensor *branch, ggml_tensor *scale,
                             float eps, ggml_tensor *&sum, ggml_tensor *&norm);

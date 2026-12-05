@@ -10,6 +10,9 @@ namespace slave::native {
 struct LayerState {
     Tensor *k = nullptr, *v = nullptr, *conv = nullptr, *recurrent = nullptr, *feature = nullptr;
     Tensor *ple = nullptr, *index_keys = nullptr;
+#ifdef SLAVE_HAS_METAL
+    Tensor *updates = nullptr;
+#endif
 };
 struct Memory {
     Arena fast_arena, host_arena;
@@ -18,6 +21,10 @@ struct Memory {
     std::vector<int> token_history;
     Tensor *final_hidden = nullptr, *pending = nullptr, *chain = nullptr;
     int capacity, slots;
+#ifdef SLAVE_HAS_METAL
+    Tensor *update_control = nullptr;
+    int update_rows = 0, read_half = 0;
+#endif
     Memory(Devices &, const Weights &, const Shape &, int capacity, int snapshots, bool host_kv,
            std::span<const int> capture, bool capture_final, const slave_callbacks &, bool is_draft);
 };

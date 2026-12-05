@@ -16,7 +16,7 @@ static id<MTLComputePipelineState> pipeline(id<MTLDevice> device, int op) {
       NSArray *names = @[
           @"sm_mask", @"sm_prefix", @"sm_top_tiles", @"sm_top_reduce", @"sm_expert_begin", @"sm_expert_end",
           @"sm_live_ids", @"sm_expert_sum", @"sm_conv4", @"sm_gate_norm", @"sm_add_norm", @"sm_features",
-          @"sm_mtp_rerank", @"sm_gdn128"
+          @"sm_mtp_rerank", @"sm_gdn128", @"sm_gdn_restore"
       ];
       for (NSUInteger i = 0; i < names.count; ++i) {
           id<MTLFunction> function = [library newFunctionWithName:names[i]];
@@ -40,12 +40,20 @@ extern "C" void slave_metal_encode(ggml_metal_encoder_t encoder, const ggml_tens
     id<MTLComputeCommandEncoder> enc = (id<MTLComputeCommandEncoder>)slave_metal_native_encoder(encoder);
     int op = t->op_params[6];
     [enc setComputePipelineState:pipeline(enc.device, op)];
+    if (op == SM_GDN_RESTORE) {
+        uint32_t args[] = {uint32_t(t->ne[0] / (128 * 128)), uint32_t(t->op_params[7])};
+        for (int i = 0; i < 3; ++i)
+            [enc setBuffer:(id<MTLBuffer>)b[i].metal offset:b[i].offs atIndex:i];
+        [enc setBytes:args length:sizeof(args) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake(32, args[0], 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+        return;
+    }
     if (op == SM_GDN128) {
         const auto *q = t->src[0], *k = t->src[1], *v = t->src[2];
         uint32_t args[] = {uint32_t(q->ne[1]), uint32_t(v->ne[1]), uint32_t(v->ne[2]),
                            uint32_t(q->nb[2] / 16), uint32_t(k->nb[2] / 16),
                            uint32_t(t->src[3]->nb[1] / 4), uint32_t(t->src[4]->nb[1] / 4),
-                           uint32_t(v->nb[2] / 4)};
+                           uint32_t(v->nb[2] / 4), uint32_t(t->op_params[7])};
         for (int i = 0; i < 10; ++i)
             [enc setBuffer:(id<MTLBuffer>)b[i].metal offset:b[i].offs atIndex:i];
         [enc setBytes:args length:sizeof(args) atIndex:10];

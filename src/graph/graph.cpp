@@ -34,8 +34,27 @@ Memory::Memory(Devices &d, const Weights &w, const Shape &s, int cap, int width,
             auto *kernel = w.get("blk." + std::to_string(i) + ".ssm_conv1d.weight");
             l.conv = ggml_new_tensor_2d(fast_arena.get(), GGML_TYPE_F32,
                                         (kernel->ne[0] - 1) * kernel->ne[1], slots);
-            l.recurrent = ggml_new_tensor_2d(fast_arena.get(), GGML_TYPE_F32,
-                                             int64_t(s.state_dim) * s.state_dim * s.v_groups, slots);
+            const int64_t state_size = int64_t(s.state_dim) * s.state_dim * s.v_groups;
+#ifdef SLAVE_HAS_METAL
+            if (d.gpu && capture_final && w.resident_backbone && !s.experts && width > 1 && width < 16 &&
+                !host_kv && !cb.host_kv && !cb.place && !cb.keep && s.hc == 1 && s.state_dim == 128) {
+                auto *bias = w.find(Weights::layer_name(i, "ssm_dt.bias"));
+                auto *rate = w.find(Weights::layer_name(i, "ssm_a"));
+                if (bias && rate && bias->type == GGML_TYPE_F32 && rate->type == GGML_TYPE_F32 &&
+                    ggml_nelements(bias) == s.v_groups && ggml_nelements(rate) == s.v_groups) {
+                    if (!update_control)
+                        update_control = ggml_new_tensor_1d(fast_arena.get(), GGML_TYPE_I32, 3);
+                    // The anchor is followed by two alternating banks of aligned (key, delta, decay) records.
+                    const int64_t record_size = int64_t(s.v_groups) * (2 * s.state_dim + 4);
+                    l.updates = ggml_new_tensor_1d(fast_arena.get(), GGML_TYPE_F32,
+                                                  state_size + 2 * slots * record_size);
+                    l.recurrent = ggml_view_2d(fast_arena.get(), l.updates, state_size, 1,
+                                              state_size * sizeof(float), 0);
+                }
+            }
+#endif
+            if (!l.recurrent)
+                l.recurrent = ggml_new_tensor_2d(fast_arena.get(), GGML_TYPE_F32, state_size, slots);
         } else {
             bool on_cpu =
                 d.gpu && (host_kv || (cb.host_kv && cb.host_kv(cb.user, i + s.first_layer, is_draft)));
@@ -403,7 +422,9 @@ Tensor *Plan::linear(int i, Tensor *x) {
         weight(i, "ssm_a")->type == GGML_TYPE_F32 && ggml_nelements(weight(i, "ssm_a")) == hv) {
         attn = metal_gdn128(c, normalize(view(hk, 0)), normalize(view(hk, d * hk)), view(hv, 2 * d * hk),
                            project(i, "ssm_alpha.weight", x, false), project(i, "ssm_beta.weight", x, false),
-                           weight(i, "ssm_dt.bias"), weight(i, "ssm_a"), state.recurrent, snapshot_index());
+                           weight(i, "ssm_dt.bias"), weight(i, "ssm_a"),
+                           state.updates ? state.updates : state.recurrent,
+                           state.updates ? mem.update_control : snapshot_index(), state.updates ? mem.slots : 0);
         ggml_backend_sched_set_tensor_backend(sched, attn, devices.fast());
     } else
 #endif
@@ -424,7 +445,15 @@ Tensor *Plan::linear(int i, Tensor *x) {
     auto *alpha =
         ggml_softplus(c, ggml_add(c, project(i, "ssm_alpha.weight", x), weight(i, "ssm_dt.bias")));
     auto *g = ggml_mul(c, alpha, weight(i, "ssm_a"));
-    auto *init = ggml_reshape_4d(c, ggml_get_rows(c, state.recurrent, snapshot), d, d, hv, 1);
+    Tensor *initial;
+#ifdef SLAVE_HAS_METAL
+    if (state.updates) {
+        initial = metal_restore_gdn(c, state.recurrent, state.updates, mem.update_control, mem.slots);
+        ggml_backend_sched_set_tensor_backend(sched, initial, devices.fast());
+    } else
+#endif
+        initial = ggml_get_rows(c, state.recurrent, snapshot);
+    auto *init = ggml_reshape_4d(c, initial, d, d, hv, 1);
     auto *y = ggml_gated_delta_net(c, q, k, v, ggml_reshape_3d(c, g, 1, hv, n),
                                    ggml_reshape_3d(c, beta, 1, hv, n), init, slots);
     auto *next = ggml_view_2d(c, y, state.recurrent->ne[0], slots, state.recurrent->nb[1],
@@ -855,6 +884,10 @@ std::vector<int> Plan::run(int pos, int back, std::span<const int> tokens, std::
                                 mask_values.size() * sizeof(mask_values[0]));
     }
 #ifdef SLAVE_HAS_METAL
+    if (mem.update_control) {
+        const int values[] = {mem.update_rows, mem.read_half, back};
+        ggml_backend_tensor_set(mem.update_control, values, 0, sizeof(values));
+    }
     if (indirect && !sm_plan_ready(indirect.get()))
         prepare_replay();
     replayed = sm_plan_ready(indirect.get());
@@ -868,6 +901,11 @@ std::vector<int> Plan::run(int pos, int back, std::span<const int> tokens, std::
 #ifdef SLAVE_HAS_METAL
     if (devices.gpu && sm_backend_failed(devices.fast()))
         throw std::runtime_error("Metal command buffer failed; check the device working set and backend log");
+    if (mem.update_control) {
+        // A prefill materializes its final state. Verification writes records to the inactive half.
+        mem.update_rows = pass == Pass::Verify ? n : 0;
+        if (mem.update_rows) mem.read_half ^= 1;
+    }
 #endif
     if (split)
         split->check();
