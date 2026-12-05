@@ -1,6 +1,6 @@
 # Slave
 
-Slave 是面向单用户、单序列的 Qwen GGUF 推理框架。C++20 执行器支持 DFlash 和 MTP 投机解码、CPU 专家计算、分层 KV 放置和 CUDA Graph 复用。提供命令行和可复用的 C 会话接口，运行时无需 Python 或 PyTorch。
+Slave 是面向单用户、单序列的 Qwen GGUF 推理框架。C++20 执行器支持 DFlash 和 MTP 投机解码、CPU 专家计算、分层 KV 放置，以及 CUDA Graph 和 Metal 间接命令缓冲区重放。提供命令行和可复用的 C 会话接口，运行时无需 Python 或 PyTorch。
 
 ## 源码目录
 
@@ -10,14 +10,17 @@ Slave 是面向单用户、单序列的 Qwen GGUF 推理框架。C++20 执行器
 | [include/slave/](include/slave/) | 面向调用方的 C 接口、配置与回调 |
 | [src/runtime/](src/runtime/) | C 接口实现、单用户会话、预填与生成循环、投机接受和回滚决策 |
 | [src/model/](src/model/) | GGUF 权重映射、架构与形状解析、分词和聊天模板 |
-| [src/graph/](src/graph/) | 目标与草稿计算图、KV 与递归状态、计划缓存和 CUDA Graph 重放 |
+| [src/graph/](src/graph/) | 目标与草稿计算图、KV 与递归状态、计划缓存与 GPU 命令重放 |
 | [src/offload/](src/offload/) | 专家槽位与路由、图内 CPU 任务分派和 GPU 汇合 |
 | [src/backend/cpu/](src/backend/cpu/) | CPU 专家线程池、权重打包和量化计算 |
+| [src/backend/metal/](src/backend/metal/) | Apple GPU 投机、量化专家和 GDN 算子，间接命令重放与共享事件 |
 | [src/backend/cuda/](src/backend/cuda/) | CUDA 算子注册、GDN 与投机算子。`linear/` 放稠密投影与预填算子，`moe/` 放驻 GPU 专家和路由算子 |
 
 跟一次 MTP 请求可以从会话的 `append` 看草稿宽度、接受和提交，再到计算图的 `mtp_verify` 看设备上的草稿与验证如何衔接。[会话执行](src/runtime/generate.cpp) · [MTP 计算图](src/graph/graph.cpp)
 
 ## 构建
+
+### Linux 与 Windows
 
 Linux 使用 GCC 和 NVCC。Windows x64 在 Visual Studio 的 x64 Native Tools 命令行中使用 MSVC 和 NVCC。安装 CMake 3.25 或更新版本、Ninja 和支持目标显卡的 CUDA Toolkit。RTX 5060 和 RTX 5090 的默认构建目标均为 SM 120，Linux 实测使用 CUDA 13。
 
@@ -26,9 +29,29 @@ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build --target slave-cli
 ```
 
-Linux 产物是 `build/slave-cli`，Windows 产物是 `build/slave-cli.exe`。只需要 CPU 后端时，在配置命令末尾加 `-DSLAVE_ENABLE_CUDA=OFF`。其他 NVIDIA 架构可通过标准 CMake 变量 `CMAKE_CUDA_ARCHITECTURES` 指定。
+Linux 产物是 `build/slave-cli`，Windows 产物是 `build/slave-cli.exe`。在 Linux 或 Windows 上构建纯 CPU 版本时，加 `-DSLAVE_ENABLE_CUDA=OFF`。在 macOS 上使用 `-DSLAVE_ENABLE_METAL=OFF`。其他 NVIDIA 架构可通过标准 CMake 变量 `CMAKE_CUDA_ARCHITECTURES` 指定。
 
 首次配置会下载并校验固定版本的源码包，编译其中的 GGML 和 Unicode 表。离线构建可以传入 `-DFETCHCONTENT_SOURCE_DIR_SLAVE_KERNELS=/path/to/llama.cpp`，对应提交为 `d81235049384534c167caea52b85a694f6103d14`。GGML 静态链接到程序中，CUDA 构建运行时需要 NVIDIA 驱动及对应的 CUDA 和 cuBLAS 库。
+
+### macOS · M5 与 M6
+
+在 arm64 Mac 上使用 Xcode Command Line Tools、CMake 3.25 或更新版本。macOS 默认启用 Metal。着色器嵌入可执行文件，首次使用时由系统编译。使用系统自带的构建工具即可编译。
+
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build --target slave-cli -j
+./build/slave-cli generate --model "$HOME/Models/Qwen3.6-35B-A3B-UD-IQ3_S.gguf" \
+  --draft "$HOME/Models/Qwen3.6-35B-A3B-DFlash-q8_0.gguf" \
+  --chat --prompt "为什么我们总能看到月球的同一面？" --tokens 64
+```
+
+全 GPU 的 Qwen3.5 混合注意力架构支持把 MTP 或 DFlash 草稿与目标验证连成一张图。Metal 按图的行数和 KV 窗口缓存间接命令。运行统计中的 `captured_passes` 是本次请求实际执行这些命令的验证次数。CPU KV 和需要 CPU 算子的多段图使用常规调度。
+
+Metal 对满足分块条件的大词表 Q6_K MTP 草稿头先用四分之一隐藏维度筛选候选词，再用完整权重重算每个词表块的前四名。目标模型仍对完整词表做贪心验证。这个优化直接读取 GGUF 中的权重。
+
+全 GPU 的稠密混合注意力模型使用 Q4_K 前馈门投影和 MTP 时，默认先提议 2 个 token，近期接受率高时增至 6 个，接受率回落时缩回。最近 512 个 token 中出现过相同的至少 6 个 token 的后缀，且有完整后续片段时，可直接用该片段作为草稿。两种草稿都由同一个目标模型验证。4 到 8 行验证共用一次 K 量化权重解码，直接读取原有 GGUF 块，包括目标词表的 Q6_K。显式指定 `--draft-tokens N` 可以固定 MTP 宽度。
+
+MoE 默认按 Metal 工作集选择放置。在 16 GB M6 上运行上述 35B 组合时，保留自动放置即可。固定专家直接映射 GGUF，使用动态放置回调时分配可更新的 GPU 槽位。CPU 路由任务通过 Metal 共享事件启动，GPU 可以继续执行驻留专家和共享专家，在合并结果时等待 CPU。
 
 ## 运行
 
@@ -40,11 +63,11 @@ build/slave-cli generate --model Qwen3.6-35B-A3B-UD-IQ3_S.gguf --draft Qwen3.6-3
 
 | 用途 | 参数 |
 |---|---|
-| 按显存分配专家 | 默认每层最多 16 个 GPU 专家槽位。`--gpu-experts N` 更改容量，`0` 将全部路由专家放在 CPU。 |
+| 按显存分配专家 | CUDA 自动放置每层最多 16 个 GPU 专家，Metal 按工作集选择全 GPU 或混合放置。`--gpu-experts N` 更改容量，`0` 将全部路由专家放在 CPU。 |
 | 让目标、草稿、专家和 KV 全部驻留 GPU | 对上例模型传入 `--gpu-layers 99`，省略 `--gpu-experts` 和 `--cpu-kv`。512 上下文时，RTX 5090 上实测显存增量约 14.5 GiB。 |
 | 将 KV 放在主存 | `--cpu-kv` 将注意力 KV 和使用它的注意力计算放到 CPU。 |
 | 使用 MTP | 有内置 MTP 头时省略 `--draft`，独立 MTP 头通过 `--draft FILE` 指定。缺少草稿权重和内置头时使用历史文本提议。 |
-| 控制投机宽度 | `--draft-tokens N` 设置每轮最多提议的 token 数。全 GPU 的受支持 IQ 模型使用 DFlash 时默认 5。 |
+| 控制投机宽度 | `--draft-tokens N` 设置每轮最多提议的 token 数。Metal 的稠密 Q4_K 全 GPU MTP 默认在 2 和 6 之间切换。DFlash 在支持的驻 GPU 或混合专家路径上，Metal 默认提议 2 个，CUDA 默认提议 5 个。 |
 
 `slave-cli inspect MODEL.gguf` 查看架构、张量与量化类型。分片模型传入首个分片。`slave-cli generate --help` 列出生成参数。
 

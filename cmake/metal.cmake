@@ -1,0 +1,56 @@
+# Add Slave operations to the existing command encoder, retaining GGML's
+# resource hazard tracking. Adapt only the build tree of the pinned backend.
+get_target_property(metal_dir ggml-metal SOURCE_DIR)
+get_target_property(metal_sources ggml-metal SOURCES)
+set(metal_ext "${PROJECT_SOURCE_DIR}/src/backend/metal")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${metal_ext}/round.metal")
+file(READ "${metal_ext}/round.metal" shader)
+file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/slave-metal-shader.h"
+     CONTENT "static const char slave_shader[] = R\"MSL(${shader})MSL\";" @ONLY)
+foreach(name IN ITEMS ggml-metal-device.m ggml-metal-context.m ggml-metal-device.cpp ggml-metal-ops.cpp)
+    file(READ "${metal_dir}/${name}" source)
+    if(name STREQUAL "ggml-metal-context.m")
+        set(marker "enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph * gf) {")
+        set(replacement "#include \"context.inc\"\n${marker}\n    if (!ctx->has_error && slave_metal_plan_graph(ctx,gf)) return GGML_STATUS_SUCCESS;")
+    elseif(name STREQUAL "ggml-metal-device.m")
+        set(marker "bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_tensor * op) {")
+        set(replacement "${marker}\n    if (slave_metal_handles(op)) return true;")
+        string(REPLACE "struct ggml_metal_encoder {" "struct ggml_metal_encoder { id<MTLCommandBuffer> slave_cb; bool slave_concurrent;" source "${source}")
+        string(REPLACE "    if (concurrent) {" "    res->slave_cb = cmd_buf; res->slave_concurrent = concurrent;\n    if (concurrent) {" source "${source}")
+        string(REPLACE "[device newComputePipelineStateWithFunction:mtl_function error:&error]" "sm_make_pipeline(device,mtl_function,&error)" source "${source}")
+        string(REPLACE "    res->slave_cb = cmd_buf;" "    id recording = sm_recording_encoder(); if (recording) { res->obj = [recording retain]; return res; }\n    res->slave_cb = cmd_buf;" source "${source}")
+        string(APPEND source "\n#include \"device.inc\"\n")
+    elseif(name STREQUAL "ggml-metal-device.cpp")
+        set(marker [=[    snprintf(base, 256, "kernel_mul_mv_%s_%s%s",]=])
+        set(replacement [=[    // Four SIMD groups compute four adjacent output rows each. Only select full tiles.
+    if ((tsrc0 == GGML_TYPE_Q4_K || tsrc0 == GGML_TYPE_Q5_K || tsrc0 == GGML_TYPE_Q6_K) &&
+        tsrc1 == GGML_TYPE_F32 && ne00 >= 1024 && ne01 % 16 == 0 && ne02 == 1 &&
+        ne03 == 1 && ne11 == 1 && ne12 <= 3 && ne13 == 1) {
+        nr0 = 4;
+        nsg = 4;
+        suffix = "_tile4";
+    }
+]=])
+        string(APPEND replacement "${marker}")
+    else()
+        string(PREPEND source "#include \"gate_up.hpp\"\n")
+        set(marker "case GGML_OP_ARANGE:")
+        set(replacement "case GGML_OP_CUSTOM: {\n            ggml_metal_buffer_id buffers[GGML_MAX_SRC + 1]{};\n            buffers[0] = ggml_metal_get_buffer_id(node);\n            for (int i = 0; i < GGML_MAX_SRC && node->src[i]; ++i) buffers[i+1] = ggml_metal_get_buffer_id(node->src[i]);\n            if (node->op_params[6] == SM_GATE_UP) { slave_gate_up(ctx->lib,ctx->enc,node,buffers); } else { slave_metal_encode(ctx->enc, node, buffers); }\n        } break;\n        ${marker}")
+    endif()
+    string(FIND "${source}" "${marker}" found)
+    if(found EQUAL -1)
+        message(FATAL_ERROR "Pinned Metal operator ABI changed in ${name}")
+    endif()
+    string(REPLACE "${marker}" "${replacement}" source "${source}")
+    set(path "${CMAKE_CURRENT_BINARY_DIR}/slave-${name}")
+    file(CONFIGURE OUTPUT "${path}" CONTENT "#include \"dispatch.h\"\n#include \"replay.h\"\n${source}" @ONLY)
+    list(FILTER metal_sources EXCLUDE REGEX "(^|/)${name}$")
+    list(APPEND metal_sources "${path}")
+endforeach()
+# A negative routed ID is a CPU assignment. MM-ID already filters by
+# equality with a resident slot. Give its one-column MV-ID sibling the same rule.
+include("${CMAKE_CURRENT_LIST_DIR}/metal-masked-mv.cmake")
+set_property(TARGET ggml-metal PROPERTY SOURCES "${metal_sources}")
+target_sources(ggml-metal PRIVATE "${metal_ext}/encode.mm" "${metal_ext}/replay.mm")
+target_include_directories(ggml-metal PRIVATE "${metal_dir}" "${metal_ext}" "${CMAKE_CURRENT_BINARY_DIR}")
+target_sources(slave_inference PRIVATE "${metal_ext}/round.cpp" src/offload/metal_experts.cpp src/backend/cpu/cpu_pool.cpp)

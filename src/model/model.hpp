@@ -37,7 +37,7 @@ struct Part {
     Owner<gguf_context, gguf_free> header;
     Arena directory;
     Buffer host;
-    Buffer device_buffer;
+    std::vector<Buffer> device_buffers;
     explicit Part(const std::string &path);
     ~Part();
 };
@@ -61,6 +61,8 @@ struct Weights : Part {
     static std::string layer_name(int i, const char *tensor);
     Tensor *find(const std::string &name) const;
     Tensor *get(const std::string &name) const;
+    Tensor *output_weight() const;
+    size_t mapped_bytes() const;
     int number(const std::string &key, int fallback = -1) const;
     float real(const std::string &key, float fallback) const;
     std::string text(const std::string &key) const;

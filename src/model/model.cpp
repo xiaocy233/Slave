@@ -3,6 +3,9 @@
 #include "backend/cuda/moe/gpu_moe.hpp"
 #include <algorithm>
 #include "ggml-cpu.h"
+#ifdef SLAVE_HAS_METAL
+#include "ggml-metal.h"
+#endif
 #ifdef SLAVE_HAS_CUDA
 #include "ggml-cuda.h"
 #include <future>
@@ -128,9 +131,13 @@ Devices::Devices(int threads, int layers) {
 #ifdef SLAVE_HAS_CUDA
         if (ggml_backend_cuda_get_device_count() > 0)
             gpu.reset(ggml_backend_cuda_init(0));
+#elif defined(SLAVE_HAS_METAL)
+        gpu.reset(ggml_backend_metal_init());
+        if (!gpu || !ggml_backend_metal_supports_family(gpu.get(), 10))
+            throw std::runtime_error("Metal inference requires an Apple M5 or newer Apple GPU");
 #endif
         if (!gpu && layers > 0)
-            throw std::runtime_error("No visible CUDA backend");
+            throw std::runtime_error("No visible GPU backend");
         if (gpu)
             order.push_back(gpu.get());
     }
@@ -214,7 +221,7 @@ void Weights::place_tensors(Devices &dev, int gpu_layers, bool cpu_experts, bool
         auto &file = part.file;
         auto &header = part.header;
         auto &host = part.host;
-        auto &device_buffer = part.device_buffer;
+
         if (!gguf_get_n_tensors(header.get()))
             return;
         host.reset(ggml_backend_cpu_buffer_from_ptr(file->base, file->size));
@@ -251,8 +258,12 @@ void Weights::place_tensors(Devices &dev, int gpu_layers, bool cpu_experts, bool
                     throw std::runtime_error("Invalid layer tensor " + name);
                 suffix = std::string_view(e + 1, name.data() + name.size() - (e + 1));
             }
-            bool gpu = dev.gpu && gpu_layers > 0 && layer >= layers - gpu_layers &&
-                       !(cpu_experts && architecture.routed && architecture.routed->contains(suffix));
+            bool host_expert = cpu_experts && architecture.routed && architecture.routed->contains(suffix);
+#ifdef SLAVE_HAS_METAL
+            // Only target layers have CPU jobs. The trained MTP head has its own graph.
+            host_expert = host_expert && layer < main_layers;
+#endif
+            bool gpu = dev.gpu && gpu_layers > 0 && layer >= layers - gpu_layers && !host_expert;
             if (name == "per_layer_token_embd.weight")
                 gpu = false;
             if (draft && !architecture.feature_draft() && (layer < main_layers || layer == layers))
@@ -302,6 +313,16 @@ void Weights::place_tensors(Devices &dev, int gpu_layers, bool cpu_experts, bool
                         rows += m->ne[1];
                     }
                     if (count < 2) continue;
+#ifdef SLAVE_HAS_METAL
+                    // A joined projection may alias mapped GGUF rows only when
+                    // those rows are adjacent in the file and in projection order.
+                    bool adjacent = true;
+                    for (int j = 1; j < count; ++j)
+                        adjacent &=
+                            members[j]->data == members[j - 1]->data + ggml_nbytes(members[j - 1]->tensor);
+                    if (!adjacent)
+                        continue;
+#endif
                     auto *first = members[0]->tensor;
                     auto *joint = ggml_new_tensor_2d(projection_views.get(), first->type, first->ne[0], rows);
                     if (ggml_backend_buft_get_alloc_size(buft, joint) != ggml_nbytes(joint)) continue;
@@ -336,7 +357,51 @@ void Weights::place_tensors(Devices &dev, int gpu_layers, bool cpu_experts, bool
             }
         }
         if (bytes) {
-            device_buffer.reset(ggml_backend_buft_alloc_buffer(buft, bytes));
+#ifdef SLAVE_HAS_METAL
+            // Register only selected GGUF spans. Registering the gap between
+            // two layers would pin their CPU experts in the Metal residency set.
+            std::sort(uploads.begin(), uploads.end(),
+                      [](const Upload &a, const Upload &b) { return a.data < b.data; });
+            const size_t padding = gguf_get_alignment(header.get());
+            const size_t span_limit = std::min<size_t>(size_t(1) << 30, ggml_backend_buft_get_max_size(buft));
+            std::unordered_map<Tensor *, size_t> joint_bytes;
+            for (auto [joint, first] : aliases)
+                joint_bytes[first] = std::max(joint_bytes[first], ggml_nbytes(joint));
+            for (size_t begin = 0; begin < uploads.size();) {
+                size_t last = begin, largest = 0;
+                const char *end = uploads[begin].data;
+                const char *joint_end = end;
+                while (last < uploads.size() && size_t(uploads[last].data - end) < padding) {
+                    auto &entry = uploads[last];
+                    // Keep indirect kernel-buffer offsets within 32 bits. Never
+                    // split the constituent tensors of a joined projection.
+                    if (last > begin && entry.data >= joint_end &&
+                        size_t(entry.data - uploads[begin].data) + ggml_nbytes(entry.tensor) > span_limit)
+                        break;
+                    ++last;
+                    joint_end = std::max(joint_end, entry.data + joint_bytes[entry.tensor]);
+                    auto bytes = ggml_nbytes(entry.tensor);
+                    largest = std::max({largest, bytes, joint_bytes[entry.tensor]});
+                    end = entry.data + bytes;
+                }
+                if (largest > ggml_backend_buft_get_max_size(buft))
+                    throw std::runtime_error("A GGUF tensor exceeds the Metal device buffer limit");
+                auto *base = const_cast<char *>(uploads[begin].data);
+                auto &buffer = part.device_buffers.emplace_back(ggml_backend_dev_buffer_from_host_ptr(
+                    ggml_backend_get_device(dev.fast()), base, end - base, largest));
+                if (!buffer)
+                    throw std::runtime_error("Cannot map GGUF weights into Metal");
+                ggml_backend_buffer_set_usage(buffer.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+                for (; begin < last; ++begin) {
+                    auto &entry = uploads[begin];
+                    if (ggml_backend_tensor_alloc(buffer.get(), entry.tensor,
+                                                  const_cast<char *>(entry.data)) != GGML_STATUS_SUCCESS)
+                        throw std::runtime_error("Cannot bind mapped Metal weight");
+                }
+            }
+#else
+            auto &device_buffer =
+                part.device_buffers.emplace_back(ggml_backend_buft_alloc_buffer(buft, bytes));
             if (!device_buffer)
                 throw std::runtime_error("Insufficient device memory for packed weights");
             ggml_backend_buffer_set_usage(device_buffer.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
@@ -347,8 +412,9 @@ void Weights::place_tensors(Devices &dev, int gpu_layers, bool cpu_experts, bool
                     throw std::runtime_error("Could not bind packed device weight");
                 ggml_backend_tensor_set(entry.tensor, entry.data, 0, ggml_nbytes(entry.tensor));
             }
+#endif
             for (auto [joint, first] : aliases) {
-                if (ggml_backend_tensor_alloc(device_buffer.get(), joint, first->data) != GGML_STATUS_SUCCESS)
+                if (ggml_backend_tensor_alloc(first->buffer, joint, first->data) != GGML_STATUS_SUCCESS)
                     throw std::runtime_error("Could not bind joined projections");
             }
         }
@@ -358,9 +424,9 @@ void Weights::place_tensors(Devices &dev, int gpu_layers, bool cpu_experts, bool
         bind(*part);
     if (!parts.empty() && size_t(number("split.tensors.count")) != by_name.size())
         throw std::runtime_error("Incomplete sharded GGUF");
+    resident_backbone = dev.gpu && !cpu_experts && !draft && gpu_layers >= layers;
 #ifdef SLAVE_HAS_CUDA
     if (blas.valid()) blas.get();
-    resident_backbone = dev.gpu && !cpu_experts && !draft && gpu_layers >= layers;
     if (resident_backbone && architecture.graph == BlockGraph::Hybrid) {
         canonical_q6 = supports_dense_q6();
         gpu_moe = prepare_gpu_moe(*this, layers);
@@ -368,6 +434,17 @@ void Weights::place_tensors(Devices &dev, int gpu_layers, bool cpu_experts, bool
 #endif
 }
 Weights::~Weights() = default;
+size_t Weights::mapped_bytes() const {
+    size_t size = file->size;
+    for (const auto &part : parts)
+        size += part->file->size;
+    return size;
+}
+Tensor *Weights::output_weight() const {
+    if (auto *output = find("output.weight"))
+        return output;
+    return get("token_embd.weight");
+}
 std::string Weights::layer_name(int i, const char *tensor) {
     return "blk." + std::to_string(i) + "." + tensor;
 }

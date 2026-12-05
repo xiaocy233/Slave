@@ -1,4 +1,5 @@
 #include "round.hpp"
+#include "graph/spec_ops.hpp"
 #include "dispatch.hpp"
 #include "ggml-cuda/common.cuh"
 #include "ggml-cuda/unary.cuh"

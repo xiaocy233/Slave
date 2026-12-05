@@ -9,6 +9,7 @@ constexpr RoutedWeights qwen_experts{"ffn_gate_exps.weight", "ffn_up_exps.weight
 constexpr ChatFormat qwen_chat{"<|im_start|>", "<|im_end|>", "<|endoftext|>",
                                "user\n", "assistant\n", "<think>", "</think>"};
 const Architecture architectures[] = {
+    {"qwen35", BlockGraph::Hybrid, nullptr, true, 4, "post_attention_norm.weight", &qwen_chat},
     {"qwen35moe", BlockGraph::Hybrid, &qwen_experts, true, 4, "post_attention_norm.weight", &qwen_chat},
     {"qwen4exp", BlockGraph::HyperConnection, &qwen_experts, true, 4, "post_attention_norm.weight", &qwen_chat},
     {"dflash", BlockGraph::FeatureDraft, nullptr, false, 1, "ffn_norm.weight", nullptr},

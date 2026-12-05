@@ -11,8 +11,5 @@ ggml_tensor *round_swiglu_q8(ggml_context *, ggml_tensor *pair);
 ggml_tensor *round_quantize(ggml_context *, ggml_tensor *);
 ggml_tensor *round_q8_product(ggml_context *, ggml_tensor *weight, ggml_tensor *q8);
 ggml_tensor *join_features(ggml_context *, ggml_tensor **rows, int count);
-ggml_tensor *round_live(ggml_context *, ggml_tensor *confidence);
 int independent_query_group(int window, int dim, int heads, int kv_heads);
-ggml_tensor *round_mask(ggml_context *, ggml_tensor *positions, int context_width, int sliding,
-                        bool bidirectional);
 } // namespace slave::native

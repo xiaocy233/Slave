@@ -1,5 +1,5 @@
 #include "dispatch.hpp"
-#include "draft_top.hpp"
+#include "graph/spec_ops.hpp"
 #include <cuda_runtime.h>
 #include <cfloat>
 #include <climits>

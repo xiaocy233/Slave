@@ -147,7 +147,7 @@ int gguf_command(int argc, char **argv) {
                    "  --draft-tokens N       maximum proposals per round, 0..15 (0: target only)\n"
                    "  --tokens N --ctx N     generation limit and context capacity (defaults: 32, 512)\n"
                    "  --gpu-layers N         override automatic placement (0 forces CPU)\n"
-                   "  --gpu-experts N        resident experts per layer (auto: 16, 0: all on CPU)\n"
+                   "  --gpu-experts N        resident expert slots per layer (0: all routed experts on CPU)\n"
                    "  --cpu-kv               keep attention KV and its attention computation on CPU\n"
                    "  --threads N            CPU threads (default: 8)\n";
             return 0;

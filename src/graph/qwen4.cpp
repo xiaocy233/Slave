@@ -102,7 +102,7 @@ void Plan::qwen4() {
     auto *output = mix(x, -1, "output_hc", nullptr);
     if (pass == Pass::Prefill)
         output = ggml_view_2d(c, output, s.hidden, 1, output->nb[1], (n - 1) * output->nb[1]);
-    picks = ggml_argmax(c, mm(target.get("output.weight"), output));
+    picks = ggml_argmax(c, mm(target.output_weight(), output));
     ggml_set_output(picks);
     expand(picks);
 }

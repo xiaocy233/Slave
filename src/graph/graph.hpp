@@ -41,6 +41,9 @@ class Plan {
     ggml_context *c;
     ggml_cgraph *graph;
     Buffer transfer_buffer;
+#ifdef SLAVE_HAS_METAL
+    std::shared_ptr<void> indirect;
+#endif
     Schedule owned_schedule;
     ggml_backend_sched_t sched;
     std::vector<Tensor *> captured_features;
@@ -82,6 +85,7 @@ class Plan {
     Plan(Devices &, const Weights &, const Weights &target, const Shape &, Memory &,
          const Memory *source, Experts *, Pass, int, int, const DraftContext *draft = nullptr);
     bool prepare_replay();
+    bool replayed = false;
     std::vector<int> run(int pos, int rollback, std::span<const int>, std::vector<float> *);
 };
 class Runner {
@@ -92,6 +96,7 @@ class Runner {
     int bucket = 0;
 
   public:
+    uint64_t replays = 0;
     Shape shape;
     Memory memory;
 

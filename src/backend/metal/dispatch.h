@@ -1,0 +1,35 @@
+#pragma once
+#include "ggml.h"
+
+// The first six op parameters belong to ggml_custom_4d's CPU ABI.
+enum slave_metal_op {
+    SM_MASK,
+    SM_PREFIX,
+    SM_TOP_TILES,
+    SM_TOP_REDUCE,
+    SM_EXPERT_BEGIN,
+    SM_EXPERT_END,
+    SM_LIVE_IDS,
+    SM_EXPERT_SUM,
+    SM_CONV4,
+    SM_GATE_NORM,
+    SM_ADD_NORM,
+    SM_FEATURES,
+    SM_MTP_RERANK,
+    SM_GDN128,
+    SM_GATE_UP
+};
+#define SLAVE_METAL_TAG 0x534d544c
+static inline bool slave_metal_handles(const struct ggml_tensor *t) {
+    return t->op == GGML_OP_CUSTOM && t->op_params[14] == SLAVE_METAL_TAG;
+}
+#ifdef __cplusplus
+extern "C" {
+#endif
+struct ggml_metal_encoder;
+struct ggml_metal_buffer_id;
+void slave_metal_encode(struct ggml_metal_encoder *, const struct ggml_tensor *,
+                        const struct ggml_metal_buffer_id *);
+#ifdef __cplusplus
+}
+#endif
