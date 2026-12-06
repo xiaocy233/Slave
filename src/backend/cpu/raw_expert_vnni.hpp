@@ -110,97 +110,11 @@ SLAVE_WIDE void raw_down_rows(const void *down, const void *input, float *out, i
         out[row] = raw_iq4_down(w + 2 * row, x);
 }
 
-// Each 32-weight group stores four 7-bit sign codes. The eighth sign bit
-// completes even parity, exactly as the GGUF reference sign table does.
-inline uint32_t iq3_sign_bits(uint32_t codes) {
-    const uint32_t bytes = (codes & 127u) | ((codes >> 7 & 127u) << 8) |
-                           ((codes >> 14 & 127u) << 16) | ((codes >> 21 & 127u) << 24);
-    uint32_t parity = bytes ^ (bytes >> 4);
-    parity ^= parity >> 2;
-    parity ^= parity >> 1;
-    return bytes | ((parity & 0x01010101u) << 7);
-}
-SLAVE_WIDE inline Iq2Vector expert_decode(const block_iq3_xxs &w, int group) {
-    uint32_t codes[2];
-    std::memcpy(codes, w.qs + 64 + 8*group, sizeof codes);
-    const uint64_t signs = uint64_t(iq3_sign_bits(codes[0])) | (uint64_t(iq3_sign_bits(codes[1])) << 32);
-    const __m512i table_index = _mm512_cvtepu8_epi32(_mm_loadu_si128(
-        reinterpret_cast<const __m128i *>(w.qs + 16*group)));
-    const __m512i positive = _mm512_i32gather_epi32(table_index, iq3xxs_grid, 4);
-    const __m512i scale = _mm512_mask_blend_epi32(0xff00, _mm512_set1_epi32(2*(codes[0]>>28)+1),
-                                                           _mm512_set1_epi32(2*(codes[1]>>28)+1));
-    return {positive, scale, __mmask64(signs)};
-}
-SLAVE_WIDE inline Iq2Vector expert_decode(const block_iq3_s &w, int group) {
-    uint16_t high;
-    uint64_t signs;
-    std::memcpy(&high, w.qh + 2 * group, sizeof high);
-    std::memcpy(&signs, w.signs + 8 * group, sizeof signs);
-    const __m512i low = _mm512_cvtepu8_epi32(_mm_loadu_si128(
-        reinterpret_cast<const __m128i *>(w.qs + 16 * group)));
-    const __m512i index = _mm512_mask_add_epi32(low, high, low, _mm512_set1_epi32(256));
-    const __m512i values = _mm512_i32gather_epi32(index, iq3s_grid, 4);
-    const int scale = w.scales[group];
-    const __m512i scales = _mm512_mask_set1_epi32(_mm512_set1_epi32(1 + 2 * (scale & 15)),
-                                                   0xff00, 1 + 2 * (scale >> 4));
-    return {values, scales, __mmask64(signs)};
-}
-
-template<class Block>
-SLAVE_WIDE inline __m512i iq3_partial(const Block &w, int group, __m512i activation) {
-    return expert_iq2_dot(expert_decode(w, group), activation);
-}
-
-SLAVE_WIDE void raw_iq3_s_down(const void *weights, const void *input, float *out, int begin, int end) {
-    const auto *down = static_cast<const block_iq3_s *>(weights);
-    const auto *x = static_cast<const block_q8_K *>(input);
-    for (int row = begin; row < end; ++row) {
-        __m256 acc = _mm256_setzero_ps();
-        for (int b = 0; b < 2; ++b) {
-            const auto &w = down[2 * row + b];
-            __m512i sum = _mm512_setzero_si512();
-            for (int j = 0; j < 4; ++j)
-                sum = _mm512_add_epi32(sum, iq3_partial(w, j, _mm512_loadu_si512(x[b].qs + 64*j)));
-            acc = expert_iq2_accumulate(sum, acc, half_to_float(w.d) * x[b].d);
-        }
-        out[row] = expert_iq2_finish(acc, 1.f);
-    }
-}
-
-template<class Block>
-SLAVE_WIDE void raw_iq3_gate_up(const void *gate, const void *up, const void *input,
-                                float *out, int begin, int end) {
-    const auto *g = static_cast<const Block *>(gate), *u = static_cast<const Block *>(up);
-    const auto *x = static_cast<const block_q8_K *>(input);
-    for (int r=begin; r<end; ++r) {
-        __m256 ag = _mm256_setzero_ps(), au = _mm256_setzero_ps();
-        for (int b=0; b<8; ++b) {
-            const auto &wg = g[r*8+b], &wu = u[r*8+b];
-            __m512i sg = _mm512_setzero_si512(), su = _mm512_setzero_si512();
-            for (int j=0; j<4; ++j) {
-                const __m512i q = _mm512_loadu_si512(x[b].qs+64*j);
-                sg = _mm512_add_epi32(sg, iq3_partial(wg,j,q));
-                su = _mm512_add_epi32(su, iq3_partial(wu,j,q));
-            }
-            ag = expert_iq2_accumulate(sg, ag, half_to_float(wg.d)*x[b].d);
-            au = expert_iq2_accumulate(su, au, half_to_float(wu.d)*x[b].d);
-        }
-        constexpr float scale = std::is_same_v<Block, block_iq3_s> ? 1.f : 0.25f;
-        const float gv = expert_iq2_finish(ag, scale), uv = expert_iq2_finish(au, scale);
-        out[r] = (gv / (1.f + std::exp(-gv))) * uv;
-    }
-}
-
-SLAVE_WIDE inline Iq2Vector expert_decode(const block_iq2_s &w, int group) {
-    return expert_iq2_decode(&w, group);
-}
-
 // Decode each weight group once for both tokens that reached this expert.
-template<class Block>
 SLAVE_WIDE void raw_gate_two_rows(const void *gate, const void *up, const void *const *inputs,
                                   float *const *out, int begin, int end) {
-    const auto *g = static_cast<const Block *>(gate);
-    const auto *u = static_cast<const Block *>(up);
+    const auto *g = static_cast<const block_iq2_s *>(gate);
+    const auto *u = static_cast<const block_iq2_s *>(up);
     const block_q8_K *x[]{static_cast<const block_q8_K *>(inputs[0]), static_cast<const block_q8_K *>(inputs[1])};
     for (int r = begin; r < end; ++r) {
         __m256 ag[2]{}, au[2]{};
@@ -208,8 +122,8 @@ SLAVE_WIDE void raw_gate_two_rows(const void *gate, const void *up, const void *
             const int i = r * 8 + b;
             __m512i sg[2]{}, su[2]{};
             for (int j = 0; j < 4; ++j) {
-                const auto wg = expert_decode(g[i], j);
-                const auto wu = expert_decode(u[i], j);
+                const auto wg = expert_iq2_decode(g + i, j);
+                const auto wu = expert_iq2_decode(u + i, j);
                 for (int t = 0; t < 2; ++t) {
                     const auto q = _mm512_loadu_si512(x[t][b].qs + 64*j);
                     sg[t] = _mm512_add_epi32(sg[t], expert_iq2_dot(wg, q));
@@ -222,9 +136,8 @@ SLAVE_WIDE void raw_gate_two_rows(const void *gate, const void *up, const void *
             }
         }
         for (int t = 0; t < 2; ++t) {
-            constexpr float scale = std::is_same_v<Block, block_iq2_s> ? 0.125f : std::is_same_v<Block, block_iq3_s> ? 1.f : 0.25f;
-            const float gv = expert_iq2_finish(ag[t], scale);
-            out[t][r] = (gv / (1.f + std::exp(-gv))) * expert_iq2_finish(au[t], scale);
+            const float gv = expert_iq2_finish(ag[t]);
+            out[t][r] = (gv / (1.f + std::exp(-gv))) * expert_iq2_finish(au[t]);
         }
     }
 }

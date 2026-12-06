@@ -7,20 +7,6 @@
 
 namespace slave::native {
 namespace {
-__global__ void pool_index_keys(const __half *raw, float *out, int width, int ratio, int groups,
-                                const int *positions, int positions_count) {
-    const int col = blockIdx.x * blockDim.x + threadIdx.x;
-    int group = blockIdx.y;
-    if (positions) {
-        group += positions[0] / ratio;
-        if (group > positions[positions_count - 1] / ratio) return;
-    }
-    if (group >= groups || col >= width) return;
-    const __half *p = raw + size_t(group) * ratio * width + col;
-    float total = __half2float(p[0]);
-    for (int j=1; j<ratio; ++j) total = __fadd_rn(total, __half2float(p[j*width]));
-    out[size_t(group)*width+col] = total * (1.f/ratio);
-}
 __global__ void unpack_iq4_rows(const block_iq4_nl *blocks, float *values, int pairs) {
     const int i = int(blockIdx.x * blockDim.x + threadIdx.x);
     if (i >= pairs) return;
@@ -31,6 +17,111 @@ __global__ void unpack_iq4_rows(const block_iq4_nl *blocks, float *values, int p
     float *out = values + (i / 16)*32 + lane;
     out[0] = d * kvalues_iq4nl[q & 15];
     out[16] = d * kvalues_iq4nl[q >> 4];
+}
+__device__ __forceinline__ uint32_t ple_system_read_u32(const uint32_t *p) {
+#if __CUDA_ARCH__ >= 700
+    uint32_t v;
+    asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+    return v;
+#else
+    return *reinterpret_cast<const volatile uint32_t *>(p);
+#endif
+}
+__device__ __forceinline__ uint16_t ple_system_read_u16(const uint16_t *p) {
+#if __CUDA_ARCH__ >= 700
+    uint16_t v;
+    asm volatile("ld.relaxed.sys.global.u16 %0, [%1];" : "=h"(v) : "l"(p) : "memory");
+    return v;
+#else
+    return *reinterpret_cast<const volatile uint16_t *>(p);
+#endif
+}
+__device__ __forceinline__ uint8_t ple_system_read_u8(const uint8_t *p) {
+#if __CUDA_ARCH__ >= 700
+    uint16_t v;
+    asm volatile("ld.relaxed.sys.global.u8 %0, [%1];" : "=h"(v) : "l"(p) : "memory");
+    return uint8_t(v);
+#else
+    return *reinterpret_cast<const volatile uint8_t *>(p);
+#endif
+}
+__global__ void publish_ple_mailbox(const int *ids, const int *positions, int count, PleMailbox *box) {
+    if (box->timed_out) return;
+    const int tid = threadIdx.x;
+    if (tid < count) box->tokens[tid] = ids[tid];
+    if (tid == 0) {
+        box->pos = positions[0];
+        box->count = count;
+    }
+    __threadfence_system();
+    __syncthreads();
+    if (tid == 0) {
+        const uint32_t next = box->published + 1;
+#if __CUDA_ARCH__ >= 700
+        asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(&box->published), "r"(next) : "memory");
+#else
+        *reinterpret_cast<volatile uint32_t *>(&box->published) = next;
+#endif
+    }
+}
+__global__ void wait_and_unpack_ple_iq4(PleMailbox *box, const block_iq4_nl *blocks, float *values, int pairs) {
+    if (threadIdx.x == 0) {
+        const uint32_t seq = ple_system_read_u32(&box->published);
+        uint64_t start;
+        asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(start));
+        while (!box->timed_out && ple_system_read_u32(&box->completed) != seq) {
+            uint64_t now;
+            asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(now));
+            if (now - start > 500000000ull) {
+                box->timed_out = 1;
+                __threadfence_system();
+                break;
+            }
+#if __CUDA_ARCH__ >= 700
+            __nanosleep(64);
+#endif
+        }
+    }
+    __syncthreads();
+    if (box->timed_out) return;
+    const int i = int(blockIdx.x * blockDim.x + threadIdx.x);
+    if (i >= pairs) return;
+    const auto *block = blocks + (i / 16);
+    const int lane = i % 16;
+    const int q = ple_system_read_u8(&block->qs[lane]);
+    const uint16_t d_bits = ple_system_read_u16(reinterpret_cast<const uint16_t *>(&block->d));
+    const float d = __half2float(*reinterpret_cast<const __half *>(&d_bits));
+    float *out = values + (i / 16) * 32 + lane;
+    out[0] = d * kvalues_iq4nl[q & 15];
+    out[16] = d * kvalues_iq4nl[q >> 4];
+}
+__device__ __forceinline__ float ple_exact_silu(float x) {
+    return __fdiv_rn(x, __fadd_rn(1.0f, expf(-x)));
+}
+__global__ void ple_state_conv4(const float *normed, float *state, int slot_stride, const int *back,
+                                const __half *taps, const float *gated, const float *residual,
+                                float *result, int channels, int tokens, int ngram, int slots) {
+    const int ch = blockIdx.x * blockDim.x + threadIdx.x;
+    if (ch >= channels) return;
+    const int h = 3 * ngram;
+    float buf[24];
+    const float *old = state + size_t(*back) * slot_stride + size_t(ch) * h;
+    for (int k = 0; k < h; ++k) buf[k] = old[k];
+    for (int t = 0; t < tokens; ++t) buf[h + t] = normed[size_t(t) * channels + ch];
+    for (int j = 0; j < slots; ++j) {
+        float *dst = state + size_t(j) * slot_stride + size_t(ch) * h;
+        for (int k = 0; k < h; ++k) dst[k] = buf[tokens - j + k];
+    }
+    const __half *w = taps + 4 * ch;
+    const float w0 = __half2float(w[0]), w1 = __half2float(w[1]), w2 = __half2float(w[2]), w3 = __half2float(w[3]);
+    for (int t = 0; t < tokens; ++t) {
+        float value = __fmul_rn(buf[t], w0);
+        value = __fadd_rn(value, __fmul_rn(buf[t + ngram], w1));
+        value = __fadd_rn(value, __fmul_rn(buf[t + 2 * ngram], w2));
+        value = __fadd_rn(value, __fmul_rn(buf[t + 3 * ngram], w3));
+        const size_t idx = size_t(t) * channels + ch;
+        result[idx] = __fadd_rn(residual[idx], __fadd_rn(gated[idx], ple_exact_silu(value)));
+    }
 }
 __global__ void ple_conv_four(const float *history, const __half *taps, const float *gated,
                               const float *residual, float *result, int channels, int stride, int dilation) {
@@ -43,7 +134,7 @@ __global__ void ple_conv_four(const float *history, const __half *taps, const fl
     for (int j=1; j<4; ++j)
         value = __fadd_rn(value, __fmul_rn(x[j*dilation], __half2float(w[j])));
     const size_t i = size_t(token)*channels+channel;
-    result[i] = __fadd_rn(residual[i], __fadd_rn(gated[i], ggml_cuda_op_silu_single(value)));
+    result[i] = __fadd_rn(residual[i], __fadd_rn(gated[i], ple_exact_silu(value)));
 }
 __global__ void gate_attention_rows(const float *attention, const float *query, block_q8_1 *out,
                                     int width, int stride, int head_dim) {
@@ -430,6 +521,58 @@ ggml_tensor *round_quantize(ggml_context *c, ggml_tensor *x) {
     slave_cuda_attach(node, launch_quant, nullptr);
     return node;
 }
+ggml_tensor *ple_mailbox_publish(ggml_context *c, ggml_tensor *ids, ggml_tensor *positions, PleMailbox *device_box) {
+    ggml_tensor *inputs[]{ids, positions};
+    auto *node = ggml_custom_4d(c, GGML_TYPE_I32, 1, 1, 1, 1, inputs, 2, require_cuda, 1, nullptr);
+    slave_cuda_attach(node, [](ggml_tensor *t, cudaStream_t stream, void *ctx) {
+        const int count = int(ggml_nelements(t->src[0]));
+        publish_ple_mailbox<<<1, 32, 0, stream>>>(
+            static_cast<const int *>(t->src[0]->data),
+            static_cast<const int *>(t->src[1]->data),
+            count, static_cast<PleMailbox *>(ctx));
+    }, device_box);
+    ggml_set_name(node, "ple_mailbox_publish");
+    return node;
+}
+ggml_tensor *ple_mailbox_unpack_iq4(ggml_context *c, ggml_tensor *dep0, ggml_tensor *dep1,
+                                    PleMailbox *device_box, const void *device_rows, int width, int total_rows) {
+    ggml_tensor *inputs[]{dep0, dep1};
+    auto *out = ggml_custom_4d(c, GGML_TYPE_F32, width, total_rows, 1, 1, inputs, 2, require_cuda, 1, nullptr);
+    std::memcpy(out->op_params + 6, &device_rows, sizeof(device_rows));
+    slave_cuda_attach(out, [](ggml_tensor *dst, cudaStream_t stream, void *ctx) {
+        const void *rows = nullptr;
+        std::memcpy(&rows, dst->op_params + 6, sizeof(rows));
+        const int pairs = int(ggml_nelements(dst) / 2);
+        wait_and_unpack_ple_iq4<<<(pairs + 127) / 128, 128, 0, stream>>>(
+            static_cast<PleMailbox *>(ctx), static_cast<const block_iq4_nl *>(rows),
+            static_cast<float *>(dst->data), pairs);
+    }, device_box);
+    ggml_set_name(out, "ple_mailbox_unpack");
+    return out;
+}
+ggml_tensor *ple_state_convolution(ggml_context *c, ggml_tensor *normed, ggml_tensor *state,
+                                   ggml_tensor *back, ggml_tensor *taps, ggml_tensor *gated,
+                                   ggml_tensor *residual, int ngram, int slots) {
+    ggml_tensor *inputs[]{normed, state, back, taps, gated, residual};
+    auto *out = ggml_custom_4d(c, GGML_TYPE_F32, residual->ne[0], residual->ne[1], residual->ne[2], 1,
+                               inputs, 6, require_cuda, 1, nullptr);
+    out->op_params[6] = ngram;
+    out->op_params[7] = slots;
+    slave_cuda_attach(out, [](ggml_tensor *dst, cudaStream_t stream, void *) {
+        const int channels = int(dst->ne[0] * dst->ne[1]), tokens = int(dst->ne[2]);
+        auto *st = dst->src[1];
+        ple_state_conv4<<<(channels + 127) / 128, 128, 0, stream>>>(
+            static_cast<const float *>(dst->src[0]->data),
+            static_cast<float *>(st->data), int(st->nb[1] / sizeof(float)),
+            static_cast<const int *>(dst->src[2]->data),
+            static_cast<const __half *>(dst->src[3]->data),
+            static_cast<const float *>(dst->src[4]->data),
+            static_cast<const float *>(dst->src[5]->data),
+            static_cast<float *>(dst->data), channels, tokens, dst->op_params[6], dst->op_params[7]);
+    }, nullptr);
+    ggml_set_name(out, "ple_state_conv4");
+    return out;
+}
 ggml_tensor *unpack_ple_rows(ggml_context *c, ggml_tensor *rows) {
     ggml_tensor *inputs[]{rows};
     auto *out = ggml_custom_4d(c, GGML_TYPE_F32, rows->ne[0], rows->ne[1], 1, 1, inputs, 1,
@@ -439,23 +582,6 @@ ggml_tensor *unpack_ple_rows(ggml_context *c, ggml_tensor *rows) {
         unpack_iq4_rows<<<(pairs + 127)/128,128,0,stream>>>(
             static_cast<const block_iq4_nl *>(dst->src[0]->data), static_cast<float *>(dst->data), pairs);
     }, nullptr);
-    return out;
-}
-ggml_tensor *qsa_pool_keys(ggml_context *c, ggml_tensor *raw, int ratio, int groups,
-                           ggml_tensor *cache, ggml_tensor *positions) {
-    ggml_tensor *inputs[]{raw,positions};
-    auto *out = cache ? ggml_custom_inplace(c,cache,inputs,2,require_cuda,1,nullptr)
-                      : ggml_custom_4d(c,GGML_TYPE_F32,raw->ne[0],groups,1,1,inputs,1,require_cuda,1,nullptr);
-    slave_cuda_attach(out, [](ggml_tensor *dst, cudaStream_t stream, void *data) {
-        const int ratio = int(reinterpret_cast<intptr_t>(data)), width = int(dst->ne[0]), groups = int(dst->ne[1]);
-        const auto *positions = dst->view_src ? dst->src[2] : nullptr;
-        const auto *raw = dst->src[positions ? 1 : 0];
-        const int count = positions ? int(ggml_nelements(positions)) : 0;
-        const int touched = positions ? std::min(groups, (count + 2*ratio - 2)/ratio) : groups;
-        pool_index_keys<<<dim3((width+127)/128,touched),128,0,stream>>>(
-            static_cast<const __half *>(raw->data),static_cast<float *>(dst->data),width,ratio,groups,
-            positions ? static_cast<const int *>(positions->data) : nullptr,count);
-    }, reinterpret_cast<void *>(intptr_t(ratio)));
     return out;
 }
 ggml_tensor *ple_convolution(ggml_context *c, ggml_tensor *history, ggml_tensor *taps,
@@ -474,8 +600,10 @@ ggml_tensor *ple_convolution(ggml_context *c, ggml_tensor *history, ggml_tensor 
     return out;
 }
 bool supports_round_q8_product(const ggml_tensor *weight) {
-    return weight->type == GGML_TYPE_Q6_K && ggml_is_matrix(weight) && ggml_is_contiguous(weight) &&
-           weight->buffer && !ggml_backend_buffer_is_host(weight->buffer) && weight->ne[0] % 512 == 0;
+    return ggml_is_matrix(weight) && ggml_is_contiguous(weight) &&
+           weight->buffer && !ggml_backend_buffer_is_host(weight->buffer) &&
+           ((weight->type == GGML_TYPE_Q6_K && weight->ne[0] % 512 == 0) ||
+            (weight->type == GGML_TYPE_Q8_0 && weight->ne[0] % 32 == 0));
 }
 ggml_tensor *round_q8_product(ggml_context *c, ggml_tensor *weight, ggml_tensor *q8) {
     ggml_tensor *inputs[]{weight, q8};

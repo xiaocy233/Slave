@@ -99,14 +99,15 @@ build/slave-cli generate --model Qwen3.6-35B-A3B-UD-IQ3_S.gguf --draft Qwen3.6-3
 
 ## Qwen4 分片与专家卸载
 
-Qwen4-35B-A3B 的 `qwen4exp` 路径支持四路超连接、Gated DeltaNet、稀疏注意力、PLE 和内置 MTP。将两片 GGUF 放在同一目录，只传入第一片。下面是在 8 GiB RTX 5060 Laptop 上使用的单请求配置。
+Qwen4-35B-A3B 的 `qwen4exp` 路径支持四路超连接、Gated DeltaNet、稀疏注意力、PLE 和内置 MTP，并将草稿与验证合并为单张 CUDA Graph 重放。将两片 GGUF 放在同一目录，只传入第一片。下面是在 8 GiB RTX 5060 Laptop 上运行内置 MTP 与动态专家缓存的示例。
 
 ```powershell
 & .\build\release\slave-cli.exe generate `
   --model 'D:\models\Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf' `
-  --chat --prompt 'What is 17 times 23?' --tokens 192 --ctx 512 --ubatch 8 `
-  --threads 1 --expert-threads 8 --draft-tokens 2 --pin-expert-layers 1 `
-  --gpu-experts 84 --expert-prefetch 5 --cpu-expert-cap 8
+  --prompt 'Explain why the square root of two is irrational.' --chat --thinking `
+  --ctx 10240 --ubatch 2048 --tokens 512 --draft-tokens 3 --mtp-vocab-tiles 256 `
+  --threads 1 --expert-threads 6 --pin-expert-layers 1 `
+  --gpu-experts 83 --expert-prefetch 6 --cpu-expert-cap 9
 ```
 
 ## C 接口

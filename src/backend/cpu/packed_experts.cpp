@@ -2,7 +2,6 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
-#include <cstdlib>
 #include <type_traits>
 #include <vector>
 
@@ -69,20 +68,6 @@ bool has_expert_vnni() {
 #endif
 #ifdef SLAVE_WIDE
 #include "raw_expert_vnni.hpp"
-#if defined(_MSC_VER) || defined(__GNUC__)
-#ifdef _MSC_VER
-#define SLAVE_VBMI
-bool has_expert_vbmi() {
-    int regs[4];
-    __cpuidex(regs, 7, 0);
-    return (regs[2] & 2) != 0;
-}
-#else
-#define SLAVE_VBMI __attribute__((target("f16c,avx512f,avx512bw,avx512dq,avx512vnni,avx512vbmi")))
-bool has_expert_vbmi() { return __builtin_cpu_supports("avx512vbmi"); }
-#endif
-#include "iq2_codes.hpp"
-#endif
 #endif
 
 template <bool Iq2> class Packed final : public PackedExperts {
@@ -341,25 +326,9 @@ RawExpertOps raw_expert_ops(ggml_type gate, ggml_type up, ggml_type down, int wi
     if (width == 2048 && inner == 512 && has_expert_vnni()) {
         if (gate == GGML_TYPE_IQ2_S && up == GGML_TYPE_IQ2_S) {
             ops.gate = raw_gate_up_rows;
-            ops.pair = raw_gate_two_rows<block_iq2_s>;
-#ifdef SLAVE_VBMI
-            if (std::getenv("SLAVE_CPU_VECTOR_CODES") && has_expert_vbmi())
-                ops.gate = vector_gate_up_rows;
-#endif
+            ops.pair = raw_gate_two_rows;
         }
         if (down == GGML_TYPE_IQ4_XS) ops.down = raw_down_rows;
-        const char *paired = std::getenv("SLAVE_Q4_CPU_PAIR");
-        const bool pair_iq3 = paired && std::atoi(paired) > 0;
-        if (gate == GGML_TYPE_IQ3_XXS && up == gate && (std::getenv("SLAVE_Q4_CPU_VNNI") || pair_iq3)) {
-            ops.gate = raw_iq3_gate_up<block_iq3_xxs>;
-            if (pair_iq3) ops.pair = raw_gate_two_rows<block_iq3_xxs>;
-        }
-        if (gate == GGML_TYPE_IQ3_S && up == gate && (std::getenv("SLAVE_Q4_IQ3_GATE") || pair_iq3)) {
-            ops.gate = raw_iq3_gate_up<block_iq3_s>;
-            if (pair_iq3) ops.pair = raw_gate_two_rows<block_iq3_s>;
-        }
-        if (down == GGML_TYPE_IQ3_S && std::getenv("SLAVE_Q4_IQ3_DOWN"))
-            ops.down = raw_iq3_s_down;
     }
 #endif
     return ops;

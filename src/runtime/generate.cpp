@@ -6,19 +6,11 @@
 #ifdef SLAVE_HAS_CUDA
 #include "backend/cuda/moe/gpu_moe.hpp"
 #endif
-#include "runtime/env.hpp"
 #include "graph/execution_limits.hpp"
 #include "draft_budget.hpp"
 #include <algorithm>
 #include <chrono>
-#include <cstdlib>
 #include <climits>
-#if defined(SLAVE_HAS_CUDA) && __has_include(<nvtx3/nvToolsExt.h>)
-#if defined(_WIN32) && !defined(NOMINMAX)
-#define NOMINMAX
-#endif
-#include <nvtx3/nvToolsExt.h>
-#endif
 
 namespace slave {
 namespace {
@@ -174,17 +166,14 @@ struct Session::State {
             ggml_backend_dev_memory(ggml_backend_get_device(devices.fast()), &available, &total);
             compact_q4 = total > 0 && total <= (size_t(10) << 30);
         }
-        grow_q4_context = devices.gpu && mixed && model.architecture.graph == BlockGraph::HyperConnection &&
-                          !drafter && !o.cpu_kv && !cb.place && !cb.host_kv && !cb.keep &&
-                          env_flag("SLAVE_Q4_GROW_KV",compact_q4);
+        grow_q4_context = compact_q4 && !drafter && !o.cpu_kv && !cb.place && !cb.host_kv && !cb.keep;
         if (devices.gpu && mixed && model.dimensions.used) {
             int count = model.dimensions.experts;
             int cap = o.resident >= 0 ? o.resident : std::min(count, 16);
             int work_rows = std::min(std::max(o.prefill_rows, width + 1), o.context);
-            if (grow_q4_context && env_flag("SLAVE_Q4_GROW_WORK",true)) work_rows = std::min(work_rows, 128);
+            if (grow_q4_context) work_rows = std::min(work_rows, 128);
             expert_workspace_rows = work_rows;
-            if (const char *threshold = std::getenv("SLAVE_Q4_TRIM_WORK"); grow_q4_context && threshold)
-                trim_experts_above = std::max(0, std::atoi(threshold));
+            if (grow_q4_context) trim_experts_above = 256;
             split = make_experts(model,
                                  model.dimensions.target_blocks(),
                                  model.dimensions.used, cap, o.expert_threads ? o.expert_threads : o.threads,
@@ -194,11 +183,6 @@ struct Session::State {
         if (o.mtp_vocab_tiles) {
 #ifdef SLAVE_HAS_CUDA
             auto *v = model.output_weight();
-            if (const char *tile = std::getenv("SLAVE_MTP_TILE_WIDTH"))
-                model.mtp_tile_width = std::atoi(tile);
-            if (model.mtp_tile_width < 8 || model.mtp_tile_width > 128 ||
-                (model.mtp_tile_width & (model.mtp_tile_width - 1)))
-                throw std::invalid_argument("MTP vocabulary tile width must be a power of two from 8 to 128");
             if (!devices.gpu || !mtp || width < 1 || model.architecture.graph == BlockGraph::FeatureDraft ||
                 v->type != GGML_TYPE_Q6_K || v->ne[0] != 2048 || v->ne[1] % 128 ||
                 o.mtp_vocab_tiles > v->ne[1] / model.mtp_tile_width)
@@ -209,12 +193,8 @@ struct Session::State {
 #endif
         }
 #ifdef SLAVE_HAS_CUDA
-        if (devices.gpu && mixed && o.pin_layers >= 0) {
-            if (model.architecture.graph == BlockGraph::HyperConnection && o.context <= 512)
-                model.minimum_graph_window = o.context;
-            if (const char *window = std::getenv("SLAVE_GRAPH_WINDOW"))
-                model.minimum_graph_window = std::clamp(std::atoi(window), 0, o.context);
-        }
+        if (devices.gpu && mixed && o.pin_layers >= 0 && model.architecture.graph == BlockGraph::HyperConnection)
+            model.minimum_graph_window = std::min(o.context, 512);
 #endif
         const int capacity = grow_q4_context ? std::min(o.context, 512) : o.context;
         allocated_prefill = grow_q4_context ? std::min(o.prefill_rows, 128) : o.prefill_rows;
@@ -254,8 +234,8 @@ struct Session::State {
             proposal = std::make_unique<Runner>(devices, model, model, cap, 0, false, cb,
                     std::span<const int>{}, &replacement->memory, nullptr, false, next_rows, true);
         if (!history.empty()) {
-            target->memory.copy_to(replacement->memory,position);
-            if (draft) draft->memory.copy_to(proposal->memory,position);
+            target->memory.copy_to(replacement->memory, position);
+            if (draft) draft->memory.copy_to(proposal->memory, position);
         }
         draft = std::move(proposal);
         target = std::move(replacement);
@@ -292,9 +272,9 @@ slave_result Session::State::append(const std::string &text, int limit) {
 #ifdef SLAVE_HAS_CUDA
     if (devices.gpu && model.architecture.graph == BlockGraph::HyperConnection) {
         auto *table = model.find("per_layer_token_embd.weight");
-        q4_graph = env_flag("SLAVE_Q4_SINGLE_GRAPH",true) && table && table->type == GGML_TYPE_IQ4_NL &&
+        q4_graph = table && table->type == GGML_TYPE_IQ4_NL &&
             table->buffer && ggml_backend_buffer_is_host(table->buffer) && ggml_is_contiguous(table);
-        q4_proposal = q4_graph || env_flag("SLAVE_Q4_JOINED",true);
+        q4_proposal = true;
     }
 #endif
     const bool joined_mtp = mtp && split && o.pin_layers >= 0 &&
@@ -304,15 +284,8 @@ slave_result Session::State::append(const std::string &text, int limit) {
                               !cb.keep && !cb.place && !target->memory.host_buffer &&
                               !draft->memory.host_buffer;
     const bool choose_depth = auto_mtp && joined_round;
-    const bool q4_adaptive = q4_graph && joined_round && width >= 2 && width <= 4 && env_flag("SLAVE_Q4_DYNAMIC_DEPTH");
-    MtpDepthBudget depth_budget;
-    const bool split_proposal = joined_mtp && joined_round && ((q4_proposal && !q4_graph) || std::getenv("SLAVE_SEPARATE_PROPOSAL"));
-    const char *lookup_length = std::getenv("SLAVE_MTP_LOOKUP");
-    const int match = joined_mtp && joined_round && lookup_length ? std::clamp(std::atoi(lookup_length), 0, 8) : 0;
-    const char *neural_steps = std::getenv("SLAVE_Q4_MTP_STEPS");
-    const bool extend = q4_proposal && split_proposal && match && neural_steps && width > 1;
-    int mtp_depth = extend ? std::clamp(std::atoi(neural_steps),1,width) : choose_depth ? 2 : width;
-    std::vector<int> lookup_history;
+    const bool split_proposal = joined_mtp && joined_round && q4_proposal && !q4_graph;
+    int mtp_depth = choose_depth ? 2 : width;
     double hits = 3, trials = 4;
     auto tokens = vocab.tokenize(text, o.chat, started, o.thinking);
     if (tokens.empty() || history.size() + tokens.size() > size_t(o.context - limit))
@@ -322,9 +295,9 @@ slave_result Session::State::append(const std::string &text, int limit) {
 #ifdef SLAVE_HAS_CUDA
     int resume_draft_slots = 0;
     if (grow_q4_context && mtp && split && model.mtp_cache) {
-        const char *threshold = std::getenv("SLAVE_Q4_MTP_PAUSE_AT");
-        const int new_rows = int(history.size()+tokens.size()) - position;
-        if (threshold && std::atoi(threshold) > 0 && new_rows >= std::atoi(threshold)) {
+        constexpr int pause_at = 960;
+        const int new_rows = int(history.size() + tokens.size()) - position;
+        if (new_rows >= pause_at) {
             // A prompt seeds keys and values for the draft layer but never
             // invokes its routed FFN. Give this storage to the prefill graph.
             ggml_backend_synchronize(devices.fast());
@@ -352,8 +325,7 @@ slave_result Session::State::append(const std::string &text, int limit) {
         split->place(cb, 0);
     }
     int next = -1;
-    const char *serial_limit = q4_graph && split && draft ? std::getenv("SLAVE_Q4_SERIAL_PREFILL") : nullptr;
-    const int serial_prefill = serial_limit ? std::max(0, std::atoi(serial_limit)) : 0;
+    const int serial_prefill = grow_q4_context && q4_graph && split && draft ? 512 : 0;
     while (position < prompt) {
         auto chunk = std::span<const int>(history).subspan(position, std::min(o.prefill_rows, prompt - position));
         if (joined_round && !split && limit > 2 && position + int(chunk.size()) == prompt)
@@ -370,7 +342,6 @@ slave_result Session::State::append(const std::string &text, int limit) {
                 draft->release_prefill_plans();
             }
         }
-        if (split) split->commit_rows(int(chunk.size()));
         position += int(chunk.size());
         rollback = 0;
     }
@@ -380,7 +351,7 @@ slave_result Session::State::append(const std::string &text, int limit) {
         if (draft) draft->release_plans();
         expert_workspace_rows = std::max(width + 1, std::min(128, trim_experts_above));
         split->reserve_rows(expert_workspace_rows, true);
-    } else if (q4_proposal && split && env_flag("SLAVE_Q4_RELEASE_PREFILL",grow_q4_context)) {
+    } else if (q4_proposal && split && grow_q4_context) {
         target->release_prefill_plans();
         if (draft) draft->release_prefill_plans();
     }
@@ -401,23 +372,8 @@ slave_result Session::State::append(const std::string &text, int limit) {
         auto piece = vocab.piece(token);
         return cb.token(cb.user, token, piece.data(), piece.size()) != 0;
     };
-    if (grow_q4_context && joined_round) {
-        if (const char *ahead = std::getenv("SLAVE_Q4_VERIFY_LOOKAHEAD")) {
-            // Choose one KV mask shape ahead of a boundary. Actual positions
-            // and the causal mask still come from the tokens in this round.
-            const int extra = std::clamp(std::atoi(ahead), 0, limit);
-            target->request_verify_window = extra ? std::min(o.context, prompt + extra) : 0;
-        }
-    }
-    if (split) split->decode_begin();
     bool active = emit(next);
     const auto first = Clock::now();
-#if defined(SLAVE_HAS_CUDA) && __has_include(<nvtx3/nvToolsExt.h>)
-    struct DecodeRange {
-        nvtxRangeId_t id = nvtxRangeStartA("slave.decode");
-        ~DecodeRange() { nvtxRangeEnd(id); }
-    } decode_range;
-#endif
     int rounds = 0, proposed = 0, accepted = 0, rollbacks = 0;
     std::vector<float> confidence;
     const bool score = devices.gpu && draft && !mtp && !cb.keep;
@@ -433,7 +389,7 @@ slave_result Session::State::append(const std::string &text, int limit) {
         // The final output position never needs a draft or another expert row.
         const int remaining = prompt + limit - int(history.size()) - 1;
         const int ceiling = std::min(width, o.context - position - 1);
-        auto continuation = (choose_depth || match) && remaining > 0 ? lookup(history, ceiling, match ? match : 6) : std::vector<int>{};
+        auto continuation = choose_depth && remaining > 0 ? lookup(history, ceiling, 6) : std::vector<int>{};
         const bool reuse = !continuation.empty() && int(continuation.size()) == ceiling;
         const int depth = reuse ? ceiling : mtp_depth;
         const int k = std::min(depth, remaining);
@@ -455,32 +411,11 @@ slave_result Session::State::append(const std::string &text, int limit) {
         if (reuse) {
             live = mtp_rows(continuation);
             block.insert(block.end(), continuation.begin(), continuation.end());
-            if (match) {
-                split->live_rows(int(block.size()));
-                picks = target->run(Pass::VerifyKnown, position, rollback, block, nullptr, draft.get());
-                seeded_mtp = true;
-            }
         } else if (split_proposal && draft_width > 0 && k > 0) {
             block.resize(draft_width + 1, anchor);
             auto guesses = target->run(Pass::MtpPropose, position, rollback, block, nullptr, draft.get());
             live = mtp_rows(guesses);
             std::copy(guesses.begin(), guesses.end(), block.begin() + 1);
-            if (extend && live == int(block.size()) && !vocab.stop(block.back())) {
-                const int room = std::min(ceiling, remaining) - int(guesses.size());
-                if (room > 0) {
-                    // A matching continuation can extend the neural draft without
-                    // another head projection. Every extra token is target-verified.
-                    auto past = std::span<const int>(history).last(std::min<size_t>(history.size(),520));
-                    lookup_history.assign(past.begin(),past.end());
-                    lookup_history.insert(lookup_history.end(),guesses.begin(),guesses.end());
-                    auto tail = lookup(lookup_history, room, match);
-                    for (int id : tail) {
-                        block.push_back(id);
-                        ++live;
-                        if (vocab.stop(id)) break;
-                    }
-                }
-            }
             split->live_rows(int(block.size()));
             picks = target->run(Pass::VerifyKnown, position, rollback, block, nullptr, draft.get());
             seeded_mtp = true;
@@ -570,10 +505,6 @@ slave_result Session::State::append(const std::string &text, int limit) {
         // Only the emitted, materialized prefix survives. A bonus token stays
         // pending until the next verify or the next user turn's prefill.
         rollback = physical - keep;
-        if (q4_adaptive && !reuse && active && live == depth+1 && physical == live) {
-            depth_budget.observe(depth,keep-1,std::chrono::duration<double,std::milli>(verify_end-round_start).count());
-            mtp_depth = depth_budget.select(width,depth);
-        }
         if (choose_depth && !reuse && active && live > 1) {
             // A rejection tests one prediction. Its unvisited suffix supplies
             // no evidence about the next draft. Hysteresis keeps both graphs hot.
@@ -585,7 +516,6 @@ slave_result Session::State::append(const std::string &text, int limit) {
         if (adapt && !confidence.empty())
             budget.observe(confidence, live - 1, keep - 1,
                            std::chrono::duration<double, std::milli>(verify_end - round_start).count());
-        if (split) split->commit_rows(keep);
         position += keep;
         if (seeded_mtp) target->commit_mtp(*draft, keep);
         deferred_rows = draft && !injected && !seeded_mtp ? keep : 0;

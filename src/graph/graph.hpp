@@ -10,20 +10,23 @@
 namespace slave::native {
 struct LayerState {
     Tensor *k = nullptr, *v = nullptr, *conv = nullptr, *recurrent = nullptr, *feature = nullptr;
-    Tensor *ple = nullptr, *index_keys = nullptr, *index_pooled = nullptr;
+    Tensor *ple = nullptr, *index_keys = nullptr;
 #if defined(SLAVE_HAS_METAL) || defined(SLAVE_HAS_CUDA)
     Tensor *updates = nullptr;
 #endif
 };
 struct PleGraphLookup;
+#ifdef SLAVE_HAS_CUDA
+void service_ple_lookup(PleGraphLookup &);
+void check_ple_lookup(const PleGraphLookup &);
+#endif
 struct Memory {
     Arena fast_arena, host_arena;
     Buffer fast_buffer, host_buffer;
     std::vector<LayerState> layers;
     std::vector<int> token_history;
     Tensor *final_hidden = nullptr, *pending = nullptr, *chain = nullptr;
-    Tensor *proposal_tiles = nullptr, *proposal_rows = nullptr;
-    int proposal_history = 0;
+    Tensor *proposal_tiles = nullptr;
     int capacity, slots;
 #if defined(SLAVE_HAS_METAL) || defined(SLAVE_HAS_CUDA)
     Tensor *update_control = nullptr;
@@ -74,7 +77,6 @@ class Plan {
     std::shared_ptr<PleGraphLookup> ple_graph_lookup;
     std::vector<int> ple_indices;
     std::vector<float> ple_values;
-    bool predict_before_attention = false;
     std::vector<int32_t> position_values;
     std::unordered_map<Tensor *, Tensor *> ggml_q8;
     std::map<std::pair<Tensor *, Tensor *>, Tensor *> joint_outputs;
@@ -94,11 +96,10 @@ class Plan {
     Tensor *cache(Tensor *, Tensor *);
     Tensor *attention(int, Tensor *);
     Tensor *linear(int, Tensor *);
-    Tensor *ffn(int, Tensor *, Tensor **shared = nullptr, Tensor **shared_gate = nullptr,
-                Tensor *residual = nullptr, Tensor *hc_gate = nullptr);
+    Tensor *ffn(int, Tensor *, Tensor **shared = nullptr, Tensor **shared_gate = nullptr);
     void build();
     void inject();
-    Tensor *mtp(Tensor *conditioning = nullptr, int seed_offset = 0, bool carry_last = true);
+    Tensor *mtp(Tensor *conditioning = nullptr);
     void mtp_propose(const DraftContext &draft);
     void mtp_verify(const DraftContext &draft);
     void qwen4();
@@ -123,7 +124,6 @@ class Runner {
     const Memory *source;
     Experts *split;
     int bucket = 0;
-    int keep_decode_window = 0;
 
   public:
     uint64_t replays = 0;
@@ -140,11 +140,9 @@ class Runner {
     } pending;
     // Graphs reference state buffers. Release the graphs first.
     std::map<std::pair<Pass, int>, std::unique_ptr<Plan>> plans;
-    std::map<std::pair<Pass, int>, std::unique_ptr<Plan>> decode_windows;
 
   public:
     int builds = 0, runs = 0;
-    int request_verify_window = 0;
     void start_recording(int pos, int rows, Runner &draft);
     void finish_recording();
     void release_plans();

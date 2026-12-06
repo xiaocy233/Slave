@@ -1,14 +1,27 @@
 #pragma once
 #include "ggml.h"
+#include <cstdint>
 
 namespace slave::native {
+struct PleMailbox {
+    alignas(64) uint32_t published;
+    int32_t pos;
+    int32_t count;
+    int32_t tokens[16];
+    alignas(64) uint32_t completed;
+    int32_t timed_out;
+};
 inline bool supports_round_norm(int64_t width) { return width == 2048 || width == 4096; }
 bool supports_round_q8_product(const ggml_tensor *weight);
+ggml_tensor *ple_mailbox_publish(ggml_context *, ggml_tensor *ids, ggml_tensor *positions, PleMailbox *device_box);
+ggml_tensor *ple_mailbox_unpack_iq4(ggml_context *, ggml_tensor *dep0, ggml_tensor *dep1,
+                                    PleMailbox *device_box, const void *device_rows, int width, int total_rows);
 ggml_tensor *unpack_ple_rows(ggml_context *, ggml_tensor *rows);
 ggml_tensor *ple_convolution(ggml_context *, ggml_tensor *history, ggml_tensor *taps,
                              ggml_tensor *gated, ggml_tensor *residual);
-ggml_tensor *qsa_pool_keys(ggml_context *, ggml_tensor *raw, int ratio, int groups,
-                           ggml_tensor *cache = nullptr, ggml_tensor *positions = nullptr);
+ggml_tensor *ple_state_convolution(ggml_context *, ggml_tensor *normed, ggml_tensor *state,
+                                   ggml_tensor *back, ggml_tensor *taps, ggml_tensor *gated,
+                                   ggml_tensor *residual, int ngram, int slots);
 ggml_tensor *hc_norm_q8(ggml_context *, ggml_tensor *x, ggml_tensor *scale, float eps,
                         ggml_tensor *&normalized, ggml_tensor *&packed, ggml_tensor **combined = nullptr);
 ggml_tensor *hc_activate(ggml_context *, ggml_tensor *projection, int branches,

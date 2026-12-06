@@ -61,7 +61,6 @@ struct Weights : Part {
     Buffer router_word_buffer;
     std::unordered_map<const Tensor *, Tensor *> router_words;
     std::unordered_map<const Tensor *, ProjectionSlice> projections, kv_projections;
-    std::unordered_set<const Tensor *> q8_panels, q6_planes, q8_planes;
     std::unordered_map<std::string, Tensor *> by_name;
     const Architecture &architecture;
     const ModelDimensions dimensions;

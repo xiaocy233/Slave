@@ -111,12 +111,10 @@ void launch(ggml_tensor *out, cudaStream_t stream, void *) {
 // Keep the reference float2 loads, FMA order and two-level 256-thread
 // reduction. Four causal verification rows share each router weight load.
 __global__ void project_router_four(const float2 *weights, const float2 *inputs,
-                                    float *out, int rows, int stride,
-                                    const float2 *second, int first_rows) {
+                                    float *out, int rows, int stride) {
     const int tid = threadIdx.x, lane = tid % 32, warp = tid / 32;
     constexpr int pairs = 1024;
-    const float2 *w = blockIdx.x < first_rows ? weights + blockIdx.x * pairs :
-                                                second + (blockIdx.x - first_rows) * pairs;
+    const float2 *w = weights + size_t(blockIdx.x) * pairs;
     float sums[4]{};
 #pragma unroll
     for (int j = 0; j < pairs; j += 256) {
@@ -143,15 +141,13 @@ __global__ void project_router_four(const float2 *weights, const float2 *inputs,
 void invalid(ggml_tensor *, int, int, void *) { GGML_ABORT("route256x8 requires CUDA"); }
 } // namespace
 
-ggml_tensor *router_projection_four(ggml_context *c, ggml_tensor *weight, ggml_tensor *x, ggml_tensor *second) {
-    ggml_tensor *inputs[]{weight, x, second};
-    const int64_t rows = weight->ne[1] + (second ? second->ne[1] : 0);
-    auto *out = ggml_custom_4d(c, GGML_TYPE_F32, rows, 4, 1, 1, inputs, second ? 3 : 2, invalid, 1, nullptr);
+ggml_tensor *router_projection_four(ggml_context *c, ggml_tensor *weight, ggml_tensor *x) {
+    ggml_tensor *inputs[]{weight, x};
+    auto *out = ggml_custom_4d(c, GGML_TYPE_F32, weight->ne[1], 4, 1, 1, inputs, 2, invalid, 1, nullptr);
     slave_cuda_attach(out, [](ggml_tensor *t, cudaStream_t stream, void *) {
         project_router_four<<<unsigned(t->ne[0]), 256, 0, stream>>>(static_cast<const float2 *>(t->src[0]->data),
             static_cast<const float2 *>(t->src[1]->data), static_cast<float *>(t->data),
-            int(t->ne[0]), int(t->src[1]->nb[1] / sizeof(float2)),
-            t->src[2] ? static_cast<const float2 *>(t->src[2]->data) : nullptr, int(t->src[0]->ne[1]));
+            int(t->ne[0]), int(t->src[1]->nb[1] / sizeof(float2)));
     }, nullptr);
     return out;
 }
@@ -169,29 +165,6 @@ ggml_tensor *route256x8(ggml_context *c, ggml_tensor *logits, ggml_tensor *&ids,
     static_assert(sizeof(int32_t) == sizeof(float));
     ids->type = GGML_TYPE_I32;
     weights = ggml_view_2d(c, out, used, logits->ne[1], out->nb[1], out->nb[2]);
-    return out;
-}
-namespace {
-__global__ void sum_shared(const float *down, const float *weights, const float *shared, float *out, int width) {
-    const int d = blockIdx.x * blockDim.x + threadIdx.x;
-    if (d >= width) return;
-    float sum = __fmul_rn(down[d], weights[0]);
-#pragma unroll
-    for (int e = 1; e < 8; ++e)
-        sum = __fadd_rn(sum, __fmul_rn(down[e * width + d], weights[e]));
-    out[d] = __fadd_rn(sum, shared[d]);
-}
-}
-ggml_tensor *routed_sum8(ggml_context *c, ggml_tensor *down, ggml_tensor *weights, ggml_tensor *shared) {
-    ggml_tensor *inputs[]{down, weights, shared};
-    auto *out = ggml_custom_4d(c, GGML_TYPE_F32, down->ne[0], 1, 1, 1, inputs, 3, invalid, 1, nullptr);
-    slave_cuda_attach(out, [](ggml_tensor *t, cudaStream_t stream, void *) {
-        const int width = int(t->ne[0]);
-        sum_shared<<<(width + 127) / 128, 128, 0, stream>>>(static_cast<const float *>(t->src[0]->data),
-            static_cast<const float *>(t->src[1]->data), static_cast<const float *>(t->src[2]->data),
-            static_cast<float *>(t->data), width);
-        if (cudaPeekAtLastError() != cudaSuccess) GGML_ABORT("MTP expert sum launch failed");
-    }, nullptr);
     return out;
 }
 ggml_tensor *draft_q4_experts(ggml_context *c, ggml_tensor *gate, ggml_tensor *up, ggml_tensor *down,
@@ -221,17 +194,34 @@ __global__ void restore_routers(const unsigned short *words, float *out, int cou
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < count) out[i] = restored_float(words[i]);
 }
-template<int Columns>
+template<int Columns, bool Aligned2>
 __global__ void router_words_mv(const unsigned short *words, const float *x, float *out, int rows, int stride) {
-    const auto *w = reinterpret_cast<const unsigned *>(words + blockIdx.x * 2048);
+    const auto *w = reinterpret_cast<const unsigned *>(words + size_t(blockIdx.x) * 2048);
     float values[Columns]{};
-    for (int k = threadIdx.x; k < 1024; k += blockDim.x) {
-        const unsigned pair = w[k];
-        const float a = restored_float(pair), b = __uint_as_float(pair & 0xffff0000u);
+    if constexpr (Aligned2) {
+        const auto *x2 = reinterpret_cast<const float2 *>(x);
+        const int stride2 = stride / 2, tid = threadIdx.x;
 #pragma unroll
-        for (int j = 0; j < Columns; ++j) {
-            values[j] = fmaf(a, x[j * stride + 2*k], values[j]);
-            values[j] = fmaf(b, x[j * stride + 2*k + 1], values[j]);
+        for (int base = 0; base < 1024; base += 256) {
+            const int k = base + tid;
+            const unsigned pair = w[k];
+            const float a = restored_float(pair), b = __uint_as_float(pair & 0xffff0000u);
+#pragma unroll
+            for (int j = 0; j < Columns; ++j) {
+                const float2 xv = x2[j * stride2 + k];
+                values[j] = fmaf(a, xv.x, values[j]);
+                values[j] = fmaf(b, xv.y, values[j]);
+            }
+        }
+    } else {
+        for (int k = threadIdx.x; k < 1024; k += blockDim.x) {
+            const unsigned pair = w[k];
+            const float a = restored_float(pair), b = __uint_as_float(pair & 0xffff0000u);
+#pragma unroll
+            for (int j = 0; j < Columns; ++j) {
+                values[j] = fmaf(a, x[j * stride + 2*k], values[j]);
+                values[j] = fmaf(b, x[j * stride + 2*k + 1], values[j]);
+            }
         }
     }
     __shared__ float warp_sums[Columns][8];
@@ -265,12 +255,17 @@ ggml_tensor *router_word_product(ggml_context *c, ggml_tensor *words, ggml_tenso
         const auto *x = static_cast<const float *>(t->src[1]->data);
         auto *y = static_cast<float *>(t->data);
         const int rows = int(t->ne[0]), stride = int(t->src[1]->nb[1] / sizeof(float));
-        switch (t->ne[1]) {
-            case 1: router_words_mv<1><<<rows,256,0,stream>>>(w,x,y,rows,stride); break;
-            case 2: router_words_mv<2><<<rows,256,0,stream>>>(w,x,y,rows,stride); break;
-            case 3: router_words_mv<3><<<rows,256,0,stream>>>(w,x,y,rows,stride); break;
-            default: router_words_mv<4><<<rows,256,0,stream>>>(w,x,y,rows,stride); break;
-        }
+        const bool aligned = (reinterpret_cast<uintptr_t>(x) & 7u) == 0 && (stride & 1) == 0;
+        auto dispatch = [&]<bool A>() {
+            switch (t->ne[1]) {
+                case 1: router_words_mv<1, A><<<rows,256,0,stream>>>(w,x,y,rows,stride); break;
+                case 2: router_words_mv<2, A><<<rows,256,0,stream>>>(w,x,y,rows,stride); break;
+                case 3: router_words_mv<3, A><<<rows,256,0,stream>>>(w,x,y,rows,stride); break;
+                default: router_words_mv<4, A><<<rows,256,0,stream>>>(w,x,y,rows,stride); break;
+            }
+        };
+        if (aligned) dispatch.template operator()<true>();
+        else dispatch.template operator()<false>();
         if (cudaPeekAtLastError() != cudaSuccess) GGML_ABORT("Router projection launch failed");
     }, nullptr);
     return out;
