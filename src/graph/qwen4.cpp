@@ -1,4 +1,8 @@
 #include "graph.hpp"
+#ifdef SLAVE_HAS_METAL
+#include "backend/metal/operators.hpp"
+#include "spec_ops.hpp"
+#endif
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -45,7 +49,17 @@ Tensor *Plan::qwen4_pick(Tensor *x) {
         return ggml_argmax(c, logits);
     }
 #endif
-    return ggml_argmax(c, mm(w, x));
+    auto *logits = mm(w, x);
+#ifdef SLAVE_HAS_METAL
+    if (devices.gpu && w->buffer && !ggml_backend_buffer_is_host(w->buffer)) {
+        Tensor *ids = nullptr, *unused = nullptr;
+        auto *result = draft_top(c, logits, false, ids, unused);
+        ggml_backend_sched_set_tensor_backend(sched, result->src[0], devices.fast());
+        ggml_backend_sched_set_tensor_backend(sched, result, devices.fast());
+        return ids;
+    }
+#endif
+    return ggml_argmax(c, logits);
 }
 
 Tensor *Plan::mix(Tensor *&x, int i, std::string name, Tensor **inject) {
@@ -74,7 +88,7 @@ Tensor *Plan::mix(Tensor *&x, int i, std::string name, Tensor **inject) {
     Tensor *low = nullptr;
     if (merged) {
         const int rank = int(w("up")->ne[0]);
-        if (merged->ne[0] != flattened->ne[0] || merged->ne[1] != rank + s.hc)
+        if (!ggml_is_matrix(merged) || merged->ne[0] != flattened->ne[0] || merged->ne[1] != rank + s.hc)
             throw std::runtime_error("Invalid merged hyperconnection projection");
         Tensor *both = nullptr;
 #ifdef SLAVE_HAS_CUDA
@@ -96,10 +110,14 @@ Tensor *Plan::mix(Tensor *&x, int i, std::string name, Tensor **inject) {
         {
             both = ggml_scale(c, both, 1.f / s.hc);
             low = ggml_view_2d(c, both, rank, rows, both->nb[1], 0);
+#ifndef SLAVE_HAS_METAL
             if (rows > 1) low = ggml_cont(c, low);
+#endif
             if (inject) {
                 injection = ggml_view_2d(c, both, s.hc, rows, both->nb[1], size_t(rank) * sizeof(float));
+#ifndef SLAVE_HAS_METAL
                 if (rows > 1) injection = ggml_cont(c, injection);
+#endif
             }
         }
     } else {
@@ -108,7 +126,11 @@ Tensor *Plan::mix(Tensor *&x, int i, std::string name, Tensor **inject) {
     }
     if (!lo) {
         lo = ggml_silu(c, low);
+#ifdef SLAVE_HAS_METAL
+        if (inject) *inject = injection; // The Metal residual kernel consumes the pre-activation.
+#else
         if (inject) *inject = ggml_scale(c, ggml_sigmoid(c, injection), 2.f);
+#endif
     }
     auto *up = w("up");
 #ifdef SLAVE_HAS_CUDA
@@ -126,6 +148,15 @@ Tensor *Plan::mix(Tensor *&x, int i, std::string name, Tensor **inject) {
     return ggml_dsv4_hc_pre_gated(c, normalized, gate, 1.f / s.hc);
 }
 Tensor *Plan::combine(Tensor *residual, Tensor *output, Tensor *inject) {
+#ifdef SLAVE_HAS_METAL
+    if (devices.gpu && target.resident_backbone && s.hc <= 32 && s.hidden % 32 == 0 &&
+        ggml_is_contiguous(residual) && output->nb[0] == sizeof(float) && inject->nb[0] == sizeof(float)) {
+        auto *out = metal_hc_combine(c, residual, output, inject);
+        ggml_backend_sched_set_tensor_backend(sched, out, devices.fast());
+        return out;
+    }
+    inject = ggml_scale(c, ggml_sigmoid(c, inject), 2.f);
+#endif
     return ggml_dsv4_hc_post(c, output, residual, inject, nullptr);
 }
 static void hash_ple_rows(const Shape &s, int pos, std::span<const int> tokens,
@@ -160,6 +191,9 @@ void Plan::hash(int pos, std::span<const int> tokens) {
     hash_ple_rows(s, pos, tokens, mem.token_history, rows);
     if (!ple_input) {
         ggml_backend_tensor_set(hash_rows, rows.data(), 0, rows.size() * sizeof(int));
+#ifdef __APPLE__
+        model.prefetch_rows(*ple_table, rows);
+#endif
         return;
     }
     const auto bytes = ggml_nbytes(ple_input);
@@ -241,30 +275,29 @@ void check_ple_lookup(const PleGraphLookup &p) {
         throw std::runtime_error("GPU timed out waiting for PLE mailbox rows");
 }
 #endif
-Tensor *Plan::ple(int i, Tensor *x, Tensor *pending) {
-    auto *table = model.get("per_layer_token_embd.weight");
+Tensor *Plan::ple_embedding(Tensor *dependency, Tensor *published) {
+    auto *table = ple_table = model.get("per_layer_token_embd.weight");
+    for (size_t h = 0; h < s.offsets.size(); ++h) {
+        if (s.offsets[h] > uint64_t(table->ne[1]) || s.moduli[h] > uint64_t(table->ne[1]) - s.offsets[h] ||
+            s.offsets[h] + s.moduli[h] > uint64_t(INT32_MAX))
+            throw std::runtime_error("Invalid PLE row range");
+    }
     Tensor *selected;
 #ifdef SLAVE_HAS_CUDA
     if (devices.gpu && table->type == GGML_TYPE_IQ4_NL &&
         table->buffer && ggml_backend_buffer_is_host(table->buffer) && ggml_is_contiguous(table)) {
-        for (size_t h = 0; h < s.offsets.size(); ++h) {
-            if (s.offsets[h] > uint64_t(table->ne[1]) || s.moduli[h] > uint64_t(table->ne[1]) - s.offsets[h] ||
-                s.offsets[h] + s.moduli[h] > uint64_t(INT32_MAX))
-                throw std::runtime_error("Invalid PLE row range");
-        }
         if (pass == Pass::Verify && draft_ids && control && !mem.host_buffer && n <= 16) {
-            if (!pending) {
+            if (!published) {
                 ple_graph_lookup = std::make_shared<PleGraphLookup>(s, table, mem.token_history, n);
-                pending = ple_mailbox_publish(c, ids, positions, ple_graph_lookup->dev_box);
-                ggml_backend_sched_set_tensor_backend(sched, pending, devices.fast());
-                expand(pending);
+                published = ple_mailbox_publish(c, ids, positions, ple_graph_lookup->dev_box);
+                ggml_backend_sched_set_tensor_backend(sched, published, devices.fast());
+                expand(published);
             }
-            selected = ple_mailbox_unpack_iq4(c, pending, x, ple_graph_lookup->dev_box,
+            selected = ple_mailbox_unpack_iq4(c, published, dependency, ple_graph_lookup->dev_box,
                                               ple_graph_lookup->dev_rows, int(table->ne[0]),
                                               n * int(s.offsets.size()));
             ggml_backend_sched_set_tensor_backend(sched, selected, devices.fast());
         } else {
-            ple_table = table;
             ple_input = input(GGML_TYPE_IQ4_NL, int(table->ne[0]), n * int(s.offsets.size()));
             ggml_backend_sched_set_tensor_backend(sched, ple_input, devices.fast());
             ple_staging.reset(ggml_backend_buft_alloc_buffer(ggml_backend_cuda_host_buffer_type(), ggml_nbytes(ple_input)));
@@ -279,7 +312,9 @@ Tensor *Plan::ple(int i, Tensor *x, Tensor *pending) {
         selected = ggml_get_rows(c, table, hash_rows);
         ggml_backend_sched_set_tensor_backend(sched, selected, devices.cpu.get());
     }
-    auto *emb = ggml_reshape_2d(c, selected, table->ne[0] * s.offsets.size(), n);
+    return ggml_reshape_2d(c, selected, table->ne[0] * s.offsets.size(), n);
+}
+Tensor *Plan::ple(int i, Tensor *x, Tensor *emb) {
     auto gamma = [&](const char *key) { return ggml_reshape_2d(c, weight(i, key), s.hidden, s.hc); };
     auto *key = ggml_reshape_3d(c, project(i, "ple_key.weight", emb), s.hidden, s.hc, n);
     auto *q = norm(x, gamma("ple_norm_query.weight"));
@@ -341,7 +376,7 @@ void Plan::qwen4() {
     if (!s.swa.empty()) swa_mask = make_mask(s.window);
     auto *emb = token_rows(target.get("token_embd.weight"));
     auto *x = ggml_repeat_4d(c, ggml_reshape_3d(c, emb, s.hidden, 1, n), s.hidden, s.hc, n, 1);
-    Tensor *ple_pending = nullptr;
+    Tensor *ple_pending = nullptr, *ple_emb = nullptr;
 #ifdef SLAVE_HAS_CUDA
     if (devices.gpu && pass == Pass::Verify && draft_ids && control && !mem.host_buffer && n <= 16 &&
         s.ple_layer > 0) {
@@ -354,10 +389,16 @@ void Plan::qwen4() {
             expand(ple_pending);
         }
     }
+#else
+    if (s.ple_layer >= 0 && s.ple_layer < s.layers) {
+        // Gather file-backed rows before the GPU backbone to avoid a mid-graph host round trip.
+        ple_emb = ple_embedding(nullptr, nullptr);
+        expand(ple_emb);
+    }
 #endif
     for (int i = 0; i < s.layers; ++i) {
         if (i == s.ple_layer)
-            x = ple(i, x, ple_pending);
+            x = ple(i, x, ple_emb ? ple_emb : ple_embedding(x, ple_pending));
         Tensor *inj = nullptr;
         auto *a = mix(x, i, "hc_attn", &inj);
         x = combine(x, s.recurrent[i] ? linear(i, a) : attention(i, a), inj);
@@ -366,9 +407,15 @@ void Plan::qwen4() {
     }
     if (auto *f = mem.final_hidden)
         expand(ggml_cpy(c, x, ggml_view_2d(c, f, s.hidden * s.hc, n, f->nb[1], 0)));
+#ifdef SLAVE_HAS_METAL
+    if (pass == Pass::Prefill || pass == Pass::WarmPrefill)
+        x = ggml_view_3d(c, x, s.hidden, s.hc, 1, x->nb[1], x->nb[2], (n - 1) * x->nb[2]);
+#endif
     auto *output = mix(x, -1, "output_hc", nullptr);
+#ifndef SLAVE_HAS_METAL
     if (pass == Pass::Prefill)
         output = ggml_view_2d(c, output, s.hidden, 1, output->nb[1], (n - 1) * output->nb[1]);
+#endif
     picks = qwen4_pick(output);
     ggml_set_output(picks);
     expand(picks);

@@ -37,7 +37,7 @@ struct Memory {
            int prefill_rows = prefill_chunk, bool growing = false);
     void copy_to(Memory &, int live_positions) const;
 };
-enum class Pass { Prefill, Verify, Propose, ProposeScored, Inject, MtpSeed, MtpFirst, MtpNext, DraftVerify, VerifyKnown, MtpPropose, WarmPrefill };
+enum class Pass { Prefill, Verify, Propose, ProposeScored, Inject, MtpSeed, MtpFirst, MtpNext, DraftVerify, VerifyKnown, MtpPropose, MtpChain, WarmPrefill };
 struct DraftContext {
     const Weights &model;
     const Shape &shape;
@@ -100,14 +100,15 @@ class Plan {
     void build();
     void inject();
     Tensor *mtp(Tensor *conditioning = nullptr);
-    void mtp_propose(const DraftContext &draft);
+    Tensor *mtp_tokens(const DraftContext &draft, int steps);
     void mtp_verify(const DraftContext &draft);
     void qwen4();
     Tensor *qsa(int, Tensor *);
     Tensor *store_index_keys(int, Tensor *);
     Tensor *mix(Tensor *&, int, std::string, Tensor **);
     Tensor *combine(Tensor *, Tensor *, Tensor *);
-    Tensor *ple(int, Tensor *, Tensor *pending = nullptr);
+    Tensor *ple_embedding(Tensor *dependency, Tensor *published);
+    Tensor *ple(int, Tensor *, Tensor *embedding);
     void hash(int, std::span<const int>);
 
   public:

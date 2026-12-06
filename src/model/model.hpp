@@ -72,7 +72,10 @@ struct Weights : Part {
     Tensor *find(const std::string &name) const;
     Tensor *get(const std::string &name) const;
     Tensor *output_weight() const;
-    size_t mapped_bytes() const;
+    size_t device_weight_bytes() const;
+#ifdef __APPLE__
+    void prefetch_rows(const Tensor &, std::vector<int> rows) const;
+#endif
     int number(const std::string &key, int fallback = -1) const;
     float real(const std::string &key, float fallback) const;
     std::string text(const std::string &key) const;

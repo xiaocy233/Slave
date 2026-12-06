@@ -78,6 +78,22 @@ class Mapping {
   public:
     void *base = nullptr;
     size_t size = 0;
+#ifdef __APPLE__
+#ifdef F_RDADVISEV
+    int hint_fd = -1;
+    void release_hint_fd() {
+        if (hint_fd >= 0) close(hint_fd);
+        hint_fd = -1;
+    }
+#endif
+    void advise(const char *start, size_t bytes, int advice) const {
+        const size_t offset = start - static_cast<const char *>(base);
+        const size_t page = getpagesize();
+        const size_t begin = offset / page * page;
+        const size_t end = std::min(size, (offset + bytes + page - 1) / page * page);
+        madvise(static_cast<char *>(base) + begin, end - begin, advice);
+    }
+#endif
     const std::string path;
     explicit Mapping(const std::string &filename) : path(filename) {
         auto name = std::filesystem::path(std::u8string(path.begin(), path.end()));
@@ -97,10 +113,15 @@ class Mapping {
             }
         }
 #else
-        int fd = open(name.c_str(), O_RDONLY);
+        int fd = open(name.c_str(), O_RDONLY | O_CLOEXEC);
         if (fd >= 0) {
             base = mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0);
+#if defined(__APPLE__) && defined(F_RDADVISEV)
+            if (base != MAP_FAILED) hint_fd = fd;
+            else close(fd);
+#else
             close(fd);
+#endif
             if (base == MAP_FAILED)
                 base = nullptr;
         }
@@ -112,6 +133,9 @@ class Mapping {
 #ifdef _WIN32
         UnmapViewOfFile(base);
 #else
+#if defined(__APPLE__) && defined(F_RDADVISEV)
+        release_hint_fd();
+#endif
         munmap(base, size);
 #endif
     }
@@ -166,7 +190,56 @@ Part::Part(const std::string &path) {
     directory.reset(ctx);
     if (!header || !directory)
         throw std::runtime_error("Invalid GGUF tensor directory");
+#if defined(__APPLE__) && defined(F_RDADVISEV)
+    if (!ggml_get_tensor(directory.get(), "per_layer_token_embd.weight"))
+        file->release_hint_fd();
+#endif
 }
+#ifdef __APPLE__
+void Weights::prefetch_rows(const Tensor &table, std::vector<int> rows) const {
+#ifdef F_RDADVISEV
+    const Part *owner = this;
+    for (const auto &part : parts) {
+        if (part->host.get() == table.buffer) {
+            owner = part.get();
+            break;
+        }
+    }
+    if (owner->host.get() != table.buffer || owner->file->hint_fd < 0)
+        return;
+    const size_t page = getpagesize();
+    const size_t offset = static_cast<const char *>(table.data) - static_cast<const char *>(owner->file->base);
+    std::sort(rows.begin(), rows.end());
+    std::array<radvisory, READ_ADVISE_RANGES_MAX> ranges;
+    unsigned count = 0;
+    auto submit = [&] {
+        radvisoryv batch{0, count, ranges.data()};
+        count = 0;
+        return fcntl(owner->file->hint_fd, F_RDADVISEV, &batch) == 0;
+    };
+    for (int row : rows) {
+        const size_t start = offset + size_t(row) * table.nb[1];
+        const size_t first = start / page * page;
+        const size_t end = std::min(owner->file->size, (start + table.nb[1] + page - 1) / page * page);
+        if (count) {
+            auto &last = ranges[count - 1];
+            if (first <= size_t(last.ra_offset) + last.ra_count && end - last.ra_offset <= INT32_MAX) {
+                last.ra_count = int(end - last.ra_offset);
+                continue;
+            }
+        }
+        if (count == ranges.size() && !submit()) return;
+        if (end - first > INT32_MAX) return;
+        ranges[count++] = {off_t(first), int(end - first)};
+    }
+    // Older kernels may decline the hint. The CPU gather always reads the mapped rows.
+    if (count) submit();
+#else
+    (void)table;
+    (void)rows;
+#endif
+}
+#endif
 Weights::Weights(const std::string &path)
     : Part(path), architecture(architecture_for(text("general.architecture"))), dimensions(*this) {
     const int shards = number("split.count", 1);
@@ -307,8 +380,12 @@ void Weights::place_tensors(Devices &dev, int gpu_layers, bool cpu_experts, bool
                 }
             }
 #endif
-            if (name == "per_layer_token_embd.weight")
+            if (name == "per_layer_token_embd.weight") {
                 gpu = false;
+#ifdef __APPLE__
+                file->advise(data, ggml_nbytes(t), MADV_RANDOM);
+#endif
+            }
             if (draft && !architecture.feature_draft() && (layer < main_layers || layer == layers))
                 continue;
             if (gpu) {
@@ -549,10 +626,17 @@ void Weights::place_tensors(Devices &dev, int gpu_layers, bool cpu_experts, bool
 #endif
 }
 Weights::~Weights() = default;
-size_t Weights::mapped_bytes() const {
-    size_t size = file->size;
+size_t Weights::device_weight_bytes() const {
+    // PLE gathers a handful of CPU-mapped rows per token, even with all layers on GPU.
+    auto bytes = [](const Part &part) {
+        auto *table = ggml_get_tensor(part.directory.get(), "per_layer_token_embd.weight");
+        size_t host = table ? ggml_nbytes(table) : 0;
+        if (host > part.file->size) throw std::runtime_error("Truncated PLE embedding table");
+        return part.file->size - host;
+    };
+    size_t size = bytes(*this);
     for (const auto &part : parts)
-        size += part->file->size;
+        size += bytes(*part);
     return size;
 }
 Tensor *Weights::output_weight() const {

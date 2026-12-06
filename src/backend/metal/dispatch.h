@@ -18,6 +18,7 @@ enum slave_metal_op {
     SM_MTP_RERANK,
     SM_GDN128,
     SM_GDN_RESTORE,
+    SM_HC_COMBINE,
     SM_GATE_UP
 };
 #define SLAVE_METAL_TAG 0x534d544c

@@ -16,7 +16,7 @@ static id<MTLComputePipelineState> pipeline(id<MTLDevice> device, int op) {
       NSArray *names = @[
           @"sm_mask", @"sm_prefix", @"sm_top_tiles", @"sm_top_reduce", @"sm_expert_begin", @"sm_expert_end",
           @"sm_live_ids", @"sm_expert_sum", @"sm_conv4", @"sm_gate_norm", @"sm_add_norm", @"sm_features",
-          @"sm_mtp_rerank", @"sm_gdn128", @"sm_gdn_restore"
+          @"sm_mtp_rerank", @"sm_gdn128", @"sm_gdn_restore", @"sm_hc_combine"
       ];
       for (NSUInteger i = 0; i < names.count; ++i) {
           id<MTLFunction> function = [library newFunctionWithName:names[i]];
@@ -85,10 +85,17 @@ extern "C" void slave_metal_encode(ggml_metal_encoder_t encoder, const ggml_tens
         return;
     }
     if (op >= SM_LIVE_IDS) {
-        uint32_t args[4]{};
+        uint32_t args[5]{};
         int count = 0;
         MTLSize grid = MTLSizeMake(t->ne[0], t->ne[1], 1), group = MTLSizeMake(MIN(256, t->ne[0]), 1, 1);
-        if (op == SM_LIVE_IDS) {
+        if (op == SM_HC_COMBINE) {
+            count = 4;
+            args[0] = t->ne[0];
+            args[1] = t->ne[1];
+            args[2] = t->src[2]->nb[1] / sizeof(float);
+            args[3] = t->src[1]->nb[1] / sizeof(float);
+            grid = MTLSizeMake(t->ne[0], t->ne[2], 1);
+        } else if (op == SM_LIVE_IDS) {
             count = 3;
             args[0] = t->ne[0];
             args[1] = t->src[0]->nb[1] / 4;
@@ -116,6 +123,7 @@ extern "C" void slave_metal_encode(ggml_metal_encoder_t encoder, const ggml_tens
             args[1] = t->ne[1];
             args[2] = t->src[1]->nb[2] / 4;
             args[3] = t->op_params[7];
+            args[4] = t->op_params[8];
         }
         for (int i = 0; i < count; ++i) {
             auto buf = b[i].metal ? b[i] : b[0];

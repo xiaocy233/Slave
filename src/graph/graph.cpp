@@ -42,7 +42,7 @@ Memory::Memory(Devices &d, const Weights &w, const Shape &s, int cap, int width,
                 kernel->ne[0] == 4 && kernel->type == GGML_TYPE_F32 && ggml_is_contiguous(kernel) &&
                 s.k_groups > 0 && s.v_groups % s.k_groups == 0;
 #else
-            const bool compact = w.resident_backbone && !s.experts && s.hc == 1 && width > 1;
+            const bool compact = w.resident_backbone && (!s.experts || s.hc > 1) && width > 1;
 #endif
             if (compact && d.gpu && capture_final && width > 0 && width < 16 &&
                 !host_kv && !cb.host_kv && !cb.place && !cb.keep && s.state_dim == 128) {
@@ -159,7 +159,8 @@ void Memory::copy_to(Memory &dst, int live_positions) const {
 }
 static int graph_capacity(const Shape &shape, const DraftContext *draft, Pass pass, int rows) {
     const int draft_steps = draft && draft->shape.first_layer ? rows - 1 : 1;
-    const int64_t layers = int64_t(shape.layers) + (draft ? int64_t(draft->shape.layers) * draft_steps : 0);
+    const int64_t layers = int64_t(shape.layers) * (pass == Pass::MtpChain ? rows : 1) +
+                           (draft ? int64_t(draft->shape.layers) * draft_steps : 0);
     const int per_layer = (shape.hc > 1 ? 240 : 160) + (pass == Pass::Verify ? 8 * rows : 0);
     const int64_t nodes = 512 + layers * per_layer;
     if (nodes > std::numeric_limits<int>::max())
@@ -176,7 +177,7 @@ Plan::Plan(Devices &d, const Weights &m, const Weights &t, const Shape &shape, M
                                    false)), sched(owned_schedule.get()) {
     if (!sched)
         throw std::bad_alloc();
-    if (draft) {
+    if (draft || pass == Pass::MtpChain) {
         bool pack_records = false;
 #ifdef SLAVE_HAS_CUDA
         pack_records = devices.gpu && state.update_control && shape.hc > 1 &&
@@ -190,7 +191,7 @@ Plan::Plan(Devices &d, const Weights &m, const Weights &t, const Shape &shape, M
     } else
         positions = input(GGML_TYPE_I32, n);
     if (p == Pass::MtpPropose && draft && draft->shape.first_layer) {
-        mtp_propose(*draft);
+        draft_ids = mtp_tokens(*draft, n - 1);
         picks = draft_ids;
         ggml_set_output(picks);
         expand(picks);
@@ -226,6 +227,10 @@ Plan::Plan(Devices &d, const Weights &m, const Weights &t, const Shape &shape, M
         }
         picks = ggml_concat(c, draft_ids, picks, 0);
         if (active_rows) picks = ggml_concat(c, picks, active_rows, 0);
+        ggml_set_output(picks);
+        expand(picks);
+    } else if (pass == Pass::MtpChain) {
+        picks = mtp_tokens({model, s, mem}, n);
         ggml_set_output(picks);
         expand(picks);
     } else if (pass == Pass::Inject)
@@ -282,12 +287,13 @@ Plan::Plan(Plan &owner, const DraftContext &draft)
       n(owner.n), window(owner.window), max_nodes(owner.max_nodes), c(owner.c), graph(owner.graph),
       sched(owner.sched), control(owner.control), ids(owner.ids), positions(owner.positions) {}
 
-void Plan::mtp_propose(const DraftContext &draft) {
+Tensor *Plan::mtp_tokens(const DraftContext &draft, int steps) {
     // The draft head's KV appends are speculative. MtpSeed overwrites the
     // accepted positions with target conditioning before the following round.
     Tensor *token = ggml_view_1d(c, ids, 1, 0);
     Tensor *hidden = draft.memory.pending;
-    for (int step = 0; step < n - 1; ++step) {
+    Tensor *tokens = nullptr;
+    for (int step = 0; step < steps; ++step) {
         Plan proposal(*this, draft);
         proposal.pass = step ? Pass::MtpNext : Pass::MtpFirst;
         proposal.n = 1;
@@ -295,11 +301,12 @@ void Plan::mtp_propose(const DraftContext &draft) {
         proposal.positions = ggml_view_1d(c, positions, 1, size_t(step) * sizeof(int));
         hidden = proposal.mtp(hidden);
         token = proposal.picks;
-        draft_ids = step ? ggml_concat(c, draft_ids, token, 0) : token;
+        tokens = step ? ggml_concat(c, tokens, token, 0) : token;
     }
+    return tokens;
 }
 void Plan::mtp_verify(const DraftContext &draft) {
-    mtp_propose(draft);
+    draft_ids = mtp_tokens(draft, n - 1);
     ids = ggml_concat(c, ggml_view_1d(c, ids, 1, 0), draft_ids, 0);
     if (model.architecture.graph == BlockGraph::HyperConnection) qwen4();
     else build();
@@ -403,6 +410,7 @@ Tensor *Plan::mm(Tensor *w, Tensor *x) {
         batched = true;
 #endif
 #ifdef SLAVE_HAS_METAL
+    if (s.hc > 1 && !split) batched = true;
     // Four to eight verification rows fit in one SIMD matrix tile. This
     // shares each decoded K-quant weight across the whole candidate prefix.
     if (n >= 4 && n <= 8 && !s.experts &&
@@ -428,7 +436,7 @@ Tensor *Plan::project(int i, const char *name, Tensor *x, bool contiguous) {
             if (auto *matrix = model.find(model.layer_name(i + s.first_layer, combined))) {
                 const int first = qkv ? s.state_dim * (2 * s.k_groups + s.v_groups) : s.v_groups;
                 const int second = qkv ? s.state_dim * s.v_groups : s.v_groups;
-                if (matrix->ne[1] != first + second)
+                if (!ggml_is_matrix(matrix) || matrix->ne[0] != x->ne[0] || matrix->ne[1] != first + second)
                     throw std::runtime_error(std::string("Invalid merged projection ") + combined);
                 auto &output = joint_outputs[{matrix, x}];
                 if (!output) output = mm(matrix, x);
@@ -525,7 +533,11 @@ Tensor *Plan::attention(int i, Tensor *x) {
                                              visible, 1.f / std::sqrt(float(s.head_dim)), 0, 0);
             a = a ? ggml_concat(c, a, part, 3) : part;
         }
-    } else if (pass == Pass::Verify && devices.gpu && !cpu && n > 1) {
+    } else if (pass == Pass::Verify && devices.gpu && !cpu && n > 1
+#ifdef SLAVE_HAS_METAL
+               && !(s.hc > 1 && !split)
+#endif
+    ) {
         // Each causal row uses the serial query geometry against the same KV cache.
         for (int row = 0; row < n; ++row) {
             auto *query = ggml_view_3d(c, q, q->ne[0], q->ne[1], 1, q->nb[1], q->nb[2], row * q->nb[2]);
@@ -607,7 +619,7 @@ Tensor *Plan::linear(int i, Tensor *x) {
     };
     Tensor *attn = nullptr;
 #ifdef SLAVE_HAS_METAL
-    if (pass == Pass::Verify && devices.gpu && slots == n && d == 128 && s.hc == 1 &&
+    if (pass == Pass::Verify && devices.gpu && slots == n && d == 128 &&
         weight(i, "ssm_dt.bias")->type == GGML_TYPE_F32 && ggml_nelements(weight(i, "ssm_dt.bias")) == hv &&
         weight(i, "ssm_a")->type == GGML_TYPE_F32 && ggml_nelements(weight(i, "ssm_a")) == hv) {
         attn = metal_gdn128(c, normalize(view(hk, 0)), normalize(view(hk, d * hk)), view(hv, 2 * d * hk),
@@ -663,7 +675,11 @@ Tensor *Plan::linear(int i, Tensor *x) {
         expand(ggml_cpy(c, next, dest));
         attn = ggml_view_3d(c, y, d, hv, n, d * sizeof(float), d * hv * sizeof(float), 0);
     }
-    auto *gate_proj = project(i, "attn_gate.weight", x, !conv_normalized);
+    bool contiguous_gate = !conv_normalized;
+#ifdef SLAVE_HAS_METAL
+    if (s.hc > 1) contiguous_gate = false;
+#endif
+    auto *gate_proj = project(i, "attn_gate.weight", x, contiguous_gate);
     auto *z = ggml_view_3d(c, gate_proj, d, hv, n, d * sizeof(float), gate_proj->nb[1], 0);
 #ifdef SLAVE_HAS_CUDA
     auto *scale = weight(i, "ssm_norm.weight");
@@ -683,10 +699,10 @@ Tensor *Plan::linear(int i, Tensor *x) {
     }
 #endif
 #ifdef SLAVE_HAS_METAL
-    if (devices.gpu && pass == Pass::Verify && s.hc == 1 &&
+    if (devices.gpu && pass == Pass::Verify &&
         weight(i, "ssm_norm.weight")->type == GGML_TYPE_F32 && z->nb[1] == d * sizeof(float) &&
         ggml_is_contiguous(attn)) {
-        auto *out = metal_gate_norm(c, attn, z, weight(i, "ssm_norm.weight"), s.eps);
+        auto *out = metal_gate_norm(c, attn, z, weight(i, "ssm_norm.weight"), s.eps, s.hc > 1);
         ggml_backend_sched_set_tensor_backend(sched, out, devices.fast());
         return project(i, "ssm_out.weight", ggml_reshape_2d(c, out, d * hv, n));
     }
@@ -730,6 +746,13 @@ Tensor *Plan::ffn(int i, Tensor *x, Tensor **shared, Tensor **shared_gate) {
         weights = ggml_get_rows(c, ggml_reshape_3d(c, probabilities, 1, s.experts, n), expert);
         weights = ggml_reshape_2d(c, weights, s.used, n);
         weights = ggml_div(c, weights, ggml_clamp(c, ggml_sum_rows(c, weights), 6.103515625e-5f, INFINITY));
+#ifdef SLAVE_HAS_METAL
+        if (devices.gpu && s.hc > 1 && !split) {
+            auto *normalized = ggml_reshape_3d(c, weights, 1, s.used, n);
+            expand(normalized);
+            weights = ggml_reshape_2d(c, normalized, s.used, n);
+        }
+#endif
     }
     auto shared_expert = [&](bool keep_parts = false) {
         Tensor *down = nullptr;
@@ -847,10 +870,10 @@ Tensor *Plan::ffn(int i, Tensor *x, Tensor **shared, Tensor **shared_gate) {
     }
 #endif
 #ifdef SLAVE_HAS_METAL
-    if (devices.gpu && pass == Pass::Verify && gpu_quant(gate_w) && gpu_quant(up_w) && gpu_quant(down_w)) {
+    if (devices.gpu && (pass == Pass::Verify || s.hc > 1) && gpu_quant(gate_w) && gpu_quant(up_w) && gpu_quant(down_w)) {
         if (active_rows)
             expert = metal_live_ids(c, expert, active_rows);
-        auto *mid = metal_gate_up(c, gate_w, up_w, x, expert, active_rows);
+        auto *mid = pass == Pass::Verify ? metal_gate_up(c, gate_w, up_w, x, expert, active_rows) : nullptr;
         if (!mid) {
             auto *in = ggml_reshape_3d(c, x, s.hidden, 1, n);
             mid = ggml_swiglu_split(c, ggml_mul_mat_id(c, gate_w, in, expert),

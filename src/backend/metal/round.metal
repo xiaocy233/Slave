@@ -229,15 +229,26 @@ kernel void sm_gdn128(device float *out, device const float4 *q, device const fl
     }
 }
 
+kernel void sm_hc_combine(device float *out, device const float *residual, device const float *branch,
+                          device const float *inject, constant uint4 &args,
+                          uint2 p [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    float weight = lane < args.y ? 2.f / (1.f + exp(-inject[p.y * args.z + lane])) : 0.f;
+    float value = branch[p.y * args.w + p.x];
+    for (uint stream = 0; stream < args.y; ++stream) {
+        uint index = (p.y * args.y + stream) * args.x + p.x;
+        out[index] = fma(value, simd_shuffle(weight, ushort(stream)), residual[index]);
+    }
+}
+
 kernel void sm_gate_norm(device float *out,device const float *input,device const float *gate,device const float *scale,
-                         constant uint4 &a,uint2 g [[threadgroup_position_in_grid]],uint lane [[thread_index_in_simdgroup]]) {
+                         constant uint *a,uint2 g [[threadgroup_position_in_grid]],uint lane [[thread_index_in_simdgroup]]) {
     float sum=0;
-    uint start=(g.y*a.y+g.x)*a.x, gate_start=g.y*a.z+g.x*a.x;
-    for (uint i=lane;i<a.x;i+=32) { float v=input[start+i]; sum+=v*v; }
-    float inv=rsqrt(simd_sum(sum)/a.x+as_type<float>(a.w));
-    for (uint i=lane;i<a.x;i+=32) {
+    uint start=(g.y*a[1]+g.x)*a[0], gate_start=g.y*a[2]+g.x*a[0];
+    for (uint i=lane;i<a[0];i+=32) { float v=input[start+i]; sum+=v*v; }
+    float inv=rsqrt(simd_sum(sum)/a[0]+as_type<float>(a[3]));
+    for (uint i=lane;i<a[0];i+=32) {
         float z=gate[gate_start+i];
-        out[start+i]=input[start+i]*inv*scale[i]*(z/(1+exp(-z)));
+        out[start+i]=input[start+i]*inv*scale[i]*((a[4] ? 1.f : z)/(1+exp(-z)));
     }
 }
 

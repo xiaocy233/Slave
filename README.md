@@ -45,6 +45,14 @@ cmake --build build --target slave-cli -j
   --chat --prompt "为什么我们总能看到月球的同一面？" --tokens 64
 ```
 
+Qwen4-35B-A3B 的两片 GGUF 放在同一目录，传入第一片即可使用内置 MTP。下面的命令已在 24 GB M5 Pro 上验证，512-token 上下文的全部路由专家由 Metal 按 GGUF 原始量化格式计算。第二片的 PLE 查找表映射到主存，每个 token 只取用对应的行。省略 `--gpu-layers 99` 可改用自动专家放置。
+
+```sh
+./build/slave-cli generate \
+  --model "$HOME/Models/gguf/Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf" \
+  --gpu-layers 99 --ctx 512 --chat --prompt "法国的首都是哪里？只回答城市名。" --tokens 16
+```
+
 全 GPU 的 Qwen3.5 混合注意力架构支持把 MTP 或 DFlash 草稿与目标验证连成一张图。Metal 按图的行数和 KV 窗口缓存间接命令。运行统计中的 `captured_passes` 是本次请求实际执行这些命令的验证次数。CPU KV 和需要 CPU 算子的多段图使用常规调度。
 
 Metal 对满足分块条件的大词表 Q6_K MTP 草稿头先用四分之一隐藏维度筛选候选词，再用完整权重重算每个词表块的前四名。目标模型仍对完整词表做贪心验证。这个优化直接读取 GGUF 中的权重。
@@ -77,7 +85,7 @@ build/slave-cli generate --model Qwen3.6-35B-A3B-UD-IQ3_S.gguf --draft Qwen3.6-3
 
 - 引擎按 GGUF 的 `general.architecture` 选择架构。权重文件名、参数量和量化后缀不参与分派。使用同一计算图和张量布局的其他尺寸从 GGUF 读取层数、隐藏维度、注意力头数、专家数量、每个 token 选用的专家数和循环层布局。[架构表与 GGUF 元数据解析](src/model/architecture.cpp)
 - 接入新的架构标识时，在架构表中指定 block 类型、查询门控、FFN 归一化权重、路由专家权重名和聊天格式。已有三类图分别处理普通混合注意力、带超连接的目标模型和 DFlash 特征草稿。新架构如果改变了层内计算、缓存或回滚规则，需要实现相应的图和状态逻辑。[架构描述](src/model/architecture.hpp) · [计算图](src/graph/graph.cpp) · [超连接实现](src/graph/qwen4.cpp)
-- 分词按 `tokenizer.ggml.model` 和 `tokenizer.ggml.pre` 选择。当前字节级 BPE 支持 `qwen35` 和 `qwen2` 预分词规则。聊天格式由架构描述提供，原始文本模式可以使用缺少聊天标记的词表。接入采用不同聊天模板的 checkpoint 时，需要提供对应的提示格式。[分词与对话编码](src/model/vocab.cpp)
+- 分词按 `tokenizer.ggml.model` 和 `tokenizer.ggml.pre` 选择。当前字节级 BPE 支持 `qwen2`、`qwen35` 和 `qwen4`。Qwen4 优先匹配词表中的完整预分词片段，文本聊天默认关闭思考，可用 `--thinking` 启用。原始文本模式可以使用缺少聊天标记的词表。[分词与对话编码](src/model/vocab.cpp)
 - 增加专用 CUDA 算子时，在算子边界声明它接受的形状和权重类型，保留通用图用于其他形状。例如驻 GPU 的 IQ2 专家内核支持隐藏维度 2048、专家中间维度 512、top‑8，其他组合走通用专家矩阵乘。接入验收应使用相同提示逐 token 对比目标单步与投机输出，并覆盖拒绝草稿后的续写。[IQ 专家形状约束](src/backend/cuda/moe/iq_moe.h) · [权重匹配与调用](src/backend/cuda/moe/gpu_moe.cpp)
 
 ## CUDA 专家卸载

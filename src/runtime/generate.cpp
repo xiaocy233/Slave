@@ -37,7 +37,7 @@ bool split_experts(const GenerationOptions &o, const native::Weights &model, con
         return false;
     size_t free, total;
     ggml_backend_dev_memory(ggml_backend_get_device(devices.fast()), &free, &total);
-    return total && model.mapped_bytes() > free - free / 8;
+    return total && model.device_weight_bytes() > free - free / 8;
 #else
     (void)model;
     (void)devices;
@@ -52,8 +52,12 @@ native::Vocab load_target(native::Devices &devices, native::Weights &model, cons
     auto policy = devices.gpu ? std::launch::async | std::launch::deferred : std::launch::deferred;
     auto tokenizer = std::async(policy, [&model] { return Vocab(model); });
     model.place_tensors(devices, o.gpu_layers, mixed);
-    auto *first = model.find("blk.0.attn_norm.weight");
-    if (!devices.gpu || model.architecture.graph != BlockGraph::Hybrid || !first || !first->buffer ||
+    bool warm_hc = false;
+#ifdef SLAVE_HAS_METAL
+    warm_hc = model.architecture.graph == BlockGraph::HyperConnection && model.resident_backbone;
+#endif
+    auto *first = model.find(warm_hc ? "blk.0.hc_attn_norm.weight" : "blk.0.attn_norm.weight");
+    if (!devices.gpu || (!warm_hc && model.architecture.graph != BlockGraph::Hybrid) || !first || !first->buffer ||
         ggml_backend_buffer_is_host(first->buffer))
         return tokenizer.get();
 
@@ -437,6 +441,16 @@ slave_result Session::State::append(const std::string &text, int limit) {
             }
             std::copy_n(picks.begin(), draft_width, block.begin() + 1);
             picks.erase(picks.begin(), picks.begin() + draft_width);
+#ifdef SLAVE_HAS_METAL
+        } else if (mtp && draft->shape.hc > 1 && model.resident_backbone && !split &&
+                   !draft->memory.host_buffer && k > 1 && k < 8) {
+            // PLE row hashes need the proposed IDs on the host, once per round.
+            block.resize(k, anchor);
+            auto proposals = draft->run(Pass::MtpChain, position, 0, block);
+            block.resize(1);
+            const int count = mtp_rows(proposals) - 1;
+            block.insert(block.end(), proposals.begin(), proposals.begin() + count);
+#endif
         } else if (mtp) {
             for (int i = 0; i < k; ++i) {
                 auto pick = draft->run(i ? Pass::MtpNext : Pass::MtpFirst, position + i, 0,

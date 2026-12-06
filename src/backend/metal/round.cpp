@@ -44,6 +44,10 @@ static ggml_tensor *op(ggml_context *c, slave_metal_op kind, ggml_type type, int
     t->op_params[14] = SLAVE_METAL_TAG;
     return t;
 }
+ggml_tensor *metal_hc_combine(ggml_context *c, ggml_tensor *residual, ggml_tensor *output, ggml_tensor *inject) {
+    return op(c, SM_HC_COMBINE, GGML_TYPE_F32, residual->ne[0], residual->ne[1], residual->ne[2],
+              {residual, output, inject});
+}
 ggml_tensor *metal_gdn128(ggml_context *c, ggml_tensor *q, ggml_tensor *k, ggml_tensor *v,
                           ggml_tensor *alpha, ggml_tensor *beta, ggml_tensor *bias, ggml_tensor *rate,
                           ggml_tensor *storage, ggml_tensor *control, int update_slots) {
@@ -117,9 +121,10 @@ ggml_tensor *metal_conv4(ggml_context *c, ggml_tensor *qkv, ggml_tensor *kernel,
     return ggml_view_2d(c, t, channels, rows, channels * sizeof(float), 0);
 }
 ggml_tensor *metal_gate_norm(ggml_context *c, ggml_tensor *attn, ggml_tensor *gate, ggml_tensor *scale,
-                             float eps) {
+                             float eps, bool sigmoid) {
     auto *t = op(c, SM_GATE_NORM, GGML_TYPE_F32, attn->ne[0], attn->ne[1], attn->ne[2], {attn, gate, scale});
     memcpy(t->op_params + 7, &eps, sizeof(eps));
+    t->op_params[8] = sigmoid;
     return t;
 }
 ggml_tensor *metal_add_norm(ggml_context *c, ggml_tensor *x, ggml_tensor *branch, ggml_tensor *scale,

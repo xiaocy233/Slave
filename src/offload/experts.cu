@@ -302,7 +302,7 @@ struct Matrix {
                 t->type != GGML_TYPE_IQ4_XS && t->type != GGML_TYPE_Q4_K && t->type != GGML_TYPE_Q6_K &&
                 t->type != GGML_TYPE_Q5_K && t->type != GGML_TYPE_Q5_1 && t->type != GGML_TYPE_Q8_0 &&
                 t->type != GGML_TYPE_IQ3_XXS && t->type != GGML_TYPE_Q2_K)
-                throw std::runtime_error("Unsupported resident expert quantization");
+                throw std::runtime_error("Unsupported CUDA resident expert type: " + std::string(ggml_type_name(t->type)));
             const size_t bytes = cap * t->nb[2];
             gpu.allocate(bytes);
             const auto status = cudaMemcpy(gpu.ptr, t->data, bytes, cudaMemcpyHostToDevice);
