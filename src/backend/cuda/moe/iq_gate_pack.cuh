@@ -7,7 +7,7 @@ __global__ void single_iq2_gate_q8(const void *up, const void *gate, const block
     const int lane = threadIdx.x, warp = threadIdx.y;
     const int job = blockIdx.y, tile = blockIdx.x;
     block_q8_1 &out = mid[job * 16 + tile];
-    if (active && job / IqExpertKernel::top >= *active) {
+    if (ids[job] < 0 || (active && job / IqExpertKernel::top >= *active)) {
         if (!warp) {
             out.qs[lane] = 0;
             if (!lane)

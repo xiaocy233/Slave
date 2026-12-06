@@ -11,5 +11,14 @@ class GpuMoe {
 };
 #ifdef SLAVE_HAS_CUDA
 std::unique_ptr<GpuMoe> prepare_gpu_moe(const Weights &, int layers);
+class DraftExpertCache {
+  public:
+    virtual ~DraftExpertCache() = default;
+    virtual int capacity() const = 0;
+    virtual void resize(int slots) = 0;
+    virtual Tensor *gather(ggml_context *, Tensor *ids, Tensor *&gate, Tensor *&up, Tensor *&down) = 0;
+    virtual Tensor *down_ids(ggml_context *, Tensor *, Tensor *) = 0;
+};
+std::shared_ptr<DraftExpertCache> make_draft_expert_cache(Weights &, ggml_backend_t, int slots);
 #endif
 } // namespace slave::native

@@ -29,10 +29,11 @@ __device__ __forceinline__ float weighted_down_group(const void *w, int group, c
     }
 }
 
-template <int layout, int tile>
+template <int layout, int tile, bool Mapped = false>
 __global__ void down_weighted_rows(const void *w, const block_q8_1 *__restrict__ x,
                                    const int *__restrict__ ids, const float *__restrict__ weights, int rows,
-                                   float *__restrict__ out, const int *active = nullptr) {
+                                   float *__restrict__ out, const int *active = nullptr,
+                                   const void *mapped = nullptr, int mapped_base = 0) {
     constexpr int top = IqExpertKernel::top, groups = IqExpertKernel::inner / 32;
     const int lane = threadIdx.x % groups, expert = threadIdx.x / groups;
     const int token = blockIdx.y, job = token * top + expert, first = blockIdx.x * tile;
@@ -41,12 +42,19 @@ __global__ void down_weighted_rows(const void *w, const block_q8_1 *__restrict__
             out[token * rows + first + threadIdx.x] = 0.f;
         return;
     }
-    const int base = (ids[job] * rows + first) * groups + lane;
+    int slot = ids[job];
+    if constexpr (Mapped) {
+        if (slot >= mapped_base) {
+            w = mapped;
+            slot -= mapped_base;
+        }
+    }
+    const int base = (slot * rows + first) * groups + lane;
     const block_q8_1 &activation = x[job * groups + lane];
     __shared__ float part[top][tile];
 #pragma unroll
     for (int r = 0; r < tile; r++) {
-        const float v = weighted_down_group<layout>(w, base + r * groups, activation);
+        const float v = slot < 0 ? 0.f : weighted_down_group<layout>(w, base + r * groups, activation);
         const float sum = warp_reduce_sum<groups>(v);
         if (lane == 0)
             part[expert][r] = sum;

@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <cstdlib>
 #include <type_traits>
 #include <vector>
 
@@ -11,6 +12,9 @@
 #include "ggml-common.h"
 #include "packed_q8_k.hpp"
 #include <immintrin.h>
+#ifdef _MSC_VER
+#include <intrin.h>
+#endif
 
 namespace slave::native {
 namespace {
@@ -46,6 +50,41 @@ const CodeTables &tables() {
     static const CodeTables value;
     return value;
 }
+#if defined(_MSC_VER)
+#define SLAVE_WIDE
+bool has_expert_vnni() {
+    int regs[4];
+    __cpuid(regs, 1);
+    if (!(regs[2] & (1 << 29)) || !(regs[2] & (1 << 27)) || (_xgetbv(0) & 0xe6) != 0xe6) return false;
+    __cpuidex(regs, 7, 0);
+    constexpr unsigned needed = (1u << 16) | (1u << 17) | (1u << 30);
+    return (unsigned(regs[1]) & needed) == needed && (regs[2] & (1 << 11));
+}
+#elif defined(__GNUC__)
+#define SLAVE_WIDE __attribute__((target("f16c,avx512f,avx512bw,avx512dq,avx512vnni")))
+bool has_expert_vnni() {
+    return __builtin_cpu_supports("f16c") && __builtin_cpu_supports("avx512bw") && __builtin_cpu_supports("avx512dq") &&
+           __builtin_cpu_supports("avx512vnni");
+}
+#endif
+#ifdef SLAVE_WIDE
+#include "raw_expert_vnni.hpp"
+#if defined(_MSC_VER) || defined(__GNUC__)
+#ifdef _MSC_VER
+#define SLAVE_VBMI
+bool has_expert_vbmi() {
+    int regs[4];
+    __cpuidex(regs, 7, 0);
+    return (regs[2] & 2) != 0;
+}
+#else
+#define SLAVE_VBMI __attribute__((target("f16c,avx512f,avx512bw,avx512dq,avx512vnni,avx512vbmi")))
+bool has_expert_vbmi() { return __builtin_cpu_supports("avx512vbmi"); }
+#endif
+#include "iq2_codes.hpp"
+#endif
+#endif
+
 template <bool Iq2> class Packed final : public PackedExperts {
     using Block = std::conditional_t<Iq2, block_iq2_s, block_iq3_s>;
     struct alignas(64) Codes {
@@ -61,17 +100,17 @@ template <bool Iq2> class Packed final : public PackedExperts {
     std::unique_ptr<RowBlock[]> data;
     std::unique_ptr<Codes[]> codes;
     static constexpr int ahead = 8;
-#if defined(__GNUC__) && !defined(_MSC_VER)
-#define SLAVE_WIDE __attribute__((target("avx512f,avx512bw,avx512dq,avx512vnni")))
-    const bool wide = __builtin_cpu_supports("avx512bw") && __builtin_cpu_supports("avx512dq") &&
-                      __builtin_cpu_supports("avx512vnni");
+#ifdef SLAVE_WIDE
+    const bool wide = has_expert_vnni();
+#endif
+#ifdef SLAVE_WIDE
     struct alignas(64) WideInput {
         int8_t q[4][64];
         int16_t correction[4][32];
     };
     template <int N, bool Fused = false>
     SLAVE_WIDE void dot_wide(int expert, const block_q8_K *const *x, float *const *out,
-                             const Packed *up = nullptr) const {
+                             int begin, int end, const Packed *up = nullptr) const {
         static thread_local std::vector<WideInput> inputs;
         inputs.resize(N * blocks);
         const auto bias = _mm512_set1_epi8(Iq2 ? 43 : 15);
@@ -99,7 +138,7 @@ template <bool Iq2> class Packed final : public PackedExperts {
         for (int i = 0; i < 32; ++i)
             indices[i] = (i / 16) * 2 + (Iq2 ? ((i / 8) % 2) * 8 : 0);
         const auto lanes = _mm512_load_si512(indices);
-        for (int row = 0; row < rows; ++row) {
+        for (int row = begin; row < end; ++row) {
             __m256 sum[Fused ? 2 : 1][N]{};
             for (int b = 0; b < blocks; ++b) {
                 for (int side = 0; side < (Fused ? 2 : 1); ++side) {
@@ -200,14 +239,14 @@ template <bool Iq2> class Packed final : public PackedExperts {
           codes(new Codes[size_t(t.ne[2]) * blocks * rows]) {
         pool.run(t.ne[2], convert_one, this);
     }
-    template <int N> void dot_rows(int expert, const block_q8_K *const *x, float *const *out) const {
+    template <int N> void dot_rows(int expert, const block_q8_K *const *x, float *const *out, int begin, int end) const {
         auto *base = data.get() + size_t(expert) * rows * blocks;
         const auto *packed = codes.get() + size_t(expert) * rows * blocks;
         const auto nibble = _mm256_set1_epi8(15);
         const auto lut = _mm256_broadcastsi128_si256(
             Iq2 ? _mm_setr_epi8(-43, -25, -8, 8, 25, 43, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
                 : _mm_setr_epi8(-15, -13, -11, -9, -7, -5, -3, -1, 1, 3, 5, 7, 9, 11, 13, 15));
-        for (int row = 0; row < rows; ++row) {
+        for (int row = begin; row < end; ++row) {
             __m256 sum[N]{};
             for (int b = 0; b < blocks; ++b) {
                 const auto &v = base[row * blocks + b];
@@ -245,31 +284,31 @@ template <bool Iq2> class Packed final : public PackedExperts {
                 out[t][row] = finish(sum[t]);
         }
     }
-    template <int N> void run(int expert, const block_q8_K *const *x, float *const *out) const {
-#if defined(__GNUC__) && !defined(_MSC_VER)
+    template <int N> void run(int expert, const block_q8_K *const *x, float *const *out, int begin, int end) const {
+#ifdef SLAVE_WIDE
         if (wide)
-            return dot_wide<N>(expert, x, out);
+            return dot_wide<N>(expert, x, out, begin, end);
 #endif
-        dot_rows<N>(expert, x, out);
+        dot_rows<N>(expert, x, out, begin, end);
     }
-    void multiply(int expert, int count, const void *const *activations, float *const *out) const override {
+    void multiply(int expert, int count, const void *const *activations, float *const *out, int begin, int end) const override {
         const block_q8_K *x[4];
         for (int t = 0; t < count; ++t)
             x[t] = static_cast<const block_q8_K *>(activations[t]);
         switch (count) {
         case 1:
-            return run<1>(expert, x, out);
+            return run<1>(expert, x, out, begin, end);
         case 2:
-            return run<2>(expert, x, out);
+            return run<2>(expert, x, out, begin, end);
         case 3:
-            return run<3>(expert, x, out);
+            return run<3>(expert, x, out, begin, end);
         case 4:
-            return run<4>(expert, x, out);
+            return run<4>(expert, x, out, begin, end);
         }
     }
     bool gate_up(const PackedExperts &other, int expert, int count, const void *const *activations,
-                 float *const *out) const override {
-#if defined(__GNUC__) && !defined(_MSC_VER)
+                 float *const *out, int begin, int end) const override {
+#ifdef SLAVE_WIDE
         if (wide) {
             const auto *up = static_cast<const Packed *>(&other);
             const block_q8_K *x[4];
@@ -277,16 +316,16 @@ template <bool Iq2> class Packed final : public PackedExperts {
                 x[t] = static_cast<const block_q8_K *>(activations[t]);
             switch (count) {
             case 1:
-                dot_wide<1, true>(expert, x, out, up);
+                dot_wide<1, true>(expert, x, out, begin, end, up);
                 break;
             case 2:
-                dot_wide<2, true>(expert, x, out, up);
+                dot_wide<2, true>(expert, x, out, begin, end, up);
                 break;
             case 3:
-                dot_wide<3, true>(expert, x, out, up);
+                dot_wide<3, true>(expert, x, out, begin, end, up);
                 break;
             case 4:
-                dot_wide<4, true>(expert, x, out, up);
+                dot_wide<4, true>(expert, x, out, begin, end, up);
                 break;
             }
             return true;
@@ -296,6 +335,35 @@ template <bool Iq2> class Packed final : public PackedExperts {
     }
 };
 } // namespace
+RawExpertOps raw_expert_ops(ggml_type gate, ggml_type up, ggml_type down, int width, int inner) {
+    RawExpertOps ops;
+#ifdef SLAVE_WIDE
+    if (width == 2048 && inner == 512 && has_expert_vnni()) {
+        if (gate == GGML_TYPE_IQ2_S && up == GGML_TYPE_IQ2_S) {
+            ops.gate = raw_gate_up_rows;
+            ops.pair = raw_gate_two_rows<block_iq2_s>;
+#ifdef SLAVE_VBMI
+            if (std::getenv("SLAVE_CPU_VECTOR_CODES") && has_expert_vbmi())
+                ops.gate = vector_gate_up_rows;
+#endif
+        }
+        if (down == GGML_TYPE_IQ4_XS) ops.down = raw_down_rows;
+        const char *paired = std::getenv("SLAVE_Q4_CPU_PAIR");
+        const bool pair_iq3 = paired && std::atoi(paired) > 0;
+        if (gate == GGML_TYPE_IQ3_XXS && up == gate && (std::getenv("SLAVE_Q4_CPU_VNNI") || pair_iq3)) {
+            ops.gate = raw_iq3_gate_up<block_iq3_xxs>;
+            if (pair_iq3) ops.pair = raw_gate_two_rows<block_iq3_xxs>;
+        }
+        if (gate == GGML_TYPE_IQ3_S && up == gate && (std::getenv("SLAVE_Q4_IQ3_GATE") || pair_iq3)) {
+            ops.gate = raw_iq3_gate_up<block_iq3_s>;
+            if (pair_iq3) ops.pair = raw_gate_two_rows<block_iq3_s>;
+        }
+        if (down == GGML_TYPE_IQ3_S && std::getenv("SLAVE_Q4_IQ3_DOWN"))
+            ops.down = raw_iq3_s_down;
+    }
+#endif
+    return ops;
+}
 std::unique_ptr<PackedExperts> pack_experts(const ggml_tensor &t, CpuPool &pool, size_t &budget) {
     if (t.ne[3] != 1 || t.ne[0] % 256 || t.ne[1] % 8 || !ggml_is_contiguous(&t))
         return {};
@@ -324,6 +392,7 @@ ggml_from_float_t expert_quantizer(ggml_type t) {
 } // namespace slave::native
 #else
 namespace slave::native {
+RawExpertOps raw_expert_ops(ggml_type, ggml_type, ggml_type, int, int) { return {}; }
 std::unique_ptr<PackedExperts> pack_experts(const ggml_tensor &, CpuPool &, size_t &) { return {}; }
 ggml_from_float_t expert_quantizer(ggml_type t) { return ggml_get_type_traits_cpu(t)->from_float; }
 } // namespace slave::native

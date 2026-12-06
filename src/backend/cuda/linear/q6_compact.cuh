@@ -175,8 +175,169 @@ inline void standard_width(const block_q6_K *w, const block_q8_1 *x, float *y, i
     else
         standard_launch<T, 16>(w, x, y, rows, live, stream);
 }
+// For a one-row vocabulary projection, each warp owns one output logit.
+// Coalescing the original 210-byte blocks across eight adjacent rows avoids
+// launching one block for each vocabulary item.
+template <int Blocks>
+__global__ void vocabulary_one(const block_q6_K *weights, const block_q8_1 *x, float *out,
+                               const int *tiles = nullptr, int group = 128) {
+    constexpr int rows = 8;
+    constexpr int bytes = rows * Blocks * sizeof(block_q6_K);
+    __shared__ uint4 tile[bytes / sizeof(uint4)];
+    const int row = threadIdx.x / 32, lane = threadIdx.x % 32;
+    const int base = blockIdx.x * rows;
+    const int source = tiles ? tiles[base / group] * group + base % group : base;
+    stage_row_group<bytes / sizeof(uint4)>(tile, reinterpret_cast<const uint4 *>(weights + size_t(source) * Blocks));
+    const auto *w = reinterpret_cast<const block_q6_K *>(tile) + row * Blocks;
+    float v = 0;
+#pragma unroll
+    for (int b = 0; b < Blocks; ++b)
+        v += witem(decode(w[b], lane), standard_act<Blocks>(x, 0, b, lane));
+    for (int d = 16; d; d >>= 1) v += __shfl_down_sync(0xffffffffu, v, d);
+    if (!lane) out[base + row] = v;
+}
 inline bool supported_shape(int width, int rows) {
     return (width == 512 || width == 2048 || width == 4096) && rows > 0 && rows % 16 == 0;
+}
+
+// Each CTA scans adjacent vocabulary tiles. Stage the next tile while the
+// warps evaluate the current one, then retain the highest logit and token ID.
+// The unsigned ordering prefers the earlier token when finite logits tie.
+__device__ __forceinline__ unsigned long long logit_key(float score, unsigned token) {
+    if (isnan(score)) return 0;
+    const unsigned bits = score == 0.f ? 0u : __float_as_uint(score);
+    const unsigned ordered = bits ^ (int(bits) < 0 ? 0xffffffffu : 0x80000000u);
+    return (static_cast<unsigned long long>(ordered) << 32) | ~token;
+}
+__device__ __forceinline__ void issue_vocab_tile(uint4 *dest, const uint4 *source, int words) {
+    for (int i = threadIdx.x; i < words; i += blockDim.x) {
+#if __CUDA_ARCH__ >= 800
+        const unsigned addr = static_cast<unsigned>(__cvta_generic_to_shared(dest + i));
+        asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(addr), "l"(source + i) : "memory");
+#else
+        dest[i] = source[i];
+#endif
+    }
+#if __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.commit_group;" ::: "memory");
+#endif
+}
+template<int Tiles, int Tokens = 1, bool Pick = true, int Load = 0, int Warps = 8>
+__global__ void vocabulary_best(const block_q6_K *weights, const block_q8_1 *x,
+                                unsigned long long *partial, int rows, float *projection = nullptr,
+                                const int *selected = nullptr, int tile_width = 128) {
+    constexpr int blocks = 8, warps = Warps;
+    constexpr int words = blocks * warps * sizeof(block_q6_K) / sizeof(uint4);
+    __shared__ uint4 tile[Tiles == 1 || Load == 3 ? 1 : 2][Load == 3 ? 1 : words];
+    __shared__ WarpAct shared_act[Load == 1 ? Tokens * blocks * 32 : 1];
+    __shared__ unsigned long long peaks[Tokens][warps];
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    const int offset = blockIdx.x * Tiles * warps;
+    const int first = selected ? selected[offset / tile_width] * tile_width + offset % tile_width : offset;
+    const auto *source = reinterpret_cast<const uint4 *>(weights + size_t(first) * blocks);
+    unsigned long long best[Tokens]{};
+    WarpAct act[Load == 1 || Load == 2 ? 1 : Tokens][Load == 1 || Load == 2 ? 1 : blocks];
+    if constexpr (Load == 1) {
+        for (int i=threadIdx.x; i<Tokens*blocks*32; i+=blockDim.x)
+            shared_act[i] = standard_act<blocks>(x, i/(blocks*32), (i/32)%blocks, i%32);
+    } else if constexpr (Load != 2) {
+#pragma unroll
+        for (int j = 0; j < Tokens; ++j)
+            for (int b = 0; b < blocks; ++b) act[j][b] = standard_act<blocks>(x, j, b, lane);
+    }
+    if constexpr (Load != 3) issue_vocab_tile(tile[0], source, words);
+    for (int t = 0; t < Tiles && first + t * warps < rows; ++t) {
+        const block_q6_K *w;
+        if constexpr (Load == 3) {
+            w = weights + size_t(first + t * warps + warp) * blocks;
+        } else {
+#if __CUDA_ARCH__ >= 800
+            asm volatile("cp.async.wait_group 0;" ::: "memory");
+#endif
+            __syncthreads();
+            if constexpr (Tiles > 1)
+                if (t + 1 < Tiles && first + (t + 1) * warps < rows)
+                    issue_vocab_tile(tile[(t + 1) & 1], source + (t + 1) * words, words);
+            w = reinterpret_cast<const block_q6_K *>(tile[t & (Tiles == 1 ? 0 : 1)]) + warp * blocks;
+        }
+        float values[Tokens]{};
+#pragma unroll
+        for (int b = 0; b < blocks; ++b) {
+            const auto weight = decode(w[b],lane);
+#pragma unroll
+            for (int j = 0; j < Tokens; ++j) {
+                if constexpr (Load == 1) values[j] += witem(weight, shared_act[(j*blocks+b)*32+lane]);
+                else if constexpr (Load == 2) values[j] += witem(weight, standard_act<blocks>(x, j, b, lane));
+                else values[j] += witem(weight,act[j][b]);
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < Tokens; ++j) {
+            float v = values[j];
+            for (int d = 16; d; d >>= 1) v += __shfl_down_sync(0xffffffffu, v, d);
+            if (!lane) {
+                const int row = first + t * warps + warp;
+                if constexpr (Pick) best[j] = max(best[j], logit_key(v, row));
+                else projection[size_t(j)*rows+row] = v;
+            }
+        }
+    }
+    if constexpr (!Pick) return;
+    if (!lane)
+        for (int j = 0; j < Tokens; ++j) peaks[j][warp] = best[j];
+    __syncthreads();
+    for (int token = warp; token < Tokens; token += warps) {
+        auto peak = lane < warps ? peaks[token][lane] : 0ull;
+        for (int d = warps / 2; d; d >>= 1) peak = max(peak, __shfl_down_sync(0xffffffffu, peak, d));
+        if (!lane) partial[token * gridDim.x + blockIdx.x] = peak;
+    }
+}
+__global__ void vocabulary_finish(const unsigned long long *partial, int count, int *token) {
+    partial += blockIdx.x*count;
+    __shared__ unsigned long long peaks[8];
+    unsigned long long best = 0;
+    for (int i = threadIdx.x; i < count; i += blockDim.x) best = max(best, partial[i]);
+    for (int d = 16; d; d >>= 1) best = max(best, __shfl_down_sync(0xffffffffu, best, d));
+    if (!(threadIdx.x % 32)) peaks[threadIdx.x / 32] = best;
+    __syncthreads();
+    if (threadIdx.x < 32) {
+        best = threadIdx.x < 8 ? peaks[threadIdx.x] : 0;
+        for (int d = 4; d; d >>= 1) best = max(best, __shfl_down_sync(0xffffffffu, best, d));
+        if (!threadIdx.x) token[blockIdx.x] = best ? int(~unsigned(best)) : 0;
+    }
+}
+
+// Keep the four partial sums in the same order as project_tile, with each
+// warp owning an output row across all four verified tokens. This removes
+// the cross-warp reduction and its shared scratchpad.
+template <int NB>
+__global__ void four_token_rows(const block_q6_K *weights, const block_q8_1 *x, float *out, int rows,
+                                const int *live) {
+    constexpr int block_rows = 8;
+    constexpr int words = block_rows * NB * sizeof(block_q6_K) / sizeof(uint4);
+    __shared__ uint4 staged[words];
+    const int base = blockIdx.x * block_rows;
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    stage_row_group<words>(staged, reinterpret_cast<const uint4 *>(weights + size_t(base) * NB));
+    const auto *w = reinterpret_cast<const block_q6_K *>(staged) + warp * NB;
+    float sum[4]{};
+#pragma unroll
+    for (int group = 0; group < 4; ++group) {
+        float part[4]{};
+#pragma unroll
+        for (int b = group; b < NB; b += 4) {
+            const Weight value = decode(w[b], lane);
+#pragma unroll
+            for (int t = 0; t < 4; ++t)
+                part[t] += witem(value, standard_act<NB>(x, t, b, lane));
+        }
+#pragma unroll
+        for (int t = 0; t < 4; ++t) sum[t] += part[t];
+    }
+    const float dot = strata::kernels::s26ts::tsum<4>(sum, lane);
+    const int token = strata::kernels::s26ts::tsum_token<4>(lane);
+    if (lane == strata::kernels::s26ts::tsum_lane<4>(token))
+        out[size_t(token) * rows + base + warp] = live && *live <= 2 && token >= 2 ? 0.0f : dot;
 }
 
 } // namespace slave::raw_q6

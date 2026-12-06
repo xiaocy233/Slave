@@ -1,4 +1,5 @@
 #include "model.hpp"
+#include "runtime/env.hpp"
 #include "backend/cuda/linear/dense.hpp"
 #include "backend/cuda/moe/gpu_moe.hpp"
 #include <algorithm>
@@ -79,7 +80,8 @@ class Mapping {
   public:
     void *base = nullptr;
     size_t size = 0;
-    explicit Mapping(const std::string &path) {
+    const std::string path;
+    explicit Mapping(const std::string &filename) : path(filename) {
         auto name = std::filesystem::path(std::u8string(path.begin(), path.end()));
         auto n = std::filesystem::file_size(name);
         if (n < 24 || n > std::numeric_limits<size_t>::max())
@@ -187,6 +189,18 @@ Weights::Weights(const std::string &path, Devices &dev, int gpu_layers, bool cpu
 }
 void Weights::place_tensors(Devices &dev, int gpu_layers, bool cpu_experts, bool draft) {
     const int layers = dimensions.blocks;
+    int mtp_slots = 0;
+#ifdef SLAVE_HAS_CUDA
+    if (dev.gpu && cpu_experts && !draft && architecture.graph == BlockGraph::HyperConnection &&
+        dimensions.mtp_blocks == 1 && dimensions.experts == 256 && dimensions.used == 8) {
+        if (const char *threshold = std::getenv("SLAVE_Q4_MTP_PAUSE_AT"); threshold && std::atoi(threshold) > 0)
+            mtp_slots = 256;
+        if (const char *option = std::getenv("SLAVE_Q4_MTP_SLOTS")) {
+            const int value = std::atoi(option);
+            if (value >= 8 && value < 256) mtp_slots = value;
+        }
+    }
+#endif
     const int first = draft && !architecture.feature_draft() ? dimensions.target_blocks() : 0;
     const int stored_layers = layers - first;
     int64_t tensor_count = gguf_get_n_tensors(header.get());
@@ -194,8 +208,14 @@ void Weights::place_tensors(Devices &dev, int gpu_layers, bool cpu_experts, bool
     if (stored_layers > tensor_count)
         throw std::runtime_error("GGUF tensor directory cannot cover the declared layers");
     if (gpu_layers < 0) gpu_layers = layers;
-    const bool group = dev.gpu && gpu_layers >= layers && !cpu_experts &&
-                       architecture.group_projections();
+    bool group = dev.gpu && gpu_layers >= layers && architecture.group_projections();
+#ifdef SLAVE_HAS_CUDA
+    group = group || (dev.gpu && gpu_layers >= layers && architecture.graph == BlockGraph::HyperConnection &&
+                      env_flag("SLAVE_Q4_GROUP_PROJECTIONS", true));
+#endif
+#ifndef SLAVE_HAS_CUDA
+    group = group && !cpu_experts;
+#endif
 #ifdef SLAVE_HAS_CUDA
     std::future<void> blas;
     if (group && !draft && architecture.graph == BlockGraph::Hybrid) {
@@ -217,6 +237,13 @@ void Weights::place_tensors(Devices &dev, int gpu_layers, bool cpu_experts, bool
 #endif
     if (group)
         projection_views = arena((size_t(stored_layers) * 7 + 1) * ggml_tensor_overhead());
+#ifdef SLAVE_HAS_CUDA
+    const bool separate_head = gguf_find_tensor(header.get(), "output.weight") >= 0 ||
+        std::any_of(parts.begin(), parts.end(), [](const auto &p) {
+            return gguf_find_tensor(p->header.get(), "output.weight") >= 0;
+        });
+#endif
+    std::vector<std::pair<Tensor *, const uint32_t *>> compressible_routers;
     auto bind = [&](Part &part) {
         auto &file = part.file;
         auto &header = part.header;
@@ -259,11 +286,33 @@ void Weights::place_tensors(Devices &dev, int gpu_layers, bool cpu_experts, bool
                 suffix = std::string_view(e + 1, name.data() + name.size() - (e + 1));
             }
             bool host_expert = cpu_experts && architecture.routed && architecture.routed->contains(suffix);
-#ifdef SLAVE_HAS_METAL
             // Only target layers have CPU jobs. The trained MTP head has its own graph.
-            host_expert = host_expert && layer < main_layers;
-#endif
+            host_expert = host_expert && (layer < main_layers || (mtp_slots && layer == main_layers));
             bool gpu = dev.gpu && gpu_layers > 0 && layer >= layers - gpu_layers && !host_expert;
+#ifdef SLAVE_HAS_CUDA
+            if (gpu && cpu_experts && architecture.graph == BlockGraph::HyperConnection &&
+                env_flag("SLAVE_Q4_ROUTER_WORDS") && t->type == GGML_TYPE_F32 && t->ne[0] == 2048 &&
+                (suffix == "ffn_gate_inp.weight" || suffix == "ffn_gate_inp_shexp.weight")) {
+                const auto *bits = reinterpret_cast<const uint32_t *>(data);
+                if (std::all_of(bits, bits + ggml_nelements(t), [](uint32_t value) { return !(value & 0xffffu); })) {
+                    compressible_routers.emplace_back(t, bits);
+                    gpu = false;
+                }
+            }
+            if (gpu && !draft && cpu_experts && name == "token_embd.weight" && separate_head &&
+                env_flag("SLAVE_MAP_TOKEN_EMBEDDING", architecture.graph == BlockGraph::HyperConnection)) {
+                // Register a distinct virtual view. Page rounding on the main
+                // view could pin only the first bytes of an adjacent GGUF
+                // tensor, which CUDA disallows in subsequent host copies.
+                auto view = std::make_unique<Mapping>(file->path);
+                mapped_embedding = map_token_embedding(t, static_cast<char *>(view->base) + offset + rel);
+                if (mapped_embedding) {
+                    embedding_file_view = std::move(view);
+                    gpu = false;
+                    std::fprintf(stderr, "Mapped token embedding: %zu original GGUF bytes\n", ggml_nbytes(t));
+                }
+            }
+#endif
             if (name == "per_layer_token_embd.weight")
                 gpu = false;
             if (draft && !architecture.feature_draft() && (layer < main_layers || layer == layers))
@@ -328,7 +377,8 @@ void Weights::place_tensors(Devices &dev, int gpu_layers, bool cpu_experts, bool
                     if (ggml_backend_buft_get_alloc_size(buft, joint) != ggml_nbytes(joint)) continue;
                     ggml_format_name(joint, "%s.joined", first->name);
                     aliases.emplace_back(joint, first);
-                    if (architecture.feature_draft() && count == 3 && std::string_view(names[0]) == "attn_q.weight") {
+                    if ((architecture.feature_draft() || (architecture.graph == BlockGraph::HyperConnection &&
+                         env_flag("SLAVE_Q4_MTP_GROUP"))) && count == 3 && std::string_view(names[0]) == "attn_q.weight") {
                         auto *key = members[1]->tensor, *value = members[2]->tensor;
                         auto *kv = ggml_new_tensor_2d(projection_views.get(), key->type, key->ne[0], key->ne[1] + value->ne[1]);
                         if (ggml_backend_buft_get_alloc_size(buft, kv) == ggml_nbytes(kv)) {
@@ -410,6 +460,38 @@ void Weights::place_tensors(Devices &dev, int gpu_layers, bool cpu_experts, bool
                 if (ggml_backend_tensor_alloc(device_buffer.get(), entry.tensor, base + entry.offset) !=
                     GGML_STATUS_SUCCESS)
                     throw std::runtime_error("Could not bind packed device weight");
+#ifdef SLAVE_HAS_CUDA
+                const std::string_view weight_name(entry.tensor->name);
+                const char *layout = std::getenv("SLAVE_Q4_Q8_PLANES");
+                if (layout && architecture.graph == BlockGraph::HyperConnection && entry.tensor->type == GGML_TYPE_Q8_0 &&
+                    ggml_is_matrix(entry.tensor) && ggml_is_contiguous(entry.tensor) && entry.tensor->ne[1]%8==0) {
+                    const int mask=std::atoi(layout);
+                    const bool select = ((mask & 1) && weight_name.ends_with(".ssm_out.weight")) ||
+                        ((mask & 2) && weight_name.ends_with(".attn_output.weight")) ||
+                        ((mask & 4) && weight_name.ends_with(".ffn_down_shexp.weight"));
+                    if (select) {
+                        upload_q8_planes(entry.tensor,entry.data);
+                        q8_planes.insert(entry.tensor);
+                        continue;
+                    }
+                }
+                if (architecture.graph == BlockGraph::HyperConnection && entry.tensor->type == GGML_TYPE_Q6_K &&
+                    ggml_is_contiguous(entry.tensor) && ggml_is_matrix(entry.tensor) && entry.tensor->ne[0]==2048 &&
+                    entry.tensor->ne[1]%8==0 && ((weight_name=="output.weight" && env_flag("SLAVE_Q4_HEAD_PLANES")) ||
+                    (weight_name.ends_with(".attn_qkv_gate.weight") && env_flag("SLAVE_Q4_GDN_PLANES")))) {
+                    upload_q6_planes(entry.tensor,entry.data);
+                    q6_planes.insert(entry.tensor);
+                    continue;
+                }
+                if (architecture.graph == BlockGraph::HyperConnection && env_flag("SLAVE_Q4_PANEL") &&
+                    entry.tensor->type == GGML_TYPE_Q8_0 && std::string_view(entry.tensor->name).ends_with(".ssm_out.weight") &&
+                    ggml_is_matrix(entry.tensor) && ggml_is_contiguous(entry.tensor) && entry.tensor->ne[1]%16==0 &&
+                    supports_dense_q6()) {
+                    upload_q8_panels(entry.tensor,entry.data);
+                    q8_panels.insert(entry.tensor);
+                    continue;
+                }
+#endif
                 ggml_backend_tensor_set(entry.tensor, entry.data, 0, ggml_nbytes(entry.tensor));
             }
 #endif
@@ -426,9 +508,25 @@ void Weights::place_tensors(Devices &dev, int gpu_layers, bool cpu_experts, bool
         throw std::runtime_error("Incomplete sharded GGUF");
     resident_backbone = dev.gpu && !cpu_experts && !draft && gpu_layers >= layers;
 #ifdef SLAVE_HAS_CUDA
+    if (!compressible_routers.empty()) {
+        router_word_views = arena(compressible_routers.size() * ggml_tensor_overhead());
+        for (const auto &[raw, data] : compressible_routers)
+            router_words.emplace(raw, ggml_new_tensor_2d(router_word_views.get(), GGML_TYPE_I16, raw->ne[0], raw->ne[1]));
+        router_word_buffer.reset(ggml_backend_alloc_ctx_tensors(router_word_views.get(), dev.fast()));
+        if (!router_word_buffer) throw std::bad_alloc();
+        std::vector<uint16_t> words;
+        for (const auto &[raw, data] : compressible_routers) {
+            words.resize(ggml_nelements(raw));
+            std::transform(data, data + words.size(), words.begin(), [](uint32_t x) { return uint16_t(x >> 16); });
+            ggml_backend_tensor_set(router_words.at(raw), words.data(), 0, words.size() * sizeof(uint16_t));
+        }
+    }
+    if (mtp_slots) mtp_cache = make_draft_expert_cache(*this, dev.fast(), mtp_slots);
     if (blas.valid()) blas.get();
-    if (resident_backbone && architecture.graph == BlockGraph::Hybrid) {
+    if (dev.gpu && !draft && (architecture.graph == BlockGraph::Hybrid ||
+        (architecture.graph == BlockGraph::HyperConnection && env_flag("SLAVE_Q4_Q6",true))))
         canonical_q6 = supports_dense_q6();
+    if (resident_backbone && architecture.graph == BlockGraph::Hybrid) {
         gpu_moe = prepare_gpu_moe(*this, layers);
     }
 #endif

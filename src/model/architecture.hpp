@@ -17,6 +17,7 @@ struct ChatFormat {
     const char *start, *end, *end_text;
     const char *user_prefix, *assistant_prefix;
     const char *think_start, *think_end;
+    bool reasoning_effort = false;
 };
 
 struct Architecture {

@@ -146,14 +146,26 @@ int gguf_command(int argc, char **argv) {
                    "lookup\n"
                    "  --draft-tokens N       maximum proposals per round, 0..15 (0: target only)\n"
                    "  --tokens N --ctx N     generation limit and context capacity (defaults: 32, 512)\n"
+                   "  --ubatch N             prompt rows per physical batch (1..2048, default: 128)\n"
+                   "  --thinking             enable reasoning in the chat template\n"
+                   "  --mtp-vocab-tiles N    restrict CUDA MTP proposals to N predicted 128-token groups\n"
+                   "                         target verification always scores the full vocabulary\n"
                    "  --gpu-layers N         override automatic placement (0 forces CPU)\n"
                    "  --gpu-experts N        resident expert slots per layer (0: all routed experts on CPU)\n"
+                   "  --pin-expert-layers N  enable CUDA dynamic caching and keep the first N MoE layers resident\n"
+                   "  --expert-prefetch N    maximum predicted expert loads per layer (default: 8)\n"
+                   "  --cpu-expert-cap N     maximum CPU misses per decode layer when slots suffice (default: 8)\n"
+                   "  --expert-threads N     CPU expert workers including their coordinator (default: --threads)\n"
                    "  --cpu-kv               keep attention KV and its attention computation on CPU\n"
                    "  --threads N            CPU threads (default: 8)\n";
             return 0;
         }
         if (key == "--chat") {
             o.chat = true;
+            continue;
+        }
+        if (key == "--thinking") {
+            o.thinking = o.chat = true;
             continue;
         }
         if (key == "--cpu-kv") {
@@ -169,6 +181,10 @@ int gguf_command(int argc, char **argv) {
             o.draft = v;
         else if (key == "--prompt")
             o.prompt = v;
+        else if (key == "--ubatch")
+            o.prefill_rows = integer(v, 1, 2048);
+        else if (key == "--mtp-vocab-tiles")
+            o.mtp_vocab_tiles = integer(v, 0, 2048);
         else if (key == "--tokens")
             o.tokens = integer(v, 1, 262144);
         else if (key == "--ctx")
@@ -181,6 +197,14 @@ int gguf_command(int argc, char **argv) {
             o.gpu_layers = integer(v, 0, 1000);
         else if (key == "--gpu-experts")
             o.resident = integer(v, 0, 1024);
+        else if (key == "--pin-expert-layers")
+            o.pin_layers = integer(v, 0, 1000);
+        else if (key == "--expert-prefetch")
+            o.prefetch = integer(v, 0, 1024);
+        else if (key == "--cpu-expert-cap")
+            o.cpu_expert_cap = integer(v, 0, 1024);
+        else if (key == "--expert-threads")
+            o.expert_threads = integer(v, 1, 1024);
         else
             throw std::invalid_argument("Unknown option " + std::string(key));
     }

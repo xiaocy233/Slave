@@ -9,10 +9,20 @@ namespace slave::native {
 class PackedExperts {
   public:
     virtual ~PackedExperts() = default;
-    virtual void multiply(int expert, int count, const void *const *inputs, float *const *out) const = 0;
+    virtual void multiply(int expert, int count, const void *const *inputs, float *const *out,
+                          int begin, int end) const = 0;
     virtual bool gate_up(const PackedExperts &up, int expert, int count, const void *const *inputs,
-                         float *const *out) const = 0;
+                         float *const *out, int begin, int end) const = 0;
 };
 std::unique_ptr<PackedExperts> pack_experts(const ggml_tensor &, CpuPool &, size_t &budget);
+struct RawExpertOps {
+    using Gate = void (*)(const void *, const void *, const void *, float *, int, int);
+    using Down = void (*)(const void *, const void *, float *, int, int);
+    using GatePair = void (*)(const void *, const void *, const void *const *, float *const *, int, int);
+    Gate gate = nullptr;
+    Down down = nullptr;
+    GatePair pair = nullptr;
+};
+RawExpertOps raw_expert_ops(ggml_type gate, ggml_type up, ggml_type down, int width, int inner);
 ggml_from_float_t expert_quantizer(ggml_type);
 } // namespace slave::native

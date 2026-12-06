@@ -80,6 +80,35 @@ build/slave-cli generate --model Qwen3.6-35B-A3B-UD-IQ3_S.gguf --draft Qwen3.6-3
 - 分词按 `tokenizer.ggml.model` 和 `tokenizer.ggml.pre` 选择。当前字节级 BPE 支持 `qwen35` 和 `qwen2` 预分词规则。聊天格式由架构描述提供，原始文本模式可以使用缺少聊天标记的词表。接入采用不同聊天模板的 checkpoint 时，需要提供对应的提示格式。[分词与对话编码](src/model/vocab.cpp)
 - 增加专用 CUDA 算子时，在算子边界声明它接受的形状和权重类型，保留通用图用于其他形状。例如驻 GPU 的 IQ2 专家内核支持隐藏维度 2048、专家中间维度 512、top‑8，其他组合走通用专家矩阵乘。接入验收应使用相同提示逐 token 对比目标单步与投机输出，并覆盖拒绝草稿后的续写。[IQ 专家形状约束](src/backend/cuda/moe/iq_moe.h) · [权重匹配与调用](src/backend/cuda/moe/gpu_moe.cpp)
 
+## CUDA 专家卸载
+
+`--pin-expert-layers` 指定完整驻留显存的前几层，`--gpu-experts` 指定其余各层的专家缓存槽数。`--expert-prefetch` 限制每层预测搬运的专家数，`--cpu-expert-cap` 限制交给 CPU 的冷门专家数。`--expert-threads` 设置专家计算线程数。实际路由决定每个 token 参与计算的专家，预取只影响权重何时进入缓存。
+
+下面的 PowerShell 命令使用 RTX 5060 Laptop 论文实验的专家缓存和 MTP 参数运行一次 Qwen3.6。CLI 在标准错误中单独报告 prefill 和 Decode 耗时。
+
+```powershell
+& .\build\release\slave-cli.exe generate `
+  --model 'D:\models\Qwen3.6-35B-A3B-MTP-UD-IQ3_S.gguf' `
+  --prompt 'Explain why the square root of two is irrational.' --chat --thinking `
+  --ctx 10240 --ubatch 2048 --tokens 512 --draft-tokens 3 `
+  --threads 1 --expert-threads 6 --pin-expert-layers 1 --gpu-experts 83 `
+  --expert-prefetch 6 --cpu-expert-cap 9
+```
+
+默认 MTP 草稿使用完整词表。可选的 `--mtp-vocab-tiles 256` 根据上一轮目标模型的分数，为草稿选取 256 组连续词元。目标模型在两种模式下都验证完整词表。
+
+## Qwen4 分片与专家卸载
+
+Qwen4-35B-A3B 的 `qwen4exp` 路径支持四路超连接、Gated DeltaNet、稀疏注意力、PLE 和内置 MTP。将两片 GGUF 放在同一目录，只传入第一片。下面是在 8 GiB RTX 5060 Laptop 上使用的单请求配置。
+
+```powershell
+& .\build\release\slave-cli.exe generate `
+  --model 'D:\models\Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf' `
+  --chat --prompt 'What is 17 times 23?' --tokens 192 --ctx 512 --ubatch 8 `
+  --threads 1 --expert-threads 8 --draft-tokens 2 --pin-expert-layers 1 `
+  --gpu-experts 84 --expert-prefetch 5 --cpu-expert-cap 8
+```
+
 ## C 接口
 
 公开入口在 [inference.h](include/slave/inference.h)。用 `slave_default_options()` 初始化参数，通过 `slave_session_open` 打开模型，连续调用 `slave_session_append` 可以复用已提交的 KV、递归状态和计算图，最后调用 `slave_session_close`。token 回调同时提供 ID 和 UTF-8 字节，放置和草稿截断策略通过回调接入。只生成一次可调用 `slave_generate`。CMake 链接目标为 `slave_inference`。

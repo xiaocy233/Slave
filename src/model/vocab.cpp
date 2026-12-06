@@ -16,12 +16,13 @@ const std::vector<std::string> &bpe_expression(const Weights &m) {
         R"((?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)"};
     static const std::vector<std::string> qwen2 = {
         R"((?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)"};
-    if (pre == "qwen35") return qwen35;
+    if (pre == "qwen35" || pre == "qwen4") return qwen35;
     if (pre == "qwen2") return qwen2;
     throw std::runtime_error("Unsupported GGUF BPE pre-tokenizer: " + pre);
 }
 } // namespace
-Vocab::Vocab(const Weights &m) : expression(bpe_expression(m)), chat_format(m.architecture.chat) {
+Vocab::Vocab(const Weights &m) : expression(bpe_expression(m)), chat_format(m.architecture.chat),
+                                ignore_merges(m.text("tokenizer.ggml.pre") == "qwen4") {
     auto *h = m.header.get();
     auto strings = [&](const char *key) {
         auto i = gguf_find_key(h, key);
@@ -66,6 +67,13 @@ void Vocab::append(const std::string &text, std::vector<int> &out) const {
     };
     using Edge = std::tuple<int, int, int, int>; // rank, left position, original left/right IDs
     for (const auto &word : unicode_regex_split(text, expression)) {
+        if (ignore_merges) {
+            const auto whole = ids.find(word);
+            if (whole != ids.end()) {
+                out.push_back(whole->second);
+                continue;
+            }
+        }
         std::vector<Symbol> s;
         for (size_t j = 0; j < word.size();) {
             auto n = unicode_len_utf8(word[j]);
@@ -105,7 +113,7 @@ void Vocab::append(const std::string &text, std::vector<int> &out) const {
             out.push_back(s[i].id);
     }
 }
-std::vector<int> Vocab::tokenize(const std::string &s, bool chat, bool following) const {
+std::vector<int> Vocab::tokenize(const std::string &s, bool chat, bool following, bool thinking) const {
     std::vector<int> out;
     if (chat && (!chat_format || start < 0 || end < 0 ||
                  (chat_format->think_start && (think_start < 0 || think_end < 0))))
@@ -115,10 +123,28 @@ std::vector<int> Vocab::tokenize(const std::string &s, bool chat, bool following
         append("\n", out);
     }
     if (chat) {
+        if (chat_format->reasoning_effort && !following) {
+            out.push_back(start);
+            append(thinking ? "system\nReasoning effort is set to high." : "system\nReasoning effort is set to off.", out);
+            out.push_back(end);
+            append("\n", out);
+        }
         out.push_back(start);
         append(chat_format->user_prefix, out);
     }
-    append(s, out);
+    if (chat && !chat_format->reasoning_effort) {
+        size_t first = s.size(), last = 0;
+        for (size_t i = 0; i < s.size();) {
+            const size_t start_byte = i;
+            if (!unicode_cpt_flags_from_cpt(unicode_cpt_from_utf8(s, i)).is_whitespace) {
+                first = std::min(first, start_byte);
+                last = i;
+            }
+        }
+        if (last) append(s.substr(first, last - first), out);
+    } else {
+        append(s, out);
+    }
     if (chat) {
         out.push_back(end);
         append("\n", out);
@@ -126,9 +152,15 @@ std::vector<int> Vocab::tokenize(const std::string &s, bool chat, bool following
         append(chat_format->assistant_prefix, out);
         if (chat_format->think_start) {
             out.push_back(think_start);
-            append("\n\n", out);
-            out.push_back(think_end);
-            append("\n\n", out);
+            if (chat_format->reasoning_effort) {
+                if (!thinking) out.push_back(think_end);
+            } else if (thinking) {
+                append("\n", out);
+            } else {
+                append("\n\n", out);
+                out.push_back(think_end);
+                append("\n\n", out);
+            }
         }
     }
     return out;

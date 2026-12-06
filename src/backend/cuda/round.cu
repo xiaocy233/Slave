@@ -3,9 +3,60 @@
 #include "dispatch.hpp"
 #include "ggml-cuda/common.cuh"
 #include "ggml-cuda/unary.cuh"
+#include <cub/block/block_radix_sort.cuh>
 
 namespace slave::native {
 namespace {
+__global__ void pool_index_keys(const __half *raw, float *out, int width, int ratio, int groups,
+                                const int *positions, int positions_count) {
+    const int col = blockIdx.x * blockDim.x + threadIdx.x;
+    int group = blockIdx.y;
+    if (positions) {
+        group += positions[0] / ratio;
+        if (group > positions[positions_count - 1] / ratio) return;
+    }
+    if (group >= groups || col >= width) return;
+    const __half *p = raw + size_t(group) * ratio * width + col;
+    float total = __half2float(p[0]);
+    for (int j=1; j<ratio; ++j) total = __fadd_rn(total, __half2float(p[j*width]));
+    out[size_t(group)*width+col] = total * (1.f/ratio);
+}
+__global__ void unpack_iq4_rows(const block_iq4_nl *blocks, float *values, int pairs) {
+    const int i = int(blockIdx.x * blockDim.x + threadIdx.x);
+    if (i >= pairs) return;
+    const auto &block = blocks[i / 16];
+    const int lane = i % 16;
+    const int q = block.qs[lane];
+    const float d = __half2float(block.d);
+    float *out = values + (i / 16)*32 + lane;
+    out[0] = d * kvalues_iq4nl[q & 15];
+    out[16] = d * kvalues_iq4nl[q >> 4];
+}
+__global__ void ple_conv_four(const float *history, const __half *taps, const float *gated,
+                              const float *residual, float *result, int channels, int stride, int dilation) {
+    const int channel = blockIdx.x * blockDim.x + threadIdx.x, token = blockIdx.y;
+    if (channel >= channels) return;
+    const float *x = history + size_t(channel)*stride + token;
+    const __half *w = taps + 4*channel;
+    float value = __fmul_rn(x[0], __half2float(w[0]));
+#pragma unroll
+    for (int j=1; j<4; ++j)
+        value = __fadd_rn(value, __fmul_rn(x[j*dilation], __half2float(w[j])));
+    const size_t i = size_t(token)*channels+channel;
+    result[i] = __fadd_rn(residual[i], __fadd_rn(gated[i], ggml_cuda_op_silu_single(value)));
+}
+__global__ void gate_attention_rows(const float *attention, const float *query, block_q8_1 *out,
+                                    int width, int stride, int head_dim) {
+    const int row=blockIdx.y, col=blockIdx.x*blockDim.x+threadIdx.x;
+    const int head=col/head_dim;
+    const float gate=query[size_t(row)*stride+(2*head+1)*head_dim+col%head_dim];
+    const float v=attention[size_t(row)*width+col]*(1.f/(1.f+expf(-gate)));
+    const float maximum=warp_reduce_max<32>(fabsf(v)), sum=warp_reduce_sum<32>(v);
+    const float d=maximum/127.f;
+    auto &block=out[(size_t(row)*width+col)/32];
+    block.qs[col%32]=maximum==0.f ? 0 : int8_t(roundf(v/d));
+    if (!(col%32)) block.ds=make_half2(d,sum);
+}
 __global__ void fill_mask(const int *positions, unsigned short *mask, int width, int sliding,
                           bool bidirectional) {
     const int col = blockIdx.x * blockDim.x + threadIdx.x, row = blockIdx.y;
@@ -84,6 +135,125 @@ void launch_norm(ggml_tensor *out, cudaStream_t stream, void *) {
             run.template operator()<4096, false>();
     }
 }
+template<bool Post>
+__global__ void hc_normalize_pack(const float *x, const float *scales, float *normalized,
+                                  block_q8_1 *packed, int branches, float eps,
+                                  const float *branch, const float *gates, float *combined) {
+    constexpr int width = 2048, threads = 1024;
+    const int row = blockIdx.x, pos = row * width + threadIdx.x;
+    float v0 = x[pos], v1 = x[pos + threads];
+    if constexpr (Post) {
+        const int first = (row / branches) * width + threadIdx.x;
+        v0 = fmaf(branch[first],gates[row],v0);
+        v1 = fmaf(branch[first+threads],gates[row],v1);
+        combined[pos] = v0;
+        combined[pos+threads] = v1;
+    }
+    __shared__ float partial[32];
+    const float ss = block_reduce<block_reduce_method::SUM,threads>(fmaf(v1,v1,v0*v0), partial);
+    const float inv = rsqrtf(ss / width + eps);
+    for (int j = 0; j < 2; ++j) {
+        const int col = threadIdx.x + j * threads, k = pos + j * threads;
+        const float v = inv * (j ? v1 : v0) * scales[(row % branches) * width + col];
+        normalized[k] = v;
+        const float maximum = warp_reduce_max<32>(fabsf(v)), sum = warp_reduce_sum<32>(v);
+        const float d = maximum / 127.f;
+        auto &block = packed[k/32];
+        block.qs[col%32] = maximum == 0.f ? 0 : int8_t(roundf(v / d));
+        if (!(col % 32)) block.ds = make_half2(d, sum);
+    }
+}
+void launch_hc_norm(ggml_tensor *out, cudaStream_t stream, void *) {
+    auto *x = out->src[0];
+    const int rows = int(x->ne[1] * x->ne[2]);
+    auto *dst = static_cast<float *>(out->data);
+    float eps;
+    std::memcpy(&eps, out->op_params + 6, sizeof eps);
+    const auto *input = static_cast<const float *>(x->data);
+    const auto *scale = static_cast<const float *>(out->src[1]->data);
+    const auto count = ggml_nelements(x);
+    const int branches = int(x->ne[1]);
+    if (out->src[2])
+        hc_normalize_pack<true><<<rows,1024,0,stream>>>(input,scale,dst+count,
+            reinterpret_cast<block_q8_1 *>(dst+2*count),branches,eps,
+            static_cast<const float *>(out->src[2]->data),static_cast<const float *>(out->src[3]->data),dst);
+    else
+        hc_normalize_pack<false><<<rows,1024,0,stream>>>(input,scale,dst,
+            reinterpret_cast<block_q8_1 *>(dst+count),branches,eps,nullptr,nullptr,nullptr);
+}
+template<bool Pack>
+__global__ void hc_branches(const float *projection, float *low, float *injection, block_q8_1 *packed,
+                            int rank, int branches) {
+    const int t = blockIdx.y, col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (col >= rank + branches) return;
+    const float v = projection[t*(rank+branches)+col] * (1.f / branches);
+    if (col < rank) {
+        const float value = ggml_cuda_op_silu_single(v);
+        low[t*rank+col] = value;
+        if constexpr (Pack) {
+            const float maximum = warp_reduce_max<32>(fabsf(value)), sum = warp_reduce_sum<32>(value);
+            const float d = maximum/127.f;
+            auto &b = packed[(t*rank+col)/32];
+            b.qs[col%32] = maximum == 0.f ? 0 : int8_t(roundf(value/d));
+            if (!(col%32)) b.ds = make_half2(d,sum);
+        }
+    }
+    else injection[t*branches+col-rank] = 2.f * (1.f / (1.f + expf(-v)));
+}
+void launch_hc_activate(ggml_tensor *out, cudaStream_t stream, void *) {
+    const auto *x = out->src[0];
+    const int branches = out->op_params[6], rank = int(x->ne[0]) - branches;
+    auto *dst = static_cast<float *>(out->data);
+    const auto grid = dim3((x->ne[0]+127)/128,x->ne[1]);
+    auto *gates = dst + rank*x->ne[1];
+    if (out->op_params[7])
+        hc_branches<true><<<grid,128,0,stream>>>(static_cast<const float *>(x->data),dst,gates,
+            reinterpret_cast<block_q8_1 *>(dst + ggml_nelements(x)),rank,branches);
+    else hc_branches<false><<<grid,128,0,stream>>>(static_cast<const float *>(x->data),dst,gates,nullptr,rank,branches);
+}
+__device__ __forceinline__ unsigned long long qsa_key(float value, int group) {
+    return (static_cast<unsigned long long>(__float_as_uint(fmaxf(value, 0.f))) << 32) |
+           (0xffffffffu - unsigned(group));
+}
+template<int Items>
+__global__ void select_qsa_groups(const float *scores, const int *positions, unsigned short *mask,
+                                  int count, int window, int pool, int top) {
+    constexpr int threads = 128;
+    using Sort = cub::BlockRadixSort<unsigned long long,threads,Items>;
+    __shared__ typename Sort::TempStorage scratch;
+    __shared__ unsigned long long cutoff;
+    const int row = blockIdx.x, visible = positions[row] + 1, complete = visible / pool;
+    scores += row * count;
+    mask += row * window;
+    if (complete > top) {
+        unsigned long long keys[Items];
+#pragma unroll
+        for (int j = 0; j < Items; ++j) {
+            const int id = threadIdx.x + j*threads;
+            keys[j] = id < complete ? qsa_key(scores[id],id) : 0;
+        }
+        Sort(scratch).SortDescending(keys);
+        if (threadIdx.x == (top-1)/Items) cutoff = keys[(top-1)%Items];
+        __syncthreads();
+    }
+    for (int col = threadIdx.x; col < window; col += threads) {
+        const int group = col / pool;
+        const bool kept = col < visible && (complete <= top || group >= complete ||
+                                            qsa_key(scores[group],group) >= cutoff);
+        mask[col] = kept ? 0 : 0xfc00;
+    }
+}
+void launch_qsa_mask(ggml_tensor *out, cudaStream_t stream, void *) {
+    const int count = int(out->src[0]->ne[0]);
+    auto run = [&]<int Items>() {
+        select_qsa_groups<Items><<<out->ne[1],128,0,stream>>>(static_cast<const float *>(out->src[0]->data),
+            static_cast<const int *>(out->src[1]->data),static_cast<unsigned short *>(out->data),
+            count,int(out->ne[0]),out->op_params[6],out->op_params[7]);
+    };
+    if (count <= 256) run.template operator()<2>();
+    else if (count <= 512) run.template operator()<4>();
+    else run.template operator()<8>();
+}
 __global__ void live_prefix(const float *scores, int *rows, int proposals) {
     int prefix = 0;
     while (prefix < proposals && scores[prefix] >= 0.15f)
@@ -145,6 +315,58 @@ void launch_quant(ggml_tensor *out, cudaStream_t stream, void *) {
 }
 void require_cuda(ggml_tensor *, int, int, void *) { GGML_ABORT("round_mask requires CUDA"); }
 } // namespace
+ggml_tensor *qsa_block_mask(ggml_context *c, ggml_tensor *scores, ggml_tensor *positions,
+                            int window, int pool, int top) {
+    GGML_ASSERT(scores->type == GGML_TYPE_F32 && ggml_is_contiguous(scores) && scores->ne[0] <= 1024 && top > 0);
+    ggml_tensor *args[]{scores,positions};
+    auto *node = ggml_custom_4d(c, GGML_TYPE_F16, window,scores->ne[1],1,1,args,2,require_cuda,1,nullptr);
+    node->op_params[6] = pool;
+    node->op_params[7] = top;
+    slave_cuda_attach(node,launch_qsa_mask,nullptr);
+    ggml_set_name(node,"qsa_block_mask");
+    return node;
+}
+ggml_tensor *hc_norm_q8(ggml_context *c, ggml_tensor *x, ggml_tensor *scale, float eps,
+                        ggml_tensor *&normalized, ggml_tensor *&packed, ggml_tensor **combined) {
+    const int64_t width = x->ne[0], branches = x->ne[1], rows = x->ne[2];
+    const int64_t row_bytes = width * branches / 32 * sizeof(block_q8_1);
+    const size_t plane = ggml_nelements(x) * sizeof(float);
+    const size_t offset = combined ? plane : 0;
+    ggml_tensor *args[]{combined ? x->src[1] : x, scale, x->src[0], x->src[2]};
+    auto *node = ggml_custom_4d(c, GGML_TYPE_F32, (offset + plane + rows*row_bytes)/sizeof(float), 1, 1, 1,
+                                args, combined ? 4 : 2, require_cuda, 1, nullptr);
+    if (combined) *combined = ggml_view_3d(c,node,width,branches,rows,width*sizeof(float),width*branches*sizeof(float),0);
+    normalized = ggml_view_3d(c,node,width,branches,rows,width*sizeof(float),width*branches*sizeof(float),offset);
+    packed = ggml_view_2d(c,node,row_bytes/sizeof(float),rows,row_bytes,offset+plane);
+    packed->type = GGML_TYPE_I8;
+    packed->ne[0] = row_bytes;
+    packed->nb[0] = 1;
+    std::memcpy(node->op_params + 6, &eps, sizeof eps);
+    slave_cuda_attach(node, launch_hc_norm, nullptr);
+    ggml_set_name(node, "hc_norm_q8");
+    return node;
+}
+ggml_tensor *hc_activate(ggml_context *c, ggml_tensor *x, int branches,
+                         ggml_tensor *&low, ggml_tensor *&injection, ggml_tensor **packed) {
+    const int64_t rank = x->ne[0] - branches, rows = x->ne[1];
+    ggml_tensor *args[]{x};
+    GGML_ASSERT(!packed || rank % 32 == 0);
+    const int64_t bytes = packed ? rank / 32 * sizeof(block_q8_1) : 0;
+    auto *node = ggml_custom_4d(c, GGML_TYPE_F32, ggml_nelements(x) + bytes*rows/sizeof(float), 1, 1, 1, args, 1, require_cuda, 1, nullptr);
+    node->op_params[6] = branches;
+    node->op_params[7] = packed != nullptr;
+    low = ggml_view_2d(c,node,rank,rows,rank*sizeof(float),0);
+    injection = ggml_view_2d(c,node,branches,rows,branches*sizeof(float),rank*rows*sizeof(float));
+    if (packed) {
+        *packed = ggml_view_2d(c,node,bytes/sizeof(float),rows,bytes,ggml_nelements(x)*sizeof(float));
+        (*packed)->type = GGML_TYPE_I8;
+        (*packed)->ne[0] = bytes;
+        (*packed)->nb[0] = 1;
+    }
+    slave_cuda_attach(node, launch_hc_activate, nullptr);
+    ggml_set_name(node, "hc_activations");
+    return node;
+}
 ggml_tensor *round_add_norm(ggml_context *c, ggml_tensor *residual, ggml_tensor *branch, ggml_tensor *scale,
                             ggml_tensor *shared, ggml_tensor *gate, float eps, ggml_tensor *&sum,
                             ggml_tensor *&normalized, ggml_tensor **q8) {
@@ -177,6 +399,18 @@ ggml_tensor *round_add_norm(ggml_context *c, ggml_tensor *residual, ggml_tensor 
     }
     return node;
 }
+ggml_tensor *attention_gate_q8(ggml_context *c, ggml_tensor *a, ggml_tensor *q, int head_dim) {
+    ggml_tensor *inputs[]{a,q};
+    auto *out=ggml_custom_4d(c,GGML_TYPE_I8,a->ne[0]/32*sizeof(block_q8_1),a->ne[1],1,1,inputs,2,require_cuda,1,nullptr);
+    out->op_params[6]=head_dim;
+    slave_cuda_attach(out,[](ggml_tensor *t,cudaStream_t stream,void *) {
+        const auto *a=t->src[0], *q=t->src[1];
+        gate_attention_rows<<<dim3(a->ne[0]/128,a->ne[1]),128,0,stream>>>(
+            static_cast<const float *>(a->data),static_cast<const float *>(q->data),
+            static_cast<block_q8_1 *>(t->data),int(a->ne[0]),int(q->nb[1]/sizeof(float)),t->op_params[6]);
+    },nullptr);
+    return out;
+}
 ggml_tensor *round_swiglu_q8(ggml_context *c, ggml_tensor *x) {
     GGML_ASSERT(x->type == GGML_TYPE_F32 && x->nb[0] == sizeof(float) && x->ne[0] % 64 == 0);
     ggml_tensor *inputs[]{x};
@@ -195,6 +429,49 @@ ggml_tensor *round_quantize(ggml_context *c, ggml_tensor *x) {
                                 1, require_cuda, 1, nullptr);
     slave_cuda_attach(node, launch_quant, nullptr);
     return node;
+}
+ggml_tensor *unpack_ple_rows(ggml_context *c, ggml_tensor *rows) {
+    ggml_tensor *inputs[]{rows};
+    auto *out = ggml_custom_4d(c, GGML_TYPE_F32, rows->ne[0], rows->ne[1], 1, 1, inputs, 1,
+        [](ggml_tensor *, int, int, void *) { GGML_ABORT("Packed PLE rows require CUDA"); }, 1, nullptr);
+    slave_cuda_attach(out, [](ggml_tensor *dst, cudaStream_t stream, void *) {
+        const int pairs = int(ggml_nelements(dst) / 2);
+        unpack_iq4_rows<<<(pairs + 127)/128,128,0,stream>>>(
+            static_cast<const block_iq4_nl *>(dst->src[0]->data), static_cast<float *>(dst->data), pairs);
+    }, nullptr);
+    return out;
+}
+ggml_tensor *qsa_pool_keys(ggml_context *c, ggml_tensor *raw, int ratio, int groups,
+                           ggml_tensor *cache, ggml_tensor *positions) {
+    ggml_tensor *inputs[]{raw,positions};
+    auto *out = cache ? ggml_custom_inplace(c,cache,inputs,2,require_cuda,1,nullptr)
+                      : ggml_custom_4d(c,GGML_TYPE_F32,raw->ne[0],groups,1,1,inputs,1,require_cuda,1,nullptr);
+    slave_cuda_attach(out, [](ggml_tensor *dst, cudaStream_t stream, void *data) {
+        const int ratio = int(reinterpret_cast<intptr_t>(data)), width = int(dst->ne[0]), groups = int(dst->ne[1]);
+        const auto *positions = dst->view_src ? dst->src[2] : nullptr;
+        const auto *raw = dst->src[positions ? 1 : 0];
+        const int count = positions ? int(ggml_nelements(positions)) : 0;
+        const int touched = positions ? std::min(groups, (count + 2*ratio - 2)/ratio) : groups;
+        pool_index_keys<<<dim3((width+127)/128,touched),128,0,stream>>>(
+            static_cast<const __half *>(raw->data),static_cast<float *>(dst->data),width,ratio,groups,
+            positions ? static_cast<const int *>(positions->data) : nullptr,count);
+    }, reinterpret_cast<void *>(intptr_t(ratio)));
+    return out;
+}
+ggml_tensor *ple_convolution(ggml_context *c, ggml_tensor *history, ggml_tensor *taps,
+                             ggml_tensor *gated, ggml_tensor *residual) {
+    ggml_tensor *inputs[]{history,taps,gated,residual};
+    auto *out = ggml_custom_4d(c, GGML_TYPE_F32, residual->ne[0], residual->ne[1], residual->ne[2], 1,
+                               inputs,4,require_cuda,1,nullptr);
+    slave_cuda_attach(out, [](ggml_tensor *dst, cudaStream_t stream, void *) {
+        const int channels = int(dst->ne[0]*dst->ne[1]), tokens = int(dst->ne[2]);
+        const int stride = int(dst->src[0]->ne[0]);
+        ple_conv_four<<<dim3((channels+127)/128,tokens),128,0,stream>>>(
+            static_cast<const float *>(dst->src[0]->data), static_cast<const __half *>(dst->src[1]->data),
+            static_cast<const float *>(dst->src[2]->data), static_cast<const float *>(dst->src[3]->data),
+            static_cast<float *>(dst->data),channels,stride,(stride-tokens)/3);
+    }, nullptr);
+    return out;
 }
 bool supports_round_q8_product(const ggml_tensor *weight) {
     return weight->type == GGML_TYPE_Q6_K && ggml_is_matrix(weight) && ggml_is_contiguous(weight) &&

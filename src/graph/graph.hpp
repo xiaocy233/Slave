@@ -1,6 +1,7 @@
 #pragma once
 #include "model/model.hpp"
 #include "offload/experts.hpp"
+#include "execution_limits.hpp"
 #include <array>
 #include <map>
 #include <future>
@@ -9,26 +10,31 @@
 namespace slave::native {
 struct LayerState {
     Tensor *k = nullptr, *v = nullptr, *conv = nullptr, *recurrent = nullptr, *feature = nullptr;
-    Tensor *ple = nullptr, *index_keys = nullptr;
-#ifdef SLAVE_HAS_METAL
+    Tensor *ple = nullptr, *index_keys = nullptr, *index_pooled = nullptr;
+#if defined(SLAVE_HAS_METAL) || defined(SLAVE_HAS_CUDA)
     Tensor *updates = nullptr;
 #endif
 };
+struct PleGraphLookup;
 struct Memory {
     Arena fast_arena, host_arena;
     Buffer fast_buffer, host_buffer;
     std::vector<LayerState> layers;
     std::vector<int> token_history;
     Tensor *final_hidden = nullptr, *pending = nullptr, *chain = nullptr;
+    Tensor *proposal_tiles = nullptr, *proposal_rows = nullptr;
+    int proposal_history = 0;
     int capacity, slots;
-#ifdef SLAVE_HAS_METAL
+#if defined(SLAVE_HAS_METAL) || defined(SLAVE_HAS_CUDA)
     Tensor *update_control = nullptr;
     int update_rows = 0, read_half = 0;
 #endif
     Memory(Devices &, const Weights &, const Shape &, int capacity, int snapshots, bool host_kv,
-           std::span<const int> capture, bool capture_final, const slave_callbacks &, bool is_draft);
+           std::span<const int> capture, bool capture_final, const slave_callbacks &, bool is_draft,
+           int prefill_rows = prefill_chunk, bool growing = false);
+    void copy_to(Memory &, int live_positions) const;
 };
-enum class Pass { Prefill, Verify, Propose, ProposeScored, Inject, MtpSeed, MtpFirst, MtpNext, DraftVerify, WarmPrefill };
+enum class Pass { Prefill, Verify, Propose, ProposeScored, Inject, MtpSeed, MtpFirst, MtpNext, DraftVerify, VerifyKnown, MtpPropose, WarmPrefill };
 struct DraftContext {
     const Weights &model;
     const Shape &shape;
@@ -56,12 +62,19 @@ class Plan {
     std::vector<Tensor *> captured_features;
     const std::vector<Tensor *> *direct_features = nullptr;
     Tensor *control = nullptr, *draft_ids = nullptr, *active_rows = nullptr;
+    Tensor *record_control = nullptr;
+    void fill_round_control(int *, int pos, int rollback, std::span<const int>) const;
     Plan(Plan &owner, const DraftContext &draft);
     Tensor *make_mask(int sliding);
     Tensor *snapshot_index();
     Tensor *ids = nullptr, *positions = nullptr, *snapshot = nullptr, *mask = nullptr, *swa_mask = nullptr,
            *picks = nullptr, *confidence = nullptr;
-    Tensor *hash_rows = nullptr;
+    Tensor *hash_rows = nullptr, *ple_input = nullptr, *ple_table = nullptr;
+    Buffer ple_staging;
+    std::shared_ptr<PleGraphLookup> ple_graph_lookup;
+    std::vector<int> ple_indices;
+    std::vector<float> ple_values;
+    bool predict_before_attention = false;
     std::vector<int32_t> position_values;
     std::unordered_map<Tensor *, Tensor *> ggml_q8;
     std::map<std::pair<Tensor *, Tensor *>, Tensor *> joint_outputs;
@@ -70,28 +83,37 @@ class Plan {
     void expand(Tensor *);
     Tensor *norm(Tensor *, Tensor *);
     Tensor *mm(Tensor *, Tensor *);
+    Tensor *qwen4_pick(Tensor *);
+#ifdef SLAVE_HAS_CUDA
+    void select_proposal_tiles(Tensor *, int groups_per_tile = 0);
+#endif
+    Tensor *token_rows(Tensor *weight);
     Tensor *project(int, const char *, Tensor *, bool contiguous = true);
     Tensor *weight(int, const char *) const;
     Tensor *rope(Tensor *);
     Tensor *cache(Tensor *, Tensor *);
     Tensor *attention(int, Tensor *);
     Tensor *linear(int, Tensor *);
-    Tensor *ffn(int, Tensor *, Tensor **shared = nullptr, Tensor **shared_gate = nullptr);
+    Tensor *ffn(int, Tensor *, Tensor **shared = nullptr, Tensor **shared_gate = nullptr,
+                Tensor *residual = nullptr, Tensor *hc_gate = nullptr);
     void build();
     void inject();
-    Tensor *mtp(Tensor *conditioning = nullptr);
+    Tensor *mtp(Tensor *conditioning = nullptr, int seed_offset = 0, bool carry_last = true);
+    void mtp_propose(const DraftContext &draft);
     void mtp_verify(const DraftContext &draft);
     void qwen4();
     Tensor *qsa(int, Tensor *);
-    Tensor *mix(Tensor *, int, std::string, Tensor **);
+    Tensor *store_index_keys(int, Tensor *);
+    Tensor *mix(Tensor *&, int, std::string, Tensor **);
     Tensor *combine(Tensor *, Tensor *, Tensor *);
-    Tensor *ple(int, Tensor *);
+    Tensor *ple(int, Tensor *, Tensor *pending = nullptr);
     void hash(int, std::span<const int>);
 
   public:
     Plan(Devices &, const Weights &, const Weights &target, const Shape &, Memory &,
          const Memory *source, Experts *, Pass, int, int, const DraftContext *draft = nullptr);
     bool prepare_replay();
+    bool has_round_record_control() const { return record_control != nullptr; }
     bool replayed = false;
     std::vector<int> run(int pos, int rollback, std::span<const int>, std::vector<float> *);
 };
@@ -101,6 +123,7 @@ class Runner {
     const Memory *source;
     Experts *split;
     int bucket = 0;
+    int keep_decode_window = 0;
 
   public:
     uint64_t replays = 0;
@@ -117,14 +140,19 @@ class Runner {
     } pending;
     // Graphs reference state buffers. Release the graphs first.
     std::map<std::pair<Pass, int>, std::unique_ptr<Plan>> plans;
+    std::map<std::pair<Pass, int>, std::unique_ptr<Plan>> decode_windows;
 
   public:
     int builds = 0, runs = 0;
+    int request_verify_window = 0;
     void start_recording(int pos, int rows, Runner &draft);
     void finish_recording();
+    void release_plans();
+    void release_prefill_plans();
+    void commit_mtp(Runner &draft, int accepted_rows);
     Runner(Devices &, Weights &, Weights &, int cap, int width, bool cpu_kv, const slave_callbacks &,
            std::span<const int> taps, const Memory *source = nullptr, Experts *split = nullptr,
-           bool capture_final = false);
+           bool capture_final = false, int prefill_rows = prefill_chunk, bool growing = false);
     std::vector<int> run(Pass, int pos, int rollback, std::span<const int>,
                          std::vector<float> *confidence = nullptr, Runner *draft = nullptr);
 };

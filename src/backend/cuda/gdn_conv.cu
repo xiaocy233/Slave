@@ -68,24 +68,32 @@ void launch(ggml_tensor *out, cudaStream_t stream, void *) {
         launch.template operator()<false>();
 }
 
-__global__ void gate_norm128(const float *attn, const float *gate, const float *w, float *out, float eps,
-                             int heads, int gate_stride) {
+template<bool Pack>
+__global__ void gate_norm128(const float *attn, const float *gate, const float *w, void *out, float eps,
+                             int heads, int gate_stride, bool sigmoid) {
     __shared__ float sums[4];
     const int i = blockIdx.x * 128 + threadIdx.x;
     const float a = attn[i];
     float total = block_reduce<block_reduce_method::SUM, 128>(a * a, sums);
     const float inv = rsqrtf(total * (1.f / 128.f) + eps);
-    out[i] = (inv * a * w[threadIdx.x]) *
-             ggml_cuda_op_silu_single(
-                 gate[(blockIdx.x / heads) * gate_stride + (blockIdx.x % heads) * 128 + threadIdx.x]);
+    const float g = gate[(blockIdx.x / heads) * gate_stride + (blockIdx.x % heads) * 128 + threadIdx.x];
+    const float value = (inv * a * w[threadIdx.x]) * (sigmoid ? 1.f / (1.f + expf(-g)) : ggml_cuda_op_silu_single(g));
+    if constexpr (Pack) {
+        const float maximum = warp_reduce_max<32>(fabsf(value)), sum = warp_reduce_sum<32>(value);
+        const float d = maximum/127.f;
+        auto &block = static_cast<block_q8_1 *>(out)[i/32];
+        block.qs[i%32] = maximum == 0.f ? 0 : int8_t(roundf(value/d));
+        if (!(i%32)) block.ds = make_half2(d,sum);
+    } else static_cast<float *>(out)[i] = value;
 }
 void launch_gate(ggml_tensor *out, cudaStream_t stream, void *) {
     float eps;
     std::memcpy(&eps, out->op_params + 6, sizeof eps);
-    gate_norm128<<<ggml_nelements(out) / 128, 128, 0, stream>>>(
+    auto kernel = out->type == GGML_TYPE_I8 ? gate_norm128<true> : gate_norm128<false>;
+    kernel<<<ggml_nelements(out->src[0]) / 128, 128, 0, stream>>>(
         static_cast<const float *>(out->src[0]->data), static_cast<const float *>(out->src[1]->data),
-        static_cast<const float *>(out->src[2]->data), static_cast<float *>(out->data), eps, int(out->ne[1]),
-        int(out->src[1]->nb[2] / sizeof(float)));
+        static_cast<const float *>(out->src[2]->data), out->data, eps, int(out->src[0]->ne[1]),
+        int(out->src[1]->nb[2] / sizeof(float)), out->op_params[7] != 0);
 }
 
 __global__ void prepare_decay(const float *alpha, const float *beta, const float *bias, const float *weight,
@@ -102,17 +110,43 @@ __global__ void prepare_decay(const float *alpha, const float *beta, const float
 
 // A warp owns an entire column across all speculative rows. The selected slot
 // can alias an output slot because no other warp ever writes this column.
+__device__ __forceinline__ float gdn_update(float state,float decay,float key,float delta) {
+    return decay*state + key*delta;
+}
+__device__ __forceinline__ void restore_column(float (&state)[4],const float *bank,const int *ctrl,
+                                              int heads,int slots,int head,int col,int lane) {
+    const int index=(head*128+col)*128+lane;
+#pragma unroll
+    for(int j=0;j<4;++j) state[j]=bank[index+32*j];
+    const float *records=bank+heads*128*128;
+    const int keep=ctrl[0]-ctrl[2], half=ctrl[1];
+    for(int t=1;t<keep;++t) {
+        const float *rec=records+((half*slots+t)*heads+head)*260;
+#pragma unroll
+        for(int j=0;j<4;++j) state[j]=gdn_update(state[j],rec[256],rec[lane+32*j],rec[128+col]);
+    }
+}
+__global__ void restore128(const float *bank,const int *ctrl,float *out,int heads,int slots) {
+    const int head=blockIdx.y,col=blockIdx.x*4+threadIdx.y,lane=threadIdx.x;
+    float state[4];
+    restore_column(state,bank,ctrl,heads,slots,head,col,lane);
+#pragma unroll
+    for(int j=0;j<4;++j) out[(head*128+col)*128+lane+32*j]=state[j];
+}
+template<bool Records>
 __global__ void step128(const float *mixed, const float2 *gates, float *bank, const int *back, float *attn,
                         int channels, int groups, int heads, int rows, int slot_stride, float scale,
-                        const int *active) {
+                        const int *active,int record_slots) {
     const int head = blockIdx.y, col = blockIdx.x * blockDim.y + threadIdx.y, lane = threadIdx.x;
     const int group = head % groups;
     const int bank_offset = (head * 128 + col) * 128 + lane;
-    const float *src = bank + *back * slot_stride + bank_offset;
     float state[4];
+    if constexpr (Records) restore_column(state,bank,back,heads,record_slots,head,col,lane);
+    else {
+        const float *src = bank + *back * slot_stride + bank_offset;
 #pragma unroll
-    for (int j = 0; j < 4; ++j)
-        state[j] = src[j * 32];
+        for (int j = 0; j < 4; ++j) state[j] = src[j*32];
+    }
     const int live = active ? *active : rows;
     for (int t = 0; t < live; ++t) {
         const float *q = mixed + t * channels + group * 128 + lane;
@@ -128,12 +162,20 @@ __global__ void step128(const float *mixed, const float2 *gates, float *bank, co
         }
         const float delta = (v - gate.x * warp_reduce_sum<32>(partial)) * gate.y;
         partial = 0.f;
-        float *out = bank + (rows - 1 - t) * slot_stride + bank_offset;
+        float *out = bank + (Records ? 0 : rows - 1 - t) * slot_stride + bank_offset;
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
-            state[j] = gate.x * state[j] + key[j] * delta;
+            state[j] = gdn_update(state[j],gate.x,key[j],delta);
             partial += state[j] * query[j];
-            out[j * 32] = state[j];
+            if (!Records || t == 0) out[j * 32] = state[j];
+        }
+        if constexpr (Records) if (t>0) {
+            float *rec=bank+heads*128*128+(((1-back[1])*record_slots+t)*heads+head)*260;
+            if (!col) {
+                for(int j=0;j<4;++j) rec[lane+32*j]=key[j];
+                if(!lane) rec[256]=gate.x;
+            }
+            if(!lane) rec[128+col]=delta;
         }
         const float value = warp_reduce_sum<32>(partial);
         if (!lane)
@@ -154,10 +196,11 @@ void launch_step(ggml_tensor *out, cudaStream_t stream, void *) {
     prepare_decay<<<(heads * rows + 127) / 128, 128, 0, stream>>>(
         fp(alpha), fp(beta), fp(out->src[3]), fp(out->src[4]), gates, heads, rows,
         int(alpha->nb[1] / sizeof(float)), int(beta->nb[1] / sizeof(float)));
-    step128<<<dim3(32, heads), dim3(32, 4), 0, stream>>>(
+    auto run=[&]<bool Records>() {step128<Records><<<dim3(32, heads), dim3(32, 4), 0, stream>>>(
         fp(mixed), gates, static_cast<float *>(bank->data), static_cast<const int *>(out->src[6]->data), attn,
         channels, (channels / 128 - heads) / 2, heads, rows, int(bank->nb[1] / sizeof(float)),
-        1.f / std::sqrt(128.f), out->src[7] ? static_cast<const int *>(out->src[7]->data) : nullptr);
+        1.f / std::sqrt(128.f), out->src[7] ? static_cast<const int *>(out->src[7]->data) : nullptr,out->op_params[6]);};
+    if(out->op_params[6]) run.template operator()<true>(); else run.template operator()<false>();
 }
 void invalid_backend(ggml_tensor *, int, int, void *) { GGML_ABORT("gdn_conv4 requires CUDA"); }
 } // namespace
@@ -181,27 +224,44 @@ ggml_tensor *gdn_conv4(ggml_context *ctx, ggml_tensor *qkv, ggml_tensor *weights
 }
 ggml_tensor *gdn_step128(ggml_context *c, ggml_tensor *mixed, ggml_tensor *alpha, ggml_tensor *beta,
                          ggml_tensor *bias, ggml_tensor *decay, ggml_tensor *bank, ggml_tensor *back,
-                         ggml_tensor *active) {
+                         ggml_tensor *active,int record_slots) {
     const int heads = int(alpha->ne[0]), rows = int(mixed->ne[1]);
     GGML_ASSERT(alpha->type == GGML_TYPE_F32 && beta->type == GGML_TYPE_F32 && bias->type == GGML_TYPE_F32 &&
                 decay->type == GGML_TYPE_F32 && ggml_is_contiguous(mixed) &&
                 ggml_are_same_shape(alpha, beta) && alpha->ne[1] == rows && ggml_nelements(bias) == heads &&
-                ggml_nelements(decay) == heads && bank->ne[0] == 128 * 128 * heads && bank->ne[1] >= rows);
+                ggml_nelements(decay) == heads && (record_slots ? record_slots >= rows :
+                    (bank->ne[0] == 128 * 128 * heads && bank->ne[1] >= rows)));
     ggml_tensor *inputs[]{mixed, alpha, beta, bias, decay, bank, back, active};
     auto *node = ggml_custom_4d(c, GGML_TYPE_F32, (128 + 2) * heads * rows, 1, 1, 1, inputs, active ? 8 : 7,
                                 invalid_backend, 1, nullptr);
     ggml_set_name(node, "gdn_step128");
+    node->op_params[6]=record_slots;
     slave_cuda_attach(node, launch_step, nullptr);
     return node;
 }
-ggml_tensor *gdn_gate_norm(ggml_context *c, ggml_tensor *attn, ggml_tensor *gate, ggml_tensor *w, float eps) {
+ggml_tensor *gdn_restore128(ggml_context *c,ggml_tensor *bank,ggml_tensor *ctrl,int heads,int slots) {
+    ggml_tensor *args[]{bank,ctrl};
+    auto *node=ggml_custom_4d(c,GGML_TYPE_F32,heads*128*128,1,1,1,args,2,invalid_backend,1,nullptr);
+    node->op_params[6]=heads;
+    node->op_params[7]=slots;
+    slave_cuda_attach(node,[](ggml_tensor *t,cudaStream_t stream,void *) {
+        const int h=t->op_params[6];
+        restore128<<<dim3(32,h),dim3(32,4),0,stream>>>(static_cast<const float *>(t->src[0]->data),
+            static_cast<const int *>(t->src[1]->data),static_cast<float *>(t->data),h,t->op_params[7]);
+    },nullptr);
+    ggml_set_name(node,"gdn_restore");
+    return node;
+}
+ggml_tensor *gdn_gate_norm(ggml_context *c, ggml_tensor *attn, ggml_tensor *gate, ggml_tensor *w, float eps, bool sigmoid, bool pack) {
     GGML_ASSERT(attn->ne[0] == 128 && attn->type == GGML_TYPE_F32 && gate->type == GGML_TYPE_F32 &&
                 w->type == GGML_TYPE_F32 && ggml_is_contiguous(attn) && gate->nb[0] == sizeof(float) &&
                 gate->nb[1] == 128 * sizeof(float) && ggml_is_contiguous(w) && ggml_nelements(w) == 128);
     ggml_tensor *inputs[]{attn, gate, w};
-    auto *out = ggml_custom_4d(c, GGML_TYPE_F32, attn->ne[0], attn->ne[1], attn->ne[2], 1, inputs, 3,
-                               invalid_backend, 1, nullptr);
+    auto *out = pack ? ggml_custom_4d(c,GGML_TYPE_I8,attn->ne[0]*attn->ne[1]/32*sizeof(block_q8_1),
+                                     attn->ne[2],1,1,inputs,3,invalid_backend,1,nullptr) :
+                       ggml_custom_4d(c,GGML_TYPE_F32,attn->ne[0],attn->ne[1],attn->ne[2],1,inputs,3,invalid_backend,1,nullptr);
     std::memcpy(out->op_params + 6, &eps, sizeof eps);
+    out->op_params[7] = sigmoid;
     slave_cuda_attach(out, launch_gate, nullptr);
     ggml_set_name(out, "gdn_output_gate");
     return out;

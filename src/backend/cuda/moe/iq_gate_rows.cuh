@@ -45,7 +45,7 @@ __global__ void single_raw_iq2_gate_up(const void *up, const void *gate, const b
                                        const int *active) {
     constexpr int groups = IqExpertKernel::hidden / 32, rows = IqExpertKernel::inner, top = IqExpertKernel::top;
     const int lane = threadIdx.x, job = blockIdx.y, row = blockIdx.x * 4 + threadIdx.y;
-    if (active && job / top >= *active) {
+    if (ids[job] < 0 || (active && job / top >= *active)) {
         if (!lane)
             mid[job * rows + row] = 0.f;
         return;

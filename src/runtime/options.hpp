@@ -7,7 +7,11 @@ namespace slave {
 struct GenerationOptions {
     std::string model, draft, prompt;
     int tokens = 32, context = 512, threads = 8, width = -1, gpu_layers = -1, resident = -1;
-    bool cpu_kv = false, chat = false;
+    int pin_layers = -1, prefetch = 8, cpu_expert_cap = 8;
+    int prefill_rows = 128;
+    int expert_threads = 0;
+    int mtp_vocab_tiles = 0;
+    bool cpu_kv = false, chat = false, thinking = false;
 };
 class Session {
     struct State;

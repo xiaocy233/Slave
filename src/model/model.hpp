@@ -9,6 +9,7 @@
 #include <vector>
 #include <stdexcept>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace slave::native {
 using Tensor = ggml_tensor;
@@ -32,6 +33,8 @@ struct Devices {
 };
 class Mapping;
 class GpuMoe;
+class DraftExpertCache;
+class MappedEmbedding;
 struct Part {
     std::unique_ptr<Mapping> file;
     Owner<gguf_context, gguf_free> header;
@@ -44,13 +47,21 @@ struct Part {
 struct Weights : Part {
     std::vector<std::unique_ptr<Part>> parts;
     bool canonical_q6 = false, resident_backbone = false;
+    int mtp_vocab_tiles = 0, mtp_tile_width = 128;
+    int minimum_graph_window = 0;
     std::unique_ptr<GpuMoe> gpu_moe;
+    std::shared_ptr<DraftExpertCache> mtp_cache;
+    std::unique_ptr<Mapping> embedding_file_view;
+    std::shared_ptr<MappedEmbedding> mapped_embedding;
     struct ProjectionSlice {
         Tensor *matrix;
         int64_t offset;
     };
-    Arena projection_views;
+    Arena projection_views, router_word_views;
+    Buffer router_word_buffer;
+    std::unordered_map<const Tensor *, Tensor *> router_words;
     std::unordered_map<const Tensor *, ProjectionSlice> projections, kv_projections;
+    std::unordered_set<const Tensor *> q8_panels, q6_planes, q8_planes;
     std::unordered_map<std::string, Tensor *> by_name;
     const Architecture &architecture;
     const ModelDimensions dimensions;
@@ -75,12 +86,13 @@ class Vocab {
     std::unordered_map<uint64_t, int> ranks;
     const std::vector<std::string> &expression;
     const ChatFormat *chat_format;
+    bool ignore_merges;
     int eos, eot, eom, endtext, start, end, think_start, think_end;
     void append(const std::string &text, std::vector<int> &out) const;
 
   public:
     explicit Vocab(const Weights &m);
-    std::vector<int> tokenize(const std::string &text, bool chat, bool following = false) const;
+    std::vector<int> tokenize(const std::string &text, bool chat, bool following = false, bool thinking = false) const;
     std::string piece(int id) const;
     bool stop(int id) const { return id == eos || id == eot || id == eom || id == endtext || id == end; }
     int size() const { return int(words.size()); }

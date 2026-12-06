@@ -109,4 +109,47 @@ template <std::size_t MaxWidth> class Budget {
         return rate[best] > 1.03 * rate[fallback] ? best : fallback;
     }
 };
+
+// Embedded MTP always proposes from the full head. Select between two adjacent
+// graph widths using the cost of a verification round and the probability of
+// reaching each position in the draft. Only visited positions have labels.
+class MtpDepthBudget {
+    struct Width {
+        int visits = 0;
+        double ms = 0;
+    };
+    std::array<Width,5> width_{};
+    std::array<double,4> hits_{3,3,3,3}, trials_{4,4,4,4};
+    int steps_ = 0;
+public:
+    void observe(int depth, int accepted, double ms) {
+        if (depth < 1 || depth > 4 || accepted < 0 || accepted > depth || !std::isfinite(ms) || ms <= 0) return;
+        auto &w = width_[depth];
+        ++steps_;
+        if (++w.visits > 1) {
+            const double bounded = w.ms ? std::clamp(ms,0.6*w.ms,1.6*w.ms) : ms;
+            w.ms = w.ms ? 0.8*w.ms + 0.2*bounded : bounded;
+        }
+        for (int j = 0; j < depth && j <= accepted; ++j) {
+            hits_[j] = .9*hits_[j] + int(j < accepted);
+            trials_[j] = .9*trials_[j] + 1;
+        }
+    }
+    int select(int max_depth, int previous) const {
+        const int lower = max_depth-1;
+        if (width_[max_depth].visits < 3) return max_depth;
+        if (width_[lower].visits < 3) return lower;
+        if (steps_ % 32 == 0) return previous == lower ? max_depth : lower;
+        double expected = 1, survival = 1;
+        for (int j = 0; j < lower; ++j) {
+            survival *= hits_[j]/trials_[j];
+            expected += survival;
+        }
+        const double shallow = expected/width_[lower].ms;
+        const double deep = (expected+survival*hits_[lower]/trials_[lower])/width_[max_depth].ms;
+        if (deep > shallow*1.025) return max_depth;
+        if (shallow > deep*1.025) return lower;
+        return previous;
+    }
+};
 } // namespace slave::native

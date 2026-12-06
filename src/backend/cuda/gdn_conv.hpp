@@ -7,7 +7,8 @@ ggml_tensor *gdn_conv4(ggml_context *ctx, ggml_tensor *qkv, ggml_tensor *weights
 // Consumes normalized Q/K and convolved V, and writes rollback states by warp-owned column.
 ggml_tensor *gdn_step128(ggml_context *, ggml_tensor *mixed, ggml_tensor *alpha, ggml_tensor *beta,
                          ggml_tensor *bias, ggml_tensor *decay, ggml_tensor *bank, ggml_tensor *back,
-                         ggml_tensor *active);
+                         ggml_tensor *active, int record_slots = 0);
+ggml_tensor *gdn_restore128(ggml_context *, ggml_tensor *bank, ggml_tensor *control, int heads, int slots);
 ggml_tensor *gdn_gate_norm(ggml_context *, ggml_tensor *attn, ggml_tensor *gate, ggml_tensor *scale,
-                           float epsilon);
+                           float epsilon, bool sigmoid = false, bool pack = false);
 } // namespace slave::native

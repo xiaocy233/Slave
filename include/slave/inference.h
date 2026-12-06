@@ -16,6 +16,16 @@ typedef struct slave_options {
     uint8_t reserved_v1; /* initialize to zero via slave_default_options() */
 } slave_options;
 
+/* Optional tuning for the native runtime. Keep the original options ABI
+ * usable by callers that were compiled before expert offload was added. */
+typedef struct slave_runtime_options {
+    uint32_t struct_size;
+    int32_t pin_expert_layers; /* -1 uses the original placement policy */
+    int32_t expert_prefetch, cpu_expert_cap, expert_threads;
+    int32_t prefill_rows, mtp_vocab_tiles;
+    uint8_t thinking;
+} slave_runtime_options;
+
 typedef struct slave_callbacks {
     void *user;
     /* Return zero to cancel after receiving this token. UTF-8 can cross token boundaries. */
@@ -37,18 +47,23 @@ typedef struct slave_result {
 } slave_result;
 
 slave_options slave_default_options(void);
+slave_runtime_options slave_default_runtime_options(void);
 typedef struct slave_session slave_session;
 /* One caller, one sequence. The callbacks and their user data live until close.
  * Each append reuses the model, graph plans and committed conversation state.
  * The prompt and tokens fields of options are only used by slave_generate. */
 int slave_session_open(const slave_options *, const slave_callbacks *, slave_session **, char *error,
                        size_t error_capacity);
+int slave_session_open_ex(const slave_options *, const slave_runtime_options *, const slave_callbacks *,
+                          slave_session **, char *error, size_t error_capacity);
 int slave_session_append(slave_session *, const char *text, int32_t max_tokens, slave_result *,
                          char *error, size_t error_capacity);
 void slave_session_close(slave_session *);
 /* Synchronous single-sequence entry point. Returns zero on success. */
 int slave_generate(const slave_options *, const slave_callbacks *, slave_result *, char *error,
                    size_t error_capacity);
+int slave_generate_ex(const slave_options *, const slave_runtime_options *, const slave_callbacks *,
+                      slave_result *, char *error, size_t error_capacity);
 
 #ifdef __cplusplus
 }
