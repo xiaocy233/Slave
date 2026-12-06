@@ -3,7 +3,54 @@ bool sm_backend_failed(struct ggml_backend *backend) {
 }
 // Invoked only for an allocated, single-device graph bound to this thread.
 static bool slave_metal_plan_graph(ggml_metal_t ctx, struct ggml_cgraph *gf) {
-    if (!sm_plan_bound()) return false;
+    if (!sm_plan_bound()) {
+        if (gf->n_nodes <= 0) return true;
+        if (ctx->capture_compute > 0 || ctx->capture_started || ctx->abort_callback != NULL ||
+            ggml_metal_fusion_info_stats(ctx->finfo))
+            return false;
+        if (ctx->capture_compute == 0) ctx->capture_compute = -1;
+        ggml_metal_device_rsets_keep_alive(ctx->dev);
+        @autoreleasepool {
+            id<MTLCommandQueue> queue = ggml_metal_device_get_queue(ctx->dev);
+            const int n = gf->n_nodes;
+            int cuts[3];
+            int n_chunks = 0;
+            if (n <= 400) {
+                cuts[n_chunks++] = n;
+            } else {
+                int c0 = 192;
+                while (c0 < n && gf->nodes[c0]->op != GGML_OP_MUL_MAT &&
+                       gf->nodes[c0]->op != GGML_OP_MUL_MAT_ID && gf->nodes[c0]->op != GGML_OP_CUSTOM)
+                    ++c0;
+                if (c0 < n) cuts[n_chunks++] = c0;
+                int c1 = MIN(960, n);
+                while (c1 < n && gf->nodes[c1]->op != GGML_OP_MUL_MAT &&
+                       gf->nodes[c1]->op != GGML_OP_MUL_MAT_ID && gf->nodes[c1]->op != GGML_OP_CUSTOM)
+                    ++c1;
+                if (c1 > c0 && c1 < n) cuts[n_chunks++] = c1;
+                cuts[n_chunks++] = n;
+            }
+            int start = 0;
+            for (int c = 0; c < n_chunks; ++c) {
+                const int end = cuts[c];
+                id<MTLCommandBuffer> cb = [queue commandBufferWithUnretainedReferences];
+                [cb enqueue];
+                ggml_metal_op_t ctx_op = ggml_metal_op_init(
+                    ctx->dev, cb, gf, ctx->finfo, start, end, ctx->use_concurrency, false, ctx->debug_graph);
+                for (int idx = 0; idx < ggml_metal_op_n_nodes(ctx_op); ++idx) {
+                    const int res = ggml_metal_op_encode(ctx_op, idx);
+                    if (res == 0) break;
+                    idx += res - 1;
+                }
+                ggml_metal_op_free(ctx_op);
+                [cb commit];
+                [ctx->cmd_bufs_ext addObject:[cb retain]];
+                ctx->cmd_buf_last = cb;
+                start = end;
+            }
+            return true;
+        }
+    }
     @autoreleasepool {
         if (sm_plan_record_only()) {
             sm_plan_start(ggml_metal_device_get_obj(ctx->dev));

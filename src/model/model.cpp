@@ -27,6 +27,9 @@ extern "C" { GGML_BACKEND_API void slave_cuda_prepare_prefill_blas(ggml_backend_
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#ifdef __APPLE__
+#include <sys/sysctl.h>
+#endif
 #include <unistd.h>
 #endif
 
@@ -196,10 +199,52 @@ Part::Part(const std::string &path) {
 #endif
 }
 #ifdef __APPLE__
-void Weights::prefetch_rows(const Tensor &table, std::vector<int> rows) const {
+class PleRowCache {
+  public:
+    static constexpr size_t row_bytes = 72;
+    struct Set {
+        uint32_t tags[4];
+        uint8_t clock;
+        uint8_t pad[3];
+        uint8_t data[4][row_bytes];
+    };
+    static_assert(sizeof(Set) == 308);
+    Set *sets = nullptr;
+    uint32_t num_sets = 0;
+    size_t byte_size = 0;
+
+    explicit PleRowCache(size_t budget_bytes) {
+        size_t count = budget_bytes / sizeof(Set);
+        if (count < 4096)
+            return;
+        if (count > UINT32_MAX)
+            count = UINT32_MAX;
+        byte_size = count * sizeof(Set);
+        void *p = mmap(nullptr, byte_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (p == MAP_FAILED) {
+            byte_size = 0;
+            return;
+        }
+        sets = static_cast<Set *>(p);
+        num_sets = uint32_t(count);
+    }
+    ~PleRowCache() {
+        if (sets)
+            munmap(sets, byte_size);
+    }
+    static inline uint32_t index_for(uint32_t row, uint32_t n) {
+        uint32_t h = row * 2654435761u;
+        h ^= h >> 16;
+        return uint32_t((uint64_t(h) * n) >> 32);
+    }
+};
+
+static void submit_ple_radvise(const Weights &w, const Tensor &table, std::span<int> rows) {
 #ifdef F_RDADVISEV
-    const Part *owner = this;
-    for (const auto &part : parts) {
+    if (rows.empty())
+        return;
+    const Part *owner = &w;
+    for (const auto &part : w.parts) {
         if (part->host.get() == table.buffer) {
             owner = part.get();
             break;
@@ -232,12 +277,107 @@ void Weights::prefetch_rows(const Tensor &table, std::vector<int> rows) const {
         if (end - first > INT32_MAX) return;
         ranges[count++] = {off_t(first), int(end - first)};
     }
-    // Older kernels may decline the hint. The CPU gather always reads the mapped rows.
     if (count) submit();
 #else
+    (void)w;
     (void)table;
     (void)rows;
 #endif
+}
+
+void Weights::prefetch_rows(const Tensor &table, std::vector<int> rows) const {
+    submit_ple_radvise(*this, table, rows);
+}
+
+void Weights::advise_ple_uncached(const Tensor &table, std::span<const int> rows) const {
+    if (rows.empty())
+        return;
+    int small_miss[128];
+    std::vector<int> large_miss;
+    int *miss = rows.size() <= 128 ? small_miss : (large_miss.resize(rows.size()), large_miss.data());
+    size_t miss_count = 0;
+    if (ple_cache && ple_cache->sets && table.type == GGML_TYPE_IQ4_NL &&
+        table.nb[1] == PleRowCache::row_bytes) {
+        const auto *sets = ple_cache->sets;
+        const uint32_t nsets = ple_cache->num_sets;
+        for (size_t j = 0; j < rows.size(); ++j) {
+            const uint32_t r = uint32_t(rows[j]);
+            const uint32_t tag = r + 1;
+            const auto &set = sets[PleRowCache::index_for(r, nsets)];
+            if (set.tags[0] == tag || set.tags[1] == tag || set.tags[2] == tag || set.tags[3] == tag)
+                continue;
+            miss[miss_count++] = rows[j];
+        }
+    } else {
+        std::copy(rows.begin(), rows.end(), miss);
+        miss_count = rows.size();
+    }
+    if (miss_count)
+        submit_ple_radvise(*this, table, {miss, miss_count});
+}
+
+bool Weights::gather_ple_rows(const Tensor &table, std::span<const int> rows, void *dst) const {
+    if (!ple_cache || !ple_cache->sets || table.type != GGML_TYPE_IQ4_NL ||
+        table.nb[1] != PleRowCache::row_bytes || !ggml_is_contiguous(&table))
+        return false;
+    auto *out = static_cast<uint8_t *>(dst);
+    const auto *base = static_cast<const uint8_t *>(table.data);
+    auto *sets = ple_cache->sets;
+    const uint32_t nsets = ple_cache->num_sets;
+
+    struct Miss {
+        int row;
+        uint32_t dst_idx;
+        uint32_t set_idx;
+    };
+    Miss small_miss[128];
+    std::vector<Miss> large_miss;
+    Miss *misses = rows.size() <= 128 ? small_miss : (large_miss.resize(rows.size()), large_miss.data());
+    size_t miss_count = 0;
+
+    for (size_t j = 0; j < rows.size(); ++j) {
+        if (j + 8 < rows.size()) {
+            uint32_t ps = PleRowCache::index_for(uint32_t(rows[j + 8]), nsets);
+            __builtin_prefetch(&sets[ps], 0, 3);
+        }
+        const uint32_t r = uint32_t(rows[j]);
+        const uint32_t tag = r + 1;
+        const uint32_t sidx = PleRowCache::index_for(r, nsets);
+        const auto &set = sets[sidx];
+        if (set.tags[0] == tag) { std::memcpy(out + j * PleRowCache::row_bytes, set.data[0], PleRowCache::row_bytes); continue; }
+        if (set.tags[1] == tag) { std::memcpy(out + j * PleRowCache::row_bytes, set.data[1], PleRowCache::row_bytes); continue; }
+        if (set.tags[2] == tag) { std::memcpy(out + j * PleRowCache::row_bytes, set.data[2], PleRowCache::row_bytes); continue; }
+        if (set.tags[3] == tag) { std::memcpy(out + j * PleRowCache::row_bytes, set.data[3], PleRowCache::row_bytes); continue; }
+        misses[miss_count++] = {rows[j], uint32_t(j), sidx};
+    }
+    if (!miss_count)
+        return true;
+
+    if (miss_count >= 2) {
+        int small_rows[128];
+        std::vector<int> large_rows;
+        int *mrows = miss_count <= 128 ? small_rows : (large_rows.resize(miss_count), large_rows.data());
+        for (size_t m = 0; m < miss_count; ++m)
+            mrows[m] = misses[m].row;
+        submit_ple_radvise(*this, table, {mrows, miss_count});
+    }
+    for (size_t m = 0; m < miss_count; ++m)
+        __builtin_prefetch(base + size_t(misses[m].row) * PleRowCache::row_bytes, 0, 0);
+
+    for (size_t m = 0; m < miss_count; ++m) {
+        const auto &item = misses[m];
+        const uint8_t *src = base + size_t(item.row) * PleRowCache::row_bytes;
+        std::memcpy(out + size_t(item.dst_idx) * PleRowCache::row_bytes, src, PleRowCache::row_bytes);
+        auto &set = sets[item.set_idx];
+        const uint32_t tag = uint32_t(item.row) + 1;
+        if (set.tags[0] != tag && set.tags[1] != tag && set.tags[2] != tag && set.tags[3] != tag) {
+            const uint8_t way = set.clock & 3;
+            set.clock = (way + 1) & 3;
+            set.tags[way] = tag;
+            std::memcpy(set.data[way], src, PleRowCache::row_bytes);
+        }
+    }
+    return true;
 }
 #endif
 Weights::Weights(const std::string &path)
@@ -278,7 +418,7 @@ void Weights::place_tensors(Devices &dev, int gpu_layers, bool cpu_experts, bool
         throw std::runtime_error("GGUF tensor directory cannot cover the declared layers");
     if (gpu_layers < 0) gpu_layers = layers;
     bool group = dev.gpu && gpu_layers >= layers && architecture.group_projections();
-#ifdef SLAVE_HAS_CUDA
+#if defined(SLAVE_HAS_CUDA) || defined(SLAVE_HAS_METAL)
     group = group || (dev.gpu && gpu_layers >= layers && architecture.graph == BlockGraph::HyperConnection);
 #endif
 #ifndef SLAVE_HAS_CUDA
@@ -367,6 +507,8 @@ void Weights::place_tensors(Devices &dev, int gpu_layers, bool cpu_experts, bool
                     gpu = false;
                 }
             }
+#endif
+#ifdef SLAVE_HAS_CUDA
             if (gpu && !draft && cpu_experts && name == "token_embd.weight" && separate_head &&
                 architecture.graph == BlockGraph::HyperConnection) {
                 // Register a distinct virtual view. Page rounding on the main
@@ -436,6 +578,8 @@ void Weights::place_tensors(Devices &dev, int gpu_layers, bool cpu_experts, bool
 #ifdef SLAVE_HAS_METAL
                     // A joined projection may alias mapped GGUF rows only when
                     // those rows are adjacent in the file and in projection order.
+                    if (rows % 16 != 0)
+                        continue;
                     bool adjacent = true;
                     for (int j = 1; j < count; ++j)
                         adjacent &=
@@ -546,6 +690,26 @@ void Weights::place_tensors(Devices &dev, int gpu_layers, bool cpu_experts, bool
     if (!parts.empty() && size_t(number("split.tensors.count")) != by_name.size())
         throw std::runtime_error("Incomplete sharded GGUF");
     resident_backbone = dev.gpu && !cpu_experts && !draft && gpu_layers >= layers;
+#ifdef __APPLE__
+    if (!draft && !ple_cache) {
+        if (auto *ple = find("per_layer_token_embd.weight");
+            ple && ple->type == GGML_TYPE_IQ4_NL && ple->nb[1] == PleRowCache::row_bytes &&
+            ple->buffer && ggml_backend_buffer_is_host(ple->buffer)) {
+            uint64_t memsize = 0;
+            size_t len = sizeof(memsize);
+            if (sysctlbyname("hw.memsize", &memsize, &len, nullptr, 0) == 0 && memsize > 0) {
+                const size_t dev_bytes = device_weight_bytes();
+                const size_t reserve = dev_bytes + (size_t(6) << 30) + (size_t(512) << 20);
+                if (memsize > reserve) {
+                    const size_t budget = std::min<size_t>(memsize - reserve, (size_t(1) << 30) + (size_t(256) << 20));
+                    auto cache = std::make_unique<PleRowCache>(budget);
+                    if (cache->sets)
+                        ple_cache = std::move(cache);
+                }
+            }
+        }
+    }
+#endif
 #ifdef SLAVE_HAS_CUDA
     if (!compressible_routers.empty()) {
         auto buft = ggml_backend_get_default_buffer_type(dev.fast());

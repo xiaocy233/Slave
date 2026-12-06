@@ -5,6 +5,7 @@
 #include "ggml-backend.h"
 #include "ggml-alloc.h"
 #include <memory>
+#include <span>
 #include <string>
 #include <vector>
 #include <stdexcept>
@@ -35,6 +36,9 @@ class Mapping;
 class GpuMoe;
 class DraftExpertCache;
 class MappedEmbedding;
+#ifdef __APPLE__
+class PleRowCache;
+#endif
 struct Part {
     std::unique_ptr<Mapping> file;
     Owner<gguf_context, gguf_free> header;
@@ -53,6 +57,9 @@ struct Weights : Part {
     std::shared_ptr<DraftExpertCache> mtp_cache;
     std::unique_ptr<Mapping> embedding_file_view;
     std::shared_ptr<MappedEmbedding> mapped_embedding;
+#ifdef __APPLE__
+    mutable std::unique_ptr<PleRowCache> ple_cache;
+#endif
     struct ProjectionSlice {
         Tensor *matrix;
         int64_t offset;
@@ -75,6 +82,8 @@ struct Weights : Part {
     size_t device_weight_bytes() const;
 #ifdef __APPLE__
     void prefetch_rows(const Tensor &, std::vector<int> rows) const;
+    void advise_ple_uncached(const Tensor &, std::span<const int> rows) const;
+    bool gather_ple_rows(const Tensor &, std::span<const int> rows, void *dst) const;
 #endif
     int number(const std::string &key, int fallback = -1) const;
     float real(const std::string &key, float fallback) const;

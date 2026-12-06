@@ -185,17 +185,31 @@ struct Session::State {
         }
 #endif
         if (o.mtp_vocab_tiles) {
-#ifdef SLAVE_HAS_CUDA
+#if defined(SLAVE_HAS_CUDA) || defined(SLAVE_HAS_METAL)
             auto *v = model.output_weight();
+#ifdef SLAVE_HAS_METAL
+            model.mtp_tile_width = 256;
+#endif
             if (!devices.gpu || !mtp || width < 1 || model.architecture.graph == BlockGraph::FeatureDraft ||
-                v->type != GGML_TYPE_Q6_K || v->ne[0] != 2048 || v->ne[1] % 128 ||
+                v->type != GGML_TYPE_Q6_K || v->ne[0] != 2048 || v->ne[1] % model.mtp_tile_width ||
                 o.mtp_vocab_tiles > v->ne[1] / model.mtp_tile_width)
                 throw std::invalid_argument("Unsupported MTP vocabulary tile configuration");
             model.mtp_vocab_tiles = o.mtp_vocab_tiles;
 #else
-            throw std::invalid_argument("MTP vocabulary tiles require CUDA");
+            throw std::invalid_argument("MTP vocabulary tiles require GPU");
 #endif
         }
+#ifdef SLAVE_HAS_METAL
+        if (!model.mtp_vocab_tiles && devices.gpu && mtp && width >= 1 &&
+            model.architecture.graph == BlockGraph::HyperConnection) {
+            auto *v = model.output_weight();
+            if (v->type == GGML_TYPE_Q6_K && v->ne[0] == 2048 && v->ne[1] >= 49152 && v->ne[1] % 256 == 0 &&
+                v->buffer && !ggml_backend_buffer_is_host(v->buffer)) {
+                model.mtp_tile_width = 256;
+                model.mtp_vocab_tiles = 288;
+            }
+        }
+#endif
 #ifdef SLAVE_HAS_CUDA
         if (devices.gpu && mixed && o.pin_layers >= 0 && model.architecture.graph == BlockGraph::HyperConnection)
             model.minimum_graph_window = std::min(o.context, 512);
@@ -249,7 +263,10 @@ struct Session::State {
         }
         allocated_prefill = next_rows;
     }
-    ~State() { if (target) target->finish_recording(); }
+    ~State() {
+        if (target) target->finish_recording();
+        if (devices.gpu) ggml_backend_synchronize(devices.fast());
+    }
     void inject_committed() {
         if (!draft || !deferred_rows)
             return;
@@ -335,6 +352,10 @@ slave_result Session::State::append(const std::string &text, int limit) {
         if (joined_round && !split && limit > 2 && position + int(chunk.size()) == prompt)
             target->start_recording(prompt, std::min(mtp_depth + 1, o.context - prompt), *draft);
         const bool discard_stage = serial_prefill && int(chunk.size()) >= serial_prefill;
+        if (position > 0 && int(chunk.size()) < o.prefill_rows) {
+            target->release_prefill_plans();
+            if (draft) draft->release_prefill_plans();
+        }
         next = target->run(Pass::Prefill, position, rollback, chunk).at(0);
         // The target conditioning states live in Memory. Once the target's
         // first-token result has returned, its activation arena can be reused.
@@ -348,6 +369,10 @@ slave_result Session::State::append(const std::string &text, int limit) {
         }
         position += int(chunk.size());
         rollback = 0;
+    }
+    if (devices.gpu) {
+        target->release_prefill_plans();
+        if (draft) draft->release_prefill_plans();
     }
     if (split && trim_experts_above && expert_workspace_rows > trim_experts_above) {
         ggml_backend_synchronize(devices.fast());
@@ -445,6 +470,7 @@ slave_result Session::State::append(const std::string &text, int limit) {
         } else if (mtp && draft->shape.hc > 1 && model.resident_backbone && !split &&
                    !draft->memory.host_buffer && k > 1 && k < 8) {
             // PLE row hashes need the proposed IDs on the host, once per round.
+            target->advise_ple(position, std::span<const int>(&anchor, 1));
             block.resize(k, anchor);
             auto proposals = draft->run(Pass::MtpChain, position, 0, block);
             block.resize(1);

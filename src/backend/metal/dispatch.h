@@ -19,7 +19,18 @@ enum slave_metal_op {
     SM_GDN128,
     SM_GDN_RESTORE,
     SM_HC_COMBINE,
-    SM_GATE_UP
+    SM_PLE_IQ4,
+    SM_PLE_CONV,
+    SM_QSA_MASK,
+    SM_SELECT_TILES,
+    SM_MTP_SUBSET,
+    SM_ROUTE_TOP8,
+    SM_HC_ACTIVATE,
+    SM_HC_COMBINE_NORM,
+    SM_HC_Q8_MIX,
+    SM_EXPERT_HC_COMBINE,
+    SM_GATE_UP,
+    SM_DOWN_EXPS
 };
 #define SLAVE_METAL_TAG 0x534d544c
 static inline bool slave_metal_handles(const struct ggml_tensor *t) {

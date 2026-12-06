@@ -1,4 +1,5 @@
 #include <metal_stdlib>
+#include <metal_simdgroup_matrix>
 using namespace metal;
 
 kernel void sm_mask(device half *mask, device const int *position, constant uint4 &a, uint2 p [[thread_position_in_grid]]) {
@@ -88,23 +89,45 @@ kernel void sm_top_tiles(device Tile *out, device const float *logits, constant 
     if (lane == 0) out[g.y*a.z+g.x] = {m,sum,index};
 }
 kernel void sm_top_reduce(device uint *out, device const Tile *tiles, constant uint4 &a,
-                          uint row [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
-    tiles += row*a.x;
+                          uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                          uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    tiles += row * a.x;
     float peak = -INFINITY;
-    uint index = 0xffffffff;
-    for (uint i=lane; i<a.x; i+=32) {
+    uint index = 0xffffffffu;
+    for (uint i = tid; i < a.x; i += 256) {
         Tile t = tiles[i];
-        if (t.peak > peak || (t.peak == peak && t.index < index)) { peak=t.peak; index=t.index; }
+        if (t.peak > peak || (t.peak == peak && t.index < index)) { peak = t.peak; index = t.index; }
     }
     float m = simd_max(peak);
     index = simd_min(peak == m ? index : 0xffffffffu);
-    float sum = 0;
-    if (a.w) for (uint i=lane; i<a.x; i+=32) sum += tiles[i].sum*exp(tiles[i].peak-m);
-    sum = simd_sum(sum);
-    if (lane==0) {
-        out[row]=index;
-        if (a.w) out[a.y+row]=as_type<uint>(1.0f/sum);
+    threadgroup float tg_m[8];
+    threadgroup uint  tg_i[8];
+    if (lane == 0) { tg_m[sg] = m; tg_i[sg] = index; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float gm = 0.f;
+    uint gi = 0;
+    if (sg == 0) {
+        peak = lane < 8 ? tg_m[lane] : -INFINITY;
+        index = lane < 8 ? tg_i[lane] : 0xffffffffu;
+        gm = simd_max(peak);
+        gi = simd_min(peak == gm ? index : 0xffffffffu);
+        if (lane == 0) tg_m[0] = gm;
     }
+    if (a.w) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float M = tg_m[0];
+        float sum = 0.f;
+        for (uint i = tid; i < a.x; i += 256) sum += tiles[i].sum * exp(tiles[i].peak - M);
+        sum = simd_sum(sum);
+        if (lane == 0) tg_m[sg] = sum;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0) {
+            float tsum = simd_sum(lane < 8 ? tg_m[lane] : 0.f);
+            if (lane == 0) { out[row] = gi; out[a.y + row] = as_type<uint>(1.0f / tsum); }
+        }
+        return;
+    }
+    if (sg == 0 && lane == 0) out[row] = gi;
 }
 
 // Keep inputs in a shared work area until the listener completes. Missing GPU
@@ -147,17 +170,18 @@ kernel void sm_expert_sum(device float *out,device const float *down,device cons
         sum+=down[(size_t(p.y)*a.y+k)*a.x+p.x]*weights[p.y*a.z+k];
     out[p.y*a.x+p.x]=sum+shared[p.y*a.x+p.x];
 }
-kernel void sm_conv4(device float *out,device const float *qkv,device const float4 *filter,device const float *bank,device const int *back,
+kernel void sm_conv4(device float *out,device const float *qkv,device const float4 *filter,device float *bank,device const int *back,
                      constant uint4 &a,uint ch [[thread_position_in_grid]]) {
     uint channels=a.x,rows=a.y;
+    if (ch >= channels) return;
     size_t i=size_t(*back)*3*channels+3*ch;
     float3 v=float3(bank[i],bank[i+1],bank[i+2]); float4 w=filter[ch];
     for (uint r=0;r<rows;++r) {
         float x=qkv[r*a.z+ch], y=dot(float4(v,x),w);
         out[r*channels+ch]=y/(1+exp(-y));
         v=float3(v.y,v.z,x);
-        size_t slot=rows*channels+((rows-1-r)*channels+ch)*3;
-        out[slot]=v.x; out[slot+1]=v.y; out[slot+2]=v.z;
+        size_t slot=((rows-1-r)*channels+ch)*3;
+        bank[slot]=v.x; bank[slot+1]=v.y; bank[slot+2]=v.z;
     }
 }
 
@@ -240,6 +264,81 @@ kernel void sm_hc_combine(device float *out, device const float *residual, devic
     }
 }
 
+struct PleIq4Block {
+    half d;
+    uchar qs[16];
+};
+static_assert(sizeof(PleIq4Block) == 18, "IQ4_NL block layout");
+constant short k_ple_iq4nl[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
+
+kernel void sm_ple_iq4_nl(device float *out, device const PleIq4Block *src, constant uint4 &a,
+                          uint2 p [[thread_position_in_grid]]) {
+    uint blocks = a.x / 32;
+    if (p.x >= blocks * 16 || p.y >= a.y) return;
+    uint b = p.x / 16, j = p.x % 16;
+    device const PleIq4Block &blk = src[size_t(p.y) * blocks + b];
+    float d = float(blk.d);
+    uchar q = blk.qs[j];
+    size_t base = size_t(p.y) * a.x + b * 32 + j;
+    out[base] = d * float(k_ple_iq4nl[q & 0x0f]);
+    out[base + 16] = d * float(k_ple_iq4nl[q >> 4]);
+}
+
+kernel void sm_ple_conv(device float *out, device const float *normed, device float *state,
+                        device const int *snapshot, device const packed_half4 *filter,
+                        device const float *gated, device const float *x,
+                        constant uint *a, uint ch [[thread_position_in_grid]]) {
+    uint channels = a[0], rows = a[1], ngram = a[2], slots = a[3], h = 3 * ngram;
+    if (ch >= channels) return;
+    size_t state_stride = size_t(h) * channels;
+    int snap = *snapshot;
+    float buf[32];
+    for (uint k = 0; k < h; ++k)
+        buf[k] = state[size_t(snap) * state_stride + size_t(ch) * h + k];
+    for (uint r = 0; r < rows; ++r)
+        buf[h + r] = normed[size_t(r) * channels + ch];
+    for (uint j = 0; j < slots; ++j)
+        for (uint k = 0; k < h; ++k)
+            state[size_t(j) * state_stride + size_t(ch) * h + k] = buf[rows - j + k];
+    float4 w = float4(filter[ch]);
+    for (uint r = 0; r < rows; ++r) {
+        float y = buf[r] * w.x + buf[ngram + r] * w.y + buf[2 * ngram + r] * w.z + buf[3 * ngram + r] * w.w;
+        size_t idx = size_t(r) * channels + ch;
+        out[idx] = x[idx] + gated[idx] + y / (1.f + exp(-y));
+    }
+}
+
+kernel void sm_qsa_mask(device half *out, device const float *scores, device const int *positions,
+                        constant uint *a, uint row [[threadgroup_position_in_grid]],
+                        uint tid [[thread_index_in_threadgroup]]) {
+    uint window = a[0], stride = a[2], pool = a[3], top = a[4];
+    int visible = positions[row] + 1;
+    int complete = visible / int(pool);
+    device half *dst = out + size_t(row) * window;
+    if (complete <= int(top)) {
+        for (uint i = tid; i < window; i += 256)
+            dst[i] = int(i) < visible ? half(0) : -half(INFINITY);
+        return;
+    }
+    threadgroup uchar keep[4096];
+    device const float *probs = scores + size_t(row) * stride;
+    for (int b = int(tid); b < complete; b += 256) {
+        float v = probs[b];
+        int better = 0;
+        for (int j = 0; j < complete; ++j) {
+            float u = probs[j];
+            better += (u > v) || (u == v && j < b);
+        }
+        keep[b] = better < int(top);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    int tail_start = complete * int(pool);
+    for (uint i = tid; i < window; i += 256) {
+        bool ok = int(i) < tail_start ? bool(keep[i / pool]) : (int(i) < visible);
+        dst[i] = ok ? half(0) : -half(INFINITY);
+    }
+}
+
 kernel void sm_gate_norm(device float *out,device const float *input,device const float *gate,device const float *scale,
                          constant uint *a,uint2 g [[threadgroup_position_in_grid]],uint lane [[thread_index_in_simdgroup]]) {
     float sum=0;
@@ -278,4 +377,406 @@ kernel void sm_features(device float *out, device const float *f0, device const 
                         device const float *f7,constant uint *strides,uint3 i [[thread_position_in_grid]]) {
     device const float *features[]={f0,f1,f2,f3,f4,f5,f6,f7};
     out[(i.z*strides[1]+i.y)*strides[0]+i.x]=features[i.y][i.z*strides[2+i.y]+i.x];
+}
+
+kernel void sm_select_tiles(device int *out, device const Tile *partial, constant uint4 &a,
+                            uint gid [[thread_position_in_grid]], uint ltid [[thread_index_in_threadgroup]]) {
+    uint num_tiles = a.x, rows = a.y, top = a.z;
+    float v = -INFINITY;
+    if (gid < num_tiles) {
+        for (uint r = 0; r < rows; ++r)
+            v = max(v, partial[r * num_tiles + gid].peak);
+    }
+    threadgroup float sh[256];
+    uint better = 0;
+    for (uint base = 0; base < num_tiles; base += 256) {
+        for (uint k = ltid; k < 256; k += 64) {
+            uint j = base + k;
+            float p = -INFINITY;
+            if (j < num_tiles) {
+                for (uint r = 0; r < rows; ++r)
+                    p = max(p, partial[r * num_tiles + j].peak);
+            }
+            sh[k] = p;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (gid < num_tiles) {
+            uint lim = min(256u, num_tiles - base);
+            for (uint k = 0; k < lim; ++k) {
+                float u = sh[k];
+                uint j = base + k;
+                better += (u > v) || (u == v && j < gid);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (gid < num_tiles && better < top)
+        out[better] = int(gid);
+}
+
+kernel void sm_mtp_subset_q6k(device Tile *out, device const MtpQ6Block *weights, device const float *hidden,
+                              device const int *tiles, constant uint4 &a,
+                              uint group [[threadgroup_position_in_grid]],
+                              uint simd [[simdgroup_index_in_threadgroup]],
+                              uint lane [[thread_index_in_simdgroup]]) {
+    uint width = a.x, vocab = a.y;
+    uint tile_idx = uint(tiles[group >> 4]);
+    uint first_row = tile_idx * 256 + (group & 15) * 16 + simd * 4;
+    uint blocks = width / 256;
+
+    ushort b_loc = lane >> 3, l8 = lane & 7;
+    ushort ip = l8 >> 2, sub4 = l8 & 3;
+    ushort l0 = 8 * sub4, is = 8 * ip + (sub4 >> 1);
+    ushort ql_off = 64 * ip + l0, qh_off = 32 * ip + l0;
+
+    float sum0 = 0.f, sum1 = 0.f, sum2 = 0.f, sum3 = 0.f;
+    for (uint b_base = 0; b_base < blocks; b_base += 4) {
+        uint b = b_base + b_loc;
+        device const float *hp = hidden + b * 256 + 128 * ip + l0;
+        float4 y0a = *(device const float4 *)(hp +   0), y0b = *(device const float4 *)(hp +   4);
+        float4 y1a = *(device const float4 *)(hp +  32), y1b = *(device const float4 *)(hp +  36);
+        float4 y2a = *(device const float4 *)(hp +  64), y2b = *(device const float4 *)(hp +  68);
+        float4 y3a = *(device const float4 *)(hp +  96), y3b = *(device const float4 *)(hp + 100);
+        #define SM_SUBSET_ROW(R, ACC) \
+            if (first_row + (R) < vocab) { \
+                device const MtpQ6Block &blk = weights[size_t(first_row + (R)) * blocks + b]; \
+                ushort4 ql1u = *(device const packed_ushort4 *)(blk.low  + ql_off); \
+                ushort4 ql2u = *(device const packed_ushort4 *)(blk.low  + ql_off + 32); \
+                ushort4 qhu  = *(device const packed_ushort4 *)(blk.high + qh_off); \
+                uchar4 ql1a = as_type<uchar4>(ql1u.xy), ql1b = as_type<uchar4>(ql1u.zw); \
+                uchar4 ql2a = as_type<uchar4>(ql2u.xy), ql2b = as_type<uchar4>(ql2u.zw); \
+                uchar4 qha  = as_type<uchar4>(qhu.xy),  qhb  = as_type<uchar4>(qhu.zw); \
+                device const char *sc = blk.scales + is; \
+                float d = float(blk.d); \
+                float s0 = dot(y0a, float4((ql1a & 0x0f) | ((qha & 0x03) << 4)) - 32.f) \
+                         + dot(y0b, float4((ql1b & 0x0f) | ((qhb & 0x03) << 4)) - 32.f); \
+                float s1 = dot(y1a, float4((ql2a & 0x0f) | ((qha & 0x0c) << 2)) - 32.f) \
+                         + dot(y1b, float4((ql2b & 0x0f) | ((qhb & 0x0c) << 2)) - 32.f); \
+                float s2 = dot(y2a, float4((ql1a >>   4) | ((qha & 0x30)     )) - 32.f) \
+                         + dot(y2b, float4((ql1b >>   4) | ((qhb & 0x30)     )) - 32.f); \
+                float s3 = dot(y3a, float4((ql2a >>   4) | ((qha & 0xc0) >> 2)) - 32.f) \
+                         + dot(y3b, float4((ql2b >>   4) | ((qhb & 0xc0) >> 2)) - 32.f); \
+                ACC += d * (s0 * float(sc[0]) + s1 * float(sc[2]) + s2 * float(sc[4]) + s3 * float(sc[6])); \
+            }
+        SM_SUBSET_ROW(0, sum0)
+        SM_SUBSET_ROW(1, sum1)
+        SM_SUBSET_ROW(2, sum2)
+        SM_SUBSET_ROW(3, sum3)
+        #undef SM_SUBSET_ROW
+    }
+    float best = -INFINITY;
+    uint best_id = 0xffffffffu;
+    #define SM_SUBSET_FIN(R, ACC) { \
+        float s = simd_sum(ACC); uint gid = first_row + (R); \
+        if (gid < vocab && (s > best || (s == best && gid < best_id))) { best = s; best_id = gid; } \
+    }
+    SM_SUBSET_FIN(0, sum0) SM_SUBSET_FIN(1, sum1) SM_SUBSET_FIN(2, sum2) SM_SUBSET_FIN(3, sum3)
+    #undef SM_SUBSET_FIN
+
+    threadgroup float tg_val[4];
+    threadgroup uint tg_id[4];
+    if (lane == 0) {
+        tg_val[simd] = best;
+        tg_id[simd] = best_id;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (simd == 0) {
+        float v = lane < 4 ? tg_val[lane] : -INFINITY;
+        uint id = lane < 4 ? tg_id[lane] : 0xffffffffu;
+        float m = simd_max(v);
+        uint wid = simd_min(v == m ? id : 0xffffffffu);
+        if (lane == 0)
+            out[group] = {m, 0.f, wid};
+    }
+}
+
+kernel void sm_hc_activate(device float *out, device const float *both, constant uint *a,
+                           uint2 p [[thread_position_in_grid]]) {
+    uint rank = a[0], hc = a[1], rows = a[2], stride = a[3], has_inj = a[4];
+    uint total_cols = rank + (has_inj ? hc : 0);
+    if (p.x >= total_cols || p.y >= rows) return;
+    float v = both[size_t(p.y) * stride + p.x] * (1.0f / float(hc));
+    if (p.x < rank)
+        out[size_t(p.y) * rank + p.x] = v / (1.0f + exp(-v));
+    else
+        out[size_t(rank) * rows + size_t(p.y) * hc + (p.x - rank)] = v;
+}
+
+kernel void sm_hc_combine_norm(device float *out, device const float *residual, device const float *branch,
+                               device const float *inject, device const float *gamma, constant uint *a,
+                               uint2 g [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                               uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    uint hidden = a[0], hc = a[1], rows = a[2], inj_stride = a[3], br_stride = a[4];
+    float eps = as_type<float>(a[5]);
+    uint stream = g.x, r = g.y;
+    float w = 2.0f / (1.0f + exp(-inject[size_t(r) * inj_stride + stream]));
+    size_t base = (size_t(r) * hc + stream) * hidden;
+    size_t total = size_t(hidden) * hc * rows;
+    device const float *br = branch + size_t(r) * br_stride;
+    device const float *res = residual + base;
+    device float *comb_out = out + base;
+
+    float v0 = fma(br[tid +    0], w, res[tid +    0]); comb_out[tid +    0] = v0;
+    float v1 = fma(br[tid +  256], w, res[tid +  256]); comb_out[tid +  256] = v1;
+    float v2 = fma(br[tid +  512], w, res[tid +  512]); comb_out[tid +  512] = v2;
+    float v3 = fma(br[tid +  768], w, res[tid +  768]); comb_out[tid +  768] = v3;
+    float v4 = fma(br[tid + 1024], w, res[tid + 1024]); comb_out[tid + 1024] = v4;
+    float v5 = fma(br[tid + 1280], w, res[tid + 1280]); comb_out[tid + 1280] = v5;
+    float v6 = fma(br[tid + 1536], w, res[tid + 1536]); comb_out[tid + 1536] = v6;
+    float v7 = fma(br[tid + 1792], w, res[tid + 1792]); comb_out[tid + 1792] = v7;
+
+    float sum_sq = v0*v0 + v1*v1 + v2*v2 + v3*v3 + v4*v4 + v5*v5 + v6*v6 + v7*v7;
+    sum_sq = simd_sum(sum_sq);
+    threadgroup float sh_sum[8];
+    if (lane == 0) sh_sum[sg] = sum_sq;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0) {
+        float s = simd_sum(lane < 8 ? sh_sum[lane] : 0.f);
+        if (lane == 0) sh_sum[0] = rsqrt(s * (1.0f / 2048.0f) + eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float inv_rms = sh_sum[0];
+    device const float *gm = gamma + size_t(stream) * hidden;
+    device float *norm_out = out + total + base;
+    norm_out[tid +    0] = (v0 * inv_rms) * gm[tid +    0];
+    norm_out[tid +  256] = (v1 * inv_rms) * gm[tid +  256];
+    norm_out[tid +  512] = (v2 * inv_rms) * gm[tid +  512];
+    norm_out[tid +  768] = (v3 * inv_rms) * gm[tid +  768];
+    norm_out[tid + 1024] = (v4 * inv_rms) * gm[tid + 1024];
+    norm_out[tid + 1280] = (v5 * inv_rms) * gm[tid + 1280];
+    norm_out[tid + 1536] = (v6 * inv_rms) * gm[tid + 1536];
+    norm_out[tid + 1792] = (v7 * inv_rms) * gm[tid + 1792];
+}
+
+kernel void sm_route_top8(device int *out, device const float *logits, constant uint4 &a,
+                          uint sg [[simdgroup_index_in_threadgroup]],
+                          uint lane [[thread_index_in_simdgroup]]) {
+    uint rows = a.x, stride = a.y, dedup = a.z;
+    threadgroup int tg_ids[32];
+    if (sg < rows) {
+        device const float *row = logits + size_t(sg) * stride;
+        float v[8];
+        float m = -INFINITY;
+        for (ushort j = 0; j < 8; ++j) {
+            v[j] = row[lane * 8 + j];
+            m = max(m, v[j]);
+        }
+        m = simd_max(m);
+        float s = 0.f;
+        for (ushort j = 0; j < 8; ++j) {
+            v[j] = exp(v[j] - m);
+            s += v[j];
+        }
+        float inv_s = 1.f / simd_sum(s);
+        for (ushort j = 0; j < 8; ++j)
+            v[j] *= inv_s;
+
+        uint my_id = 0;
+        float my_w = 0.f;
+        float top_sum = 0.f;
+        for (ushort k = 0; k < 8; ++k) {
+            float best_p = -1.f;
+            uint best_i = 0xffffffffu;
+            for (ushort j = 0; j < 8; ++j) {
+                uint idx = lane * 8 + j;
+                if (v[j] > best_p || (v[j] == best_p && idx < best_i)) {
+                    best_p = v[j];
+                    best_i = idx;
+                }
+            }
+            float peak = simd_max(best_p);
+            uint winner = simd_min(best_p == peak ? best_i : 0xffffffffu);
+            top_sum += peak;
+            if (lane == k) {
+                my_id = winner;
+                my_w = peak;
+            }
+            for (ushort j = 0; j < 8; ++j) {
+                if (lane * 8 + j == winner)
+                    v[j] = -2.f;
+            }
+        }
+        float norm = 1.f / max(top_sum, 6.103515625e-5f);
+        if (lane < 8) {
+            out[sg * 8 + lane] = int(my_id);
+            ((device float *)(out + 8 * rows))[sg * 8 + lane] = my_w * norm;
+            if (dedup)
+                tg_ids[sg * 8 + lane] = int(my_id);
+        }
+    }
+    if (!dedup) return;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0) {
+        int id = tg_ids[lane];
+        bool is_first = true;
+        uchar4 slots = uchar4(0xff);
+        for (ushort j = 0; j < 32; ++j) {
+            if (tg_ids[j] == id) {
+                if (j < lane) is_first = false;
+                slots[j / 8] = uchar(j % 8);
+            }
+        }
+        ushort u = simd_prefix_exclusive_sum(ushort(is_first ? 1 : 0));
+        ushort total = simd_sum(ushort(is_first ? 1 : 0));
+        device int2 *jobs = (device int2 *)(out + 16 * rows);
+        if (lane >= total)
+            jobs[lane] = int2(-1, -1);
+        if (is_first)
+            jobs[u] = int2(id, as_type<int>(slots));
+    }
+}
+
+kernel void sm_hc_q8_mix(device float *out, device const char *up, device const float *lo,
+                         device const float *normalized, constant uint4 &a,
+                         uint tgpig [[threadgroup_position_in_grid]],
+                         ushort sgitg [[simdgroup_index_in_threadgroup]],
+                         ushort tiisg [[thread_index_in_simdgroup]]) {
+    const uint rows = a.x, lo_stride = a.y;
+    const short fm = ((tiisg / 4) & 4) + ((tiisg / 2) % 4);
+    const short fn = ((tiisg / 4) & 2) * 2 + (tiisg % 2) * 2;
+    const int ch = int(tgpig * 4 + sgitg) * 8 + fm;
+    const short a_off = 1 + 2 * fn;
+    const short b_off = 8 * (fm / 2) + 2 * (fm % 2);
+
+    device const ushort *x[4];
+    for (short ih = 0; ih < 4; ++ih) {
+        x[ih] = (device const ushort *)(up + size_t(ih * 2048 + ch) * 272) + a_off;
+    }
+    device const float2 *y[2];
+    for (short e = 0; e < 2; ++e) {
+        const int r_tok = min(int(fn + e), int(rows) - 1);
+        y[e] = (device const float2 *)(lo + size_t(r_tok) * lo_stride + b_off);
+    }
+
+    float acc0_0 = 0.f, acc0_1 = 0.f;
+    float acc1_0 = 0.f, acc1_1 = 0.f;
+    float acc2_0 = 0.f, acc2_1 = 0.f;
+    float acc3_0 = 0.f, acc3_1 = 0.f;
+
+    #pragma clang loop unroll(full)
+    for (short ib = 0; ib < 8; ++ib) {
+        const int off = ib * 17;
+        device const ushort *qs0 = x[0] + off, *qs1 = x[1] + off, *qs2 = x[2] + off, *qs3 = x[3] + off;
+        const ushort4 q0 = ushort4(qs0[0], qs0[1], qs0[2], qs0[3]) ^ ushort4(0x8080u);
+        const ushort4 q1 = ushort4(qs1[0], qs1[1], qs1[2], qs1[3]) ^ ushort4(0x8080u);
+        const ushort4 q2 = ushort4(qs2[0], qs2[1], qs2[2], qs2[3]) ^ ushort4(0x8080u);
+        const ushort4 q3 = ushort4(qs3[0], qs3[1], qs3[2], qs3[3]) ^ ushort4(0x8080u);
+        const float d0 = float(as_type<half>(*(qs0 - a_off)));
+        const float d1 = float(as_type<half>(*(qs1 - a_off)));
+        const float d2 = float(as_type<half>(*(qs2 - a_off)));
+        const float d3 = float(as_type<half>(*(qs3 - a_off)));
+
+        const float2 b0_0 = y[0][ib * 16], b1_0 = y[0][ib * 16 + 2];
+        const float2 b0_1 = y[1][ib * 16], b1_1 = y[1][ib * 16 + 2];
+
+        simdgroup_float8x8 mp0 = make_filled_simdgroup_matrix<float, 8>(0.0f);
+        simdgroup_float8x8 mp1 = make_filled_simdgroup_matrix<float, 8>(0.0f);
+        simdgroup_float8x8 mp2 = make_filled_simdgroup_matrix<float, 8>(0.0f);
+        simdgroup_float8x8 mp3 = make_filled_simdgroup_matrix<float, 8>(0.0f);
+
+        #pragma clang loop unroll(full)
+        for (short s = 0; s < 4; ++s) {
+            simdgroup_float8x8 mb;
+            const float2 v0 = (s >= 2) ? b1_0 : b0_0;
+            const float2 v1 = (s >= 2) ? b1_1 : b0_1;
+            mb.thread_elements()[0] = (s & 1) ? v0.y : v0.x;
+            mb.thread_elements()[1] = (s & 1) ? v1.y : v1.x;
+
+            #define SM_HC_MMA_STEP(Q, MP) { \
+                const ushort2 w = (s < 2) ? (Q).xy : (Q).zw; \
+                const ushort2 qq = (s & 1) ? (w >> 8) : w; \
+                const half2 h = as_type<half2>((qq & ushort2(0x00FFu)) | ushort2(0x6400u)) - (1024.0h + 128.0h); \
+                simdgroup_half8x8 ma; \
+                ma.thread_elements()[0] = h.x; \
+                ma.thread_elements()[1] = h.y; \
+                simdgroup_multiply_accumulate(MP, ma, mb, MP); \
+            }
+            SM_HC_MMA_STEP(q0, mp0)
+            SM_HC_MMA_STEP(q1, mp1)
+            SM_HC_MMA_STEP(q2, mp2)
+            SM_HC_MMA_STEP(q3, mp3)
+            #undef SM_HC_MMA_STEP
+        }
+        acc0_0 = fma(d0, mp0.thread_elements()[0], acc0_0); acc0_1 = fma(d0, mp0.thread_elements()[1], acc0_1);
+        acc1_0 = fma(d1, mp1.thread_elements()[0], acc1_0); acc1_1 = fma(d1, mp1.thread_elements()[1], acc1_1);
+        acc2_0 = fma(d2, mp2.thread_elements()[0], acc2_0); acc2_1 = fma(d2, mp2.thread_elements()[1], acc2_1);
+        acc3_0 = fma(d3, mp3.thread_elements()[0], acc3_0); acc3_1 = fma(d3, mp3.thread_elements()[1], acc3_1);
+    }
+
+    if (uint(fn) < rows) {
+        device const float *xb = normalized + (size_t(fn) * 4) * 2048 + ch;
+        float res = xb[0 * 2048] / (1.0f + exp(-acc0_0))
+                  + xb[1 * 2048] / (1.0f + exp(-acc1_0))
+                  + xb[2 * 2048] / (1.0f + exp(-acc2_0))
+                  + xb[3 * 2048] / (1.0f + exp(-acc3_0));
+        out[size_t(fn) * 2048 + ch] = 0.25f * res;
+    }
+    if (uint(fn + 1) < rows) {
+        device const float *xb = normalized + (size_t(fn + 1) * 4) * 2048 + ch;
+        float res = xb[0 * 2048] / (1.0f + exp(-acc0_1))
+                  + xb[1 * 2048] / (1.0f + exp(-acc1_1))
+                  + xb[2 * 2048] / (1.0f + exp(-acc2_1))
+                  + xb[3 * 2048] / (1.0f + exp(-acc3_1));
+        out[size_t(fn + 1) * 2048 + ch] = 0.25f * res;
+    }
+}
+
+kernel void sm_expert_hc_combine(device float *out, device const float *residual, device const float *down,
+                                 device const float *weights, device const float *s_down,
+                                 device const float *s_gate, device const float *inject,
+                                 device const float *gamma, constant uint *a,
+                                 uint2 g [[threadgroup_position_in_grid]],
+                                 uint tid [[thread_index_in_threadgroup]],
+                                 uint sg [[simdgroup_index_in_threadgroup]],
+                                 uint lane [[thread_index_in_simdgroup]]) {
+    uint rows = a[0], w_stride = a[1], sg_stride = a[2], inj_stride = a[3], has_norm = a[4];
+    float eps = as_type<float>(a[5]);
+    uint stream = g.x, r = g.y;
+    float sg_val = 1.0f / (1.0f + exp(-s_gate[size_t(r) * sg_stride]));
+    float hc_w   = 2.0f / (1.0f + exp(-inject[size_t(r) * inj_stride + stream]));
+    device const float *ew = weights + size_t(r) * w_stride;
+    float ew0 = ew[0], ew1 = ew[1], ew2 = ew[2], ew3 = ew[3];
+    float ew4 = ew[4], ew5 = ew[5], ew6 = ew[6], ew7 = ew[7];
+
+    size_t base = (size_t(r) * 4 + stream) * 2048;
+    device const float *res = residual + base;
+    device const float *sd  = s_down + size_t(r) * 2048;
+    device const float *dn  = down + size_t(r) * (8 * 2048);
+    device float *comb_out  = out + base;
+
+    float v[8];
+    float sum_sq = 0.0f;
+    for (ushort c = 0; c < 8; ++c) {
+        uint ch = tid + uint(c) * 256;
+        float rsum = dn[0 * 2048 + ch] * ew0 + dn[1 * 2048 + ch] * ew1
+                   + dn[2 * 2048 + ch] * ew2 + dn[3 * 2048 + ch] * ew3
+                   + dn[4 * 2048 + ch] * ew4 + dn[5 * 2048 + ch] * ew5
+                   + dn[6 * 2048 + ch] * ew6 + dn[7 * 2048 + ch] * ew7;
+        float ffn_v = fma(sd[ch], sg_val, rsum);
+        float val = fma(ffn_v, hc_w, res[ch]);
+        comb_out[ch] = val;
+        v[c] = val;
+        sum_sq = fma(val, val, sum_sq);
+    }
+    if (!has_norm) return;
+
+    sum_sq = simd_sum(sum_sq);
+    threadgroup float sh_sum[8];
+    if (lane == 0) sh_sum[sg] = sum_sq;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0) {
+        float s = simd_sum(lane < 8 ? sh_sum[lane] : 0.f);
+        if (lane == 0) sh_sum[0] = rsqrt(s * (1.0f / 2048.0f) + eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float inv_rms = sh_sum[0];
+    size_t total = size_t(2048) * 4 * rows;
+    device const float *gm = gamma + size_t(stream) * 2048;
+    device float *norm_out = out + total + base;
+    for (ushort c = 0; c < 8; ++c) {
+        uint ch = tid + uint(c) * 256;
+        norm_out[ch] = (v[c] * inv_rms) * gm[ch];
+    }
 }

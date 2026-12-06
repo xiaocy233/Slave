@@ -16,7 +16,10 @@ static id<MTLComputePipelineState> pipeline(id<MTLDevice> device, int op) {
       NSArray *names = @[
           @"sm_mask", @"sm_prefix", @"sm_top_tiles", @"sm_top_reduce", @"sm_expert_begin", @"sm_expert_end",
           @"sm_live_ids", @"sm_expert_sum", @"sm_conv4", @"sm_gate_norm", @"sm_add_norm", @"sm_features",
-          @"sm_mtp_rerank", @"sm_gdn128", @"sm_gdn_restore", @"sm_hc_combine"
+          @"sm_mtp_rerank", @"sm_gdn128", @"sm_gdn_restore", @"sm_hc_combine",
+          @"sm_ple_iq4_nl", @"sm_ple_conv", @"sm_qsa_mask",
+          @"sm_select_tiles", @"sm_mtp_subset_q6k", @"sm_route_top8", @"sm_hc_activate", @"sm_hc_combine_norm",
+          @"sm_hc_q8_mix", @"sm_expert_hc_combine"
       ];
       for (NSUInteger i = 0; i < names.count; ++i) {
           id<MTLFunction> function = [library newFunctionWithName:names[i]];
@@ -84,6 +87,117 @@ extern "C" void slave_metal_encode(ggml_metal_encoder_t encoder, const ggml_tens
             threadsPerThreadgroup:MTLSizeMake(MIN(256, args[0]), 1, 1)];
         return;
     }
+    if (op == SM_PLE_IQ4) {
+        uint32_t args[4] = {uint32_t(t->ne[0]), uint32_t(t->ne[1]), 0, 0};
+        [enc setBuffer:(id<MTLBuffer>)b[0].metal offset:b[0].offs atIndex:0];
+        [enc setBuffer:(id<MTLBuffer>)b[1].metal offset:b[1].offs atIndex:1];
+        [enc setBytes:args length:sizeof(args) atIndex:2];
+        NSUInteger threads_x = NSUInteger(t->ne[0] / 2);
+        [enc dispatchThreads:MTLSizeMake(threads_x, t->ne[1], 1)
+            threadsPerThreadgroup:MTLSizeMake(MIN(256, threads_x), 1, 1)];
+        return;
+    }
+    if (op == SM_PLE_CONV) {
+        uint32_t channels = uint32_t(t->ne[0] * t->ne[1]);
+        uint32_t args[4] = {channels, uint32_t(t->ne[2]), uint32_t(t->op_params[7]), uint32_t(t->op_params[8])};
+        for (int i = 0; i < 7; ++i)
+            [enc setBuffer:(id<MTLBuffer>)b[i].metal offset:b[i].offs atIndex:i];
+        [enc setBytes:args length:sizeof(args) atIndex:7];
+        [enc dispatchThreads:MTLSizeMake(channels, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(MIN(256, channels), 1, 1)];
+        return;
+    }
+    if (op == SM_QSA_MASK) {
+        uint32_t args[5] = {uint32_t(t->ne[0]), uint32_t(t->src[0]->ne[0]),
+                            uint32_t(t->src[0]->nb[1] / sizeof(float)), uint32_t(t->op_params[7]),
+                            uint32_t(t->op_params[8])};
+        for (int i = 0; i < 3; ++i)
+            [enc setBuffer:(id<MTLBuffer>)b[i].metal offset:b[i].offs atIndex:i];
+        [enc setBytes:args length:sizeof(args) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake(t->ne[1], 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        return;
+    }
+    if (op == SM_SELECT_TILES) {
+        uint32_t n_tiles = uint32_t(t->op_params[7]);
+        uint32_t args[4] = {n_tiles, uint32_t(t->op_params[8]), uint32_t(t->ne[0]), 0};
+        [enc setBuffer:(id<MTLBuffer>)b[0].metal offset:b[0].offs atIndex:0];
+        [enc setBuffer:(id<MTLBuffer>)b[1].metal offset:b[1].offs atIndex:1];
+        [enc setBytes:args length:sizeof(args) atIndex:2];
+        [enc dispatchThreadgroups:MTLSizeMake((n_tiles + 63) / 64, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        return;
+    }
+    if (op == SM_MTP_SUBSET) {
+        uint32_t args[4] = {uint32_t(t->src[0]->ne[0]), uint32_t(t->src[0]->ne[1]),
+                            uint32_t(t->src[2]->ne[0]), 0};
+        for (int i = 0; i < 4; ++i)
+            [enc setBuffer:(id<MTLBuffer>)b[i].metal offset:b[i].offs atIndex:i];
+        [enc setBytes:args length:sizeof(args) atIndex:4];
+        NSUInteger groups = NSUInteger(t->ne[0] / 3);
+        [enc dispatchThreadgroups:MTLSizeMake(groups, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        return;
+    }
+    if (op == SM_HC_ACTIVATE) {
+        uint32_t rank = uint32_t(t->op_params[7]), hc = uint32_t(t->op_params[8]);
+        uint32_t rows = uint32_t(t->op_params[9]), has_inj = uint32_t(t->op_params[10]);
+        uint32_t stride = uint32_t(t->src[0]->nb[1] / sizeof(float));
+        uint32_t args[5] = {rank, hc, rows, stride, has_inj};
+        [enc setBuffer:(id<MTLBuffer>)b[0].metal offset:b[0].offs atIndex:0];
+        [enc setBuffer:(id<MTLBuffer>)b[1].metal offset:b[1].offs atIndex:1];
+        [enc setBytes:args length:sizeof(args) atIndex:2];
+        NSUInteger cols = rank + (has_inj ? hc : 0);
+        [enc dispatchThreads:MTLSizeMake(cols, rows, 1)
+            threadsPerThreadgroup:MTLSizeMake(MIN(256, cols), 1, 1)];
+        return;
+    }
+    if (op == SM_HC_COMBINE_NORM) {
+        uint32_t hidden = uint32_t(t->op_params[7]), hc = uint32_t(t->op_params[8]), rows = uint32_t(t->op_params[9]);
+        uint32_t inj_stride = uint32_t(t->src[2]->nb[1] / sizeof(float));
+        uint32_t br_stride = uint32_t(t->src[1]->nb[1] / sizeof(float));
+        uint32_t eps_bits = uint32_t(t->op_params[10]);
+        uint32_t args[6] = {hidden, hc, rows, inj_stride, br_stride, eps_bits};
+        for (int i = 0; i < 5; ++i)
+            [enc setBuffer:(id<MTLBuffer>)b[i].metal offset:b[i].offs atIndex:i];
+        [enc setBytes:args length:sizeof(args) atIndex:5];
+        [enc dispatchThreadgroups:MTLSizeMake(hc, rows, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        return;
+    }
+    if (op == SM_HC_Q8_MIX) {
+        uint32_t rows = uint32_t(t->ne[1]);
+        uint32_t lo_stride = uint32_t(t->src[1]->nb[1] / sizeof(float));
+        uint32_t args[4] = {rows, lo_stride, 0, 0};
+        for (int i = 0; i < 4; ++i)
+            [enc setBuffer:(id<MTLBuffer>)b[i].metal offset:b[i].offs atIndex:i];
+        [enc setBytes:args length:sizeof(args) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(64, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        return;
+    }
+    if (op == SM_EXPERT_HC_COMBINE) {
+        uint32_t rows = uint32_t(t->op_params[7]);
+        uint32_t has_norm = uint32_t(t->op_params[8]);
+        uint32_t eps_bits = uint32_t(t->op_params[9]);
+        uint32_t w_stride = uint32_t(t->src[2]->nb[1] / sizeof(float));
+        uint32_t sg_stride = uint32_t(t->src[4]->nb[1] / sizeof(float));
+        uint32_t inj_stride = uint32_t(t->src[5]->nb[1] / sizeof(float));
+        uint32_t args[6] = {rows, w_stride, sg_stride, inj_stride, has_norm, eps_bits};
+        for (int i = 0; i < 8; ++i) {
+            auto buf = (i < 7 || has_norm) && b[i].metal ? b[i] : b[0];
+            [enc setBuffer:(id<MTLBuffer>)buf.metal offset:buf.offs atIndex:i];
+        }
+        [enc setBytes:args length:sizeof(args) atIndex:8];
+        [enc dispatchThreadgroups:MTLSizeMake(4, rows, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        return;
+    }
+    if (op == SM_ROUTE_TOP8) {
+        uint32_t rows = uint32_t(t->src[0]->ne[1]);
+        uint32_t stride = uint32_t(t->src[0]->nb[1] / sizeof(float));
+        uint32_t dedup = uint32_t(t->ne[0] > int64_t(16 * rows));
+        uint32_t args[4] = {rows, stride, dedup, uint32_t(t->op_params[7])};
+        [enc setBuffer:(id<MTLBuffer>)b[0].metal offset:b[0].offs atIndex:0];
+        [enc setBuffer:(id<MTLBuffer>)b[1].metal offset:b[1].offs atIndex:1];
+        [enc setBytes:args length:sizeof(args) atIndex:2];
+        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(rows * 32, 1, 1)];
+        return;
+    }
     if (op >= SM_LIVE_IDS) {
         uint32_t args[5]{};
         int count = 0;
@@ -148,7 +262,7 @@ extern "C" void slave_metal_encode(ggml_metal_encoder_t encoder, const ggml_tens
         NSUInteger rows = op == SM_TOP_TILES ? t->ne[1] : a[1];
         [enc dispatchThreadgroups:MTLSizeMake(op == SM_TOP_TILES ? a[2] : rows, op == SM_TOP_TILES ? rows : 1,
                                               1)
-            threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            threadsPerThreadgroup:MTLSizeMake(op == SM_TOP_REDUCE ? 256 : 32, 1, 1)];
     } else {
         [enc dispatchThreads:MTLSizeMake(t->ne[0], t->ne[1], 1)
             threadsPerThreadgroup:MTLSizeMake(MIN(t->ne[0], 256), 1, 1)];

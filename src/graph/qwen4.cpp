@@ -1,5 +1,6 @@
 #include "graph.hpp"
 #ifdef SLAVE_HAS_METAL
+#include "backend/metal/dispatch.h"
 #include "backend/metal/operators.hpp"
 #include "spec_ops.hpp"
 #endif
@@ -54,15 +55,24 @@ Tensor *Plan::qwen4_pick(Tensor *x) {
     if (devices.gpu && w->buffer && !ggml_backend_buffer_is_host(w->buffer)) {
         Tensor *ids = nullptr, *unused = nullptr;
         auto *result = draft_top(c, logits, false, ids, unused);
-        ggml_backend_sched_set_tensor_backend(sched, result->src[0], devices.fast());
+        auto *partial = result->src[0];
+        ggml_backend_sched_set_tensor_backend(sched, partial, devices.fast());
         ggml_backend_sched_set_tensor_backend(sched, result, devices.fast());
+        if (mem.proposal_tiles && (pass == Pass::Verify || pass == Pass::Prefill)) {
+            const int num_tiles = int((logits->ne[0] + 255) / 256);
+            if (auto *sel = metal_select_tiles(c, partial, num_tiles, int(logits->ne[1]),
+                                               int(mem.proposal_tiles->ne[0]))) {
+                ggml_backend_sched_set_tensor_backend(sched, sel, devices.fast());
+                expand(ggml_cpy(c, sel, mem.proposal_tiles));
+            }
+        }
         return ids;
     }
 #endif
     return ggml_argmax(c, logits);
 }
 
-Tensor *Plan::mix(Tensor *&x, int i, std::string name, Tensor **inject) {
+Tensor *Plan::mix(Tensor *&x, int i, std::string name, Tensor **inject, Tensor *pre_normalized) {
     const int rows = int(x->ne[2]);
     auto w = [&](const char *part) {
         auto key = name + "_" + part + ".weight";
@@ -70,10 +80,19 @@ Tensor *Plan::mix(Tensor *&x, int i, std::string name, Tensor **inject) {
     };
     auto *gamma = ggml_reshape_2d(c, w("norm"), s.hidden, s.hc);
     auto *merged = i >= 0 ? model.find(model.layer_name(i + s.first_layer, (name + "_down_inject.weight").c_str())) : nullptr;
-    Tensor *normalized = nullptr, *packed = nullptr, *lo = nullptr, *injection = nullptr;
+    Tensor *normalized = pre_normalized, *packed = nullptr, *lo = nullptr, *injection = nullptr;
+#ifdef SLAVE_HAS_METAL
+    if (!normalized && devices.gpu && !mem.host_buffer && inject && rows <= 8 && s.hidden == 2048 && s.hc == 4 &&
+        gamma->type == GGML_TYPE_F32 && ggml_is_contiguous(gamma) &&
+        x->op == GGML_OP_CUSTOM && x->op_params[6] == SM_HC_COMBINE &&
+        ggml_is_contiguous(x->src[0]) && x->src[1]->nb[0] == sizeof(float) && x->src[2]->nb[0] == sizeof(float)) {
+        auto *cn = metal_hc_combine_norm(c, x->src[0], x->src[1], x->src[2], gamma, s.eps, x, normalized);
+        ggml_backend_sched_set_tensor_backend(sched, cn, devices.fast());
+    }
+#endif
 #ifdef SLAVE_HAS_CUDA
     Tensor *packed_low = nullptr;
-    if (devices.gpu && rows <= 8 && s.hidden == 2048 && merged && merged->type == GGML_TYPE_Q8_0 &&
+    if (!normalized && devices.gpu && rows <= 8 && s.hidden == 2048 && merged && merged->type == GGML_TYPE_Q8_0 &&
         merged->buffer && !ggml_backend_buffer_is_host(merged->buffer) && gamma->type == GGML_TYPE_F32 &&
         x->type == GGML_TYPE_F32 && ggml_is_contiguous(x)) {
         const bool post = inject && x->op == GGML_OP_DSV4_HC_POST &&
@@ -107,6 +126,14 @@ Tensor *Plan::mix(Tensor *&x, int i, std::string name, Tensor **inject) {
             if (inject) *inject = injection;
         } else
 #endif
+#ifdef SLAVE_HAS_METAL
+        if (devices.gpu && !mem.host_buffer && rows <= 8 && both->type == GGML_TYPE_F32 &&
+            both->nb[0] == sizeof(float)) {
+            auto *node = metal_hc_activate(c, both, rank, s.hc, lo, inject ? &injection : nullptr);
+            ggml_backend_sched_set_tensor_backend(sched, node, devices.fast());
+            if (inject) *inject = injection;
+        } else
+#endif
         {
             both = ggml_scale(c, both, 1.f / s.hc);
             low = ggml_view_2d(c, both, rank, rows, both->nb[1], 0);
@@ -133,6 +160,16 @@ Tensor *Plan::mix(Tensor *&x, int i, std::string name, Tensor **inject) {
 #endif
     }
     auto *up = w("up");
+#ifdef SLAVE_HAS_METAL
+    if (devices.gpu && !mem.host_buffer && rows >= 1 && rows <= 8 && s.hidden == 2048 && s.hc == 4 &&
+        up->ne[0] == 256 && up->ne[1] == 8192 && up->type == GGML_TYPE_Q8_0 &&
+        up->buffer && !ggml_backend_buffer_is_host(up->buffer) && ggml_is_contiguous(up) &&
+        ggml_is_contiguous(normalized) && lo->type == GGML_TYPE_F32 && lo->nb[0] == sizeof(float)) {
+        auto *out = metal_hc_q8_mix(c, up, lo, normalized);
+        ggml_backend_sched_set_tensor_backend(sched, out, devices.fast());
+        return out;
+    }
+#endif
 #ifdef SLAVE_HAS_CUDA
     if (devices.gpu && rows <= 4 && s.hidden == 2048 && s.hc == 4 && up->ne[0] == 256 &&
         up->ne[1] == 8192 && up->type == GGML_TYPE_Q8_0 && up->buffer && !ggml_backend_buffer_is_host(up->buffer) &&
@@ -190,17 +227,57 @@ void Plan::hash(int pos, std::span<const int> tokens) {
     rows.resize(tokens.size() * s.moduli.size());
     hash_ple_rows(s, pos, tokens, mem.token_history, rows);
     if (!ple_input) {
-        ggml_backend_tensor_set(hash_rows, rows.data(), 0, rows.size() * sizeof(int));
 #ifdef __APPLE__
         model.prefetch_rows(*ple_table, rows);
 #endif
+        ggml_backend_tensor_set(hash_rows, rows.data(), 0, rows.size() * sizeof(int));
         return;
     }
     const auto bytes = ggml_nbytes(ple_input);
     auto *dst = ple_staging ? static_cast<float *>(ggml_backend_buffer_get_base(ple_staging.get())) : ple_values.data();
-    read_ple_rows(ple_table, rows, dst, ple_input->type == GGML_TYPE_IQ4_NL);
+    const bool packed = ple_input->type == GGML_TYPE_IQ4_NL;
+#ifdef __APPLE__
+    if (packed && model.gather_ple_rows(*ple_table, rows, dst)) {
+        if (ple_staging) ggml_backend_tensor_set_async(devices.fast(), ple_input, dst, 0, bytes);
+        else ggml_backend_tensor_set(ple_input, dst, 0, bytes);
+        return;
+    }
+    model.prefetch_rows(*ple_table, rows);
+#endif
+    read_ple_rows(ple_table, rows, dst, packed);
     if (ple_staging) ggml_backend_tensor_set_async(devices.fast(), ple_input, dst, 0, bytes);
     else ggml_backend_tensor_set(ple_input, dst, 0, bytes);
+}
+void Runner::advise_ple(int pos, std::span<const int> tokens) {
+#ifdef __APPLE__
+    if (shape.ple_layer < 0 || shape.ple_layer >= shape.layers || memory.token_history.empty() || tokens.empty())
+        return;
+    auto *table = model.find("per_layer_token_embd.weight");
+    if (!table || !table->buffer || !ggml_backend_buffer_is_host(table->buffer))
+        return;
+    const size_t total = tokens.size() * shape.moduli.size();
+    int small_rows[128];
+    std::vector<int> large_rows;
+    int *rows = total <= 128 ? small_rows : (large_rows.resize(total), large_rows.data());
+    for (int t = 0; t < int(tokens.size()); ++t) {
+        uint64_t mixed = uint64_t(tokens[t]) * shape.multipliers[0];
+        bool cut = false;
+        for (int j = 1; j < shape.ngram; ++j) {
+            int back = pos + t - j;
+            int prev = back < 0 ? shape.eos : (back < pos ? memory.token_history[back] : tokens[back - pos]);
+            cut = cut || prev == shape.eos;
+            mixed ^= uint64_t(cut ? shape.eos : prev) * shape.multipliers[j];
+            for (int g = 0; g < shape.per_gram; ++g) {
+                int h = (j - 1) * shape.per_gram + g;
+                rows[t * shape.offsets.size() + h] = int(shape.offsets[h] + mixed % shape.moduli[h]);
+            }
+        }
+    }
+    model.advise_ple_uncached(*table, {rows, total});
+#else
+    (void)pos;
+    (void)tokens;
+#endif
 }
 #ifdef SLAVE_HAS_CUDA
 struct PleGraphLookup {
@@ -307,6 +384,16 @@ Tensor *Plan::ple_embedding(Tensor *dependency, Tensor *published) {
         }
     } else
 #endif
+#ifdef SLAVE_HAS_METAL
+    if (devices.gpu && table->type == GGML_TYPE_IQ4_NL && table->buffer &&
+        ggml_backend_buffer_is_host(table->buffer) && ggml_is_contiguous(table)) {
+        ple_input = input(GGML_TYPE_IQ4_NL, int(table->ne[0]), n * int(s.offsets.size()));
+        ggml_backend_sched_set_tensor_backend(sched, ple_input, devices.fast());
+        ple_values.resize((ggml_nbytes(ple_input) + sizeof(float) - 1) / sizeof(float));
+        selected = metal_ple_iq4(c, ple_input);
+        ggml_backend_sched_set_tensor_backend(sched, selected, devices.fast());
+    } else
+#endif
     {
         hash_rows = input(GGML_TYPE_I32, n * int(s.offsets.size()));
         selected = ggml_get_rows(c, table, hash_rows);
@@ -332,6 +419,16 @@ Tensor *Plan::ple(int i, Tensor *x, Tensor *emb) {
     int h = (int(kernel->ne[0]) - 1) * s.ngram;
     auto *state = mem.layers[i].ple;
     int slots = pass == Pass::Prefill ? 1 : std::min(n, mem.slots);
+#ifdef SLAVE_HAS_METAL
+    if (devices.gpu && !mem.host_buffer && n <= 8 && h + n <= 32 &&
+        kernel->type == GGML_TYPE_F16 && kernel->ne[0] == 4 && kernel->ne[1] == channels &&
+        ggml_is_contiguous(kernel) && ggml_is_contiguous(normed) && ggml_is_contiguous(gated) &&
+        ggml_is_contiguous(x)) {
+        auto *out = metal_ple_conv(c, normed, state, snapshot_index(), kernel, gated, x, s.ngram, slots);
+        ggml_backend_sched_set_tensor_backend(sched, out, devices.fast());
+        return out;
+    }
+#endif
 #ifdef SLAVE_HAS_CUDA
     if (devices.gpu && !mem.host_buffer && n <= 8 && h + n <= 24 &&
         kernel->type == GGML_TYPE_F16 && kernel->ne[0] == 4 && kernel->ne[1] == channels &&
@@ -396,13 +493,34 @@ void Plan::qwen4() {
         expand(ple_emb);
     }
 #endif
+    Tensor *next_norm = nullptr;
     for (int i = 0; i < s.layers; ++i) {
         if (i == s.ple_layer)
             x = ple(i, x, ple_emb ? ple_emb : ple_embedding(x, ple_pending));
         Tensor *inj = nullptr;
-        auto *a = mix(x, i, "hc_attn", &inj);
+        auto *a = mix(x, i, "hc_attn", &inj, next_norm);
+        next_norm = nullptr;
         x = combine(x, s.recurrent[i] ? linear(i, a) : attention(i, a), inj);
         auto *f = mix(x, i, "hc_ffn", &inj);
+#ifdef SLAVE_HAS_METAL
+        if (devices.gpu && target.resident_backbone && !split && !active_rows && n <= 8 &&
+            s.hidden == 2048 && s.hc == 4 && s.used == 8 && ggml_is_contiguous(x)) {
+            Tensor *s_down = nullptr, *s_gate = nullptr;
+            auto *routed = ffn(i, f, &s_down, &s_gate);
+            if (routed && s_down && s_gate && routed->op == GGML_OP_CUSTOM &&
+                routed->op_params[6] == SM_EXPERT_SUM) {
+                Tensor *next_gamma = nullptr;
+                if (i + 1 < s.layers && i + 1 != s.ple_layer)
+                    next_gamma = ggml_reshape_2d(c, weight(i + 1, "hc_attn_norm.weight"), s.hidden, s.hc);
+                else if (i + 1 == s.layers && pass != Pass::Prefill && pass != Pass::WarmPrefill)
+                    next_gamma = ggml_reshape_2d(c, model.get("output_hc_norm.weight"), s.hidden, s.hc);
+                auto *node = metal_expert_hc_combine(c, x, routed->src[0], routed->src[1], s_down, s_gate, inj,
+                                                     next_gamma, s.eps, x, next_norm);
+                ggml_backend_sched_set_tensor_backend(sched, node, devices.fast());
+                continue;
+            }
+        }
+#endif
         x = combine(x, ffn(i, f), inj);
     }
     if (auto *f = mem.final_hidden)
@@ -411,7 +529,7 @@ void Plan::qwen4() {
     if (pass == Pass::Prefill || pass == Pass::WarmPrefill)
         x = ggml_view_3d(c, x, s.hidden, s.hc, 1, x->nb[1], x->nb[2], (n - 1) * x->nb[2]);
 #endif
-    auto *output = mix(x, -1, "output_hc", nullptr);
+    auto *output = mix(x, -1, "output_hc", nullptr, next_norm);
 #ifndef SLAVE_HAS_METAL
     if (pass == Pass::Prefill)
         output = ggml_view_2d(c, output, s.hidden, 1, output->nb[1], (n - 1) * output->nb[1]);
@@ -481,6 +599,13 @@ Tensor *Plan::qsa(int i, Tensor *x) {
         auto *v = ggml_view_2d(c, scores, groups, n, heads * scores->nb[1], j * scores->nb[1]);
         total = total ? ggml_add(c, total, v) : ggml_cont(c, v);
     }
+#ifdef SLAVE_HAS_METAL
+    if (devices.gpu && !mem.host_buffer && groups <= 4096 && s.index_budget >= r) {
+        auto *node = metal_qsa_mask(c, total, positions, window, r, s.index_budget / r);
+        ggml_backend_sched_set_tensor_backend(sched, node, devices.fast());
+        return node;
+    }
+#endif
 #ifdef SLAVE_HAS_CUDA
     if (devices.gpu && !mem.host_buffer && groups <= 1024 && s.index_budget >= r) {
         auto *node = qsa_block_mask(c, total, positions, window, r, s.index_budget / r);

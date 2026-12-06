@@ -105,7 +105,7 @@ class Plan {
     void qwen4();
     Tensor *qsa(int, Tensor *);
     Tensor *store_index_keys(int, Tensor *);
-    Tensor *mix(Tensor *&, int, std::string, Tensor **);
+    Tensor *mix(Tensor *&, int, std::string, Tensor **, Tensor *pre_normalized = nullptr);
     Tensor *combine(Tensor *, Tensor *, Tensor *);
     Tensor *ple_embedding(Tensor *dependency, Tensor *published);
     Tensor *ple(int, Tensor *, Tensor *embedding);
@@ -148,6 +148,7 @@ class Runner {
     void finish_recording();
     void release_plans();
     void release_prefill_plans();
+    void advise_ple(int pos, std::span<const int> tokens);
     void commit_mtp(Runner &draft, int accepted_rows);
     Runner(Devices &, Weights &, Weights &, int cap, int width, bool cpu_kv, const slave_callbacks &,
            std::span<const int> taps, const Memory *source = nullptr, Experts *split = nullptr,

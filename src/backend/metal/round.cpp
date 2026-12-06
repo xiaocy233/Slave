@@ -1,6 +1,7 @@
 #include "operators.hpp"
 #include "dispatch.h"
 #include "ggml-backend.h"
+#include <cstdlib>
 #include <cstring>
 #include "graph/spec_ops.hpp"
 #include <algorithm>
@@ -48,6 +49,74 @@ ggml_tensor *metal_hc_combine(ggml_context *c, ggml_tensor *residual, ggml_tenso
     return op(c, SM_HC_COMBINE, GGML_TYPE_F32, residual->ne[0], residual->ne[1], residual->ne[2],
               {residual, output, inject});
 }
+ggml_tensor *metal_hc_combine_norm(ggml_context *c, ggml_tensor *residual, ggml_tensor *output, ggml_tensor *inject,
+                                   ggml_tensor *gamma, float eps, ggml_tensor *&combined, ggml_tensor *&normalized) {
+    const int64_t hidden = residual->ne[0], hc = residual->ne[1], rows = residual->ne[2];
+    const int64_t total = hidden * hc * rows;
+    auto *t = op(c, SM_HC_COMBINE_NORM, GGML_TYPE_F32, 2 * total, 1, 1, {residual, output, inject, gamma});
+    t->op_params[7] = int(hidden);
+    t->op_params[8] = int(hc);
+    t->op_params[9] = int(rows);
+    std::memcpy(t->op_params + 10, &eps, sizeof(float));
+    combined = ggml_view_3d(c, t, hidden, hc, rows, hidden * sizeof(float), hidden * hc * sizeof(float), 0);
+    normalized = ggml_view_3d(c, t, hidden, hc, rows, hidden * sizeof(float), hidden * hc * sizeof(float),
+                              size_t(total) * sizeof(float));
+    return t;
+}
+ggml_tensor *metal_hc_q8_mix(ggml_context *c, ggml_tensor *up, ggml_tensor *lo, ggml_tensor *normalized) {
+    return op(c, SM_HC_Q8_MIX, GGML_TYPE_F32, normalized->ne[0], normalized->ne[2], 1, {up, lo, normalized});
+}
+ggml_tensor *metal_expert_hc_combine(ggml_context *c, ggml_tensor *residual, ggml_tensor *down,
+                                     ggml_tensor *weights, ggml_tensor *s_down, ggml_tensor *s_gate,
+                                     ggml_tensor *inject, ggml_tensor *gamma, float eps,
+                                     ggml_tensor *&combined, ggml_tensor *&normalized) {
+    const int64_t hidden = residual->ne[0], hc = residual->ne[1], rows = residual->ne[2];
+    const int64_t total = hidden * hc * rows;
+    const bool has_norm = gamma != nullptr;
+    auto *t = has_norm ? op(c, SM_EXPERT_HC_COMBINE, GGML_TYPE_F32, 2 * total, 1, 1,
+                            {residual, down, weights, s_down, s_gate, inject, gamma})
+                       : op(c, SM_EXPERT_HC_COMBINE, GGML_TYPE_F32, total, 1, 1,
+                            {residual, down, weights, s_down, s_gate, inject});
+    t->op_params[7] = int(rows);
+    t->op_params[8] = has_norm ? 1 : 0;
+    std::memcpy(t->op_params + 9, &eps, sizeof(float));
+    combined = ggml_view_3d(c, t, hidden, hc, rows, hidden * sizeof(float), hidden * hc * sizeof(float), 0);
+    normalized = has_norm ? ggml_view_3d(c, t, hidden, hc, rows, hidden * sizeof(float),
+                                         hidden * hc * sizeof(float), size_t(total) * sizeof(float))
+                          : nullptr;
+    return t;
+}
+ggml_tensor *metal_hc_activate(ggml_context *c, ggml_tensor *both, int rank, int hc,
+                               ggml_tensor *&lo, ggml_tensor **inject) {
+    const int rows = int(both->ne[1]);
+    const int has_inj = inject != nullptr;
+    auto *t = op(c, SM_HC_ACTIVATE, GGML_TYPE_F32, int64_t(rank + (has_inj ? hc : 0)) * rows, 1, 1, {both});
+    t->op_params[7] = rank;
+    t->op_params[8] = hc;
+    t->op_params[9] = rows;
+    t->op_params[10] = has_inj;
+    lo = ggml_view_2d(c, t, rank, rows, rank * sizeof(float), 0);
+    if (inject)
+        *inject = ggml_view_2d(c, t, hc, rows, hc * sizeof(float), size_t(rank) * rows * sizeof(float));
+    return t;
+}
+ggml_tensor *metal_ple_iq4(ggml_context *c, ggml_tensor *packed) {
+    return op(c, SM_PLE_IQ4, GGML_TYPE_F32, packed->ne[0], packed->ne[1], 1, {packed});
+}
+ggml_tensor *metal_ple_conv(ggml_context *c, ggml_tensor *normed, ggml_tensor *state, ggml_tensor *snapshot,
+                            ggml_tensor *kernel, ggml_tensor *gated, ggml_tensor *x, int ngram, int slots) {
+    auto *t = op(c, SM_PLE_CONV, GGML_TYPE_F32, x->ne[0], x->ne[1], x->ne[2],
+                 {normed, state, snapshot, kernel, gated, x});
+    t->op_params[7] = ngram;
+    t->op_params[8] = slots;
+    return t;
+}
+ggml_tensor *metal_qsa_mask(ggml_context *c, ggml_tensor *scores, ggml_tensor *positions, int window, int pool, int top) {
+    auto *t = op(c, SM_QSA_MASK, GGML_TYPE_F16, window, scores->ne[1], 1, {scores, positions});
+    t->op_params[7] = pool;
+    t->op_params[8] = top;
+    return t;
+}
 ggml_tensor *metal_gdn128(ggml_context *c, ggml_tensor *q, ggml_tensor *k, ggml_tensor *v,
                           ggml_tensor *alpha, ggml_tensor *beta, ggml_tensor *bias, ggml_tensor *rate,
                           ggml_tensor *storage, ggml_tensor *control, int update_slots) {
@@ -82,13 +151,48 @@ ggml_tensor *metal_mtp_pick(ggml_context *c, ggml_tensor *head, ggml_tensor *hid
     best->op_params[7] = tile;
     return node(c, best, SM_TOP_REDUCE, GGML_TYPE_I32, 1, 1, tiles, 1, 0, false);
 }
+ggml_tensor *metal_select_tiles(ggml_context *c, ggml_tensor *partial, int num_tiles, int rows, int top_k) {
+    if (num_tiles < 1 || num_tiles > 2048 || top_k < 1 || top_k > num_tiles)
+        return nullptr;
+    auto *t = op(c, SM_SELECT_TILES, GGML_TYPE_I32, top_k, 1, 1, {partial});
+    t->op_params[7] = num_tiles;
+    t->op_params[8] = rows;
+    return t;
+}
+ggml_tensor *metal_mtp_subset_pick(ggml_context *c, ggml_tensor *head, ggml_tensor *hidden, ggml_tensor *tiles) {
+    if (!tiles || head->type != GGML_TYPE_Q6_K || !ggml_is_matrix(head) || !ggml_is_vector(hidden) ||
+        head->ne[0] != hidden->ne[0] || hidden->type != GGML_TYPE_F32 || !ggml_is_contiguous(hidden) ||
+        !ggml_is_contiguous(head) || !head->buffer || ggml_backend_buffer_is_host(head->buffer) ||
+        head->ne[0] % 1024 != 0)
+        return nullptr;
+    const int k_tiles = int(tiles->ne[0]);
+    const int groups = k_tiles * 16;
+    auto *best = op(c, SM_MTP_SUBSET, GGML_TYPE_F32, 3 * groups, 1, 1, {head, hidden, tiles});
+    return node(c, best, SM_TOP_REDUCE, GGML_TYPE_I32, 1, 1, groups, 1, 0, false);
+}
+ggml_tensor *metal_route_top8(ggml_context *c, ggml_tensor *logits, ggml_tensor *&ids, ggml_tensor *&weights,
+                              ggml_tensor *&jobs) {
+    if (logits->type != GGML_TYPE_F32 || logits->ne[0] != 256 || logits->nb[0] != sizeof(float) ||
+        logits->ne[1] < 1 || logits->ne[1] > 8 || logits->ne[2] != 1 || logits->ne[3] != 1)
+        return nullptr;
+    const int rows = int(logits->ne[1]);
+    const bool dedup = rows == 4;
+    const int total_ints = 16 * rows + (dedup ? 64 : 0);
+    auto *route = op(c, SM_ROUTE_TOP8, GGML_TYPE_I32, total_ints, 1, 1, {logits});
+    ids = ggml_view_2d(c, route, 8, rows, 8 * sizeof(int), 0);
+    weights = ggml_view_2d(c, route, 8, rows, 8 * sizeof(float), 8 * rows * sizeof(int));
+    weights->type = GGML_TYPE_F32;
+    jobs = dedup ? ggml_view_2d(c, route, 2, 32, 2 * sizeof(int), 16 * rows * sizeof(int)) : nullptr;
+    return route;
+}
 ggml_tensor *metal_gate_up(ggml_context *c, ggml_tensor *gate, ggml_tensor *up, ggml_tensor *x,
-                           ggml_tensor *ids, ggml_tensor *live) {
+                           ggml_tensor *ids, ggml_tensor *live, ggml_tensor *jobs) {
     if (gate->type != up->type || !ggml_are_same_shape(gate, up) || !ggml_is_contiguous(gate) ||
         !ggml_is_contiguous(up) || !ggml_is_contiguous(x) || x->ne[0] % 256)
         return nullptr;
     switch (gate->type) {
     case GGML_TYPE_IQ2_S:
+    case GGML_TYPE_IQ3_XXS:
     case GGML_TYPE_IQ3_S:
     case GGML_TYPE_IQ4_XS:
     case GGML_TYPE_Q4_K:
@@ -100,9 +204,38 @@ ggml_tensor *metal_gate_up(ggml_context *c, ggml_tensor *gate, ggml_tensor *up, 
     }
     if (!ggml_is_contiguous(ids))
         ids = ggml_cont(c, ids);
+    if (jobs && !live) {
+        auto *t = op(c, SM_GATE_UP, GGML_TYPE_F32, gate->ne[1], ids->ne[0], ids->ne[1],
+                     {x, ids, gate, up, jobs});
+        t->op_params[7] = 2;
+        return t;
+    }
     auto args = {x, ids, gate, up, live};
     return live ? op(c, SM_GATE_UP, GGML_TYPE_F32, gate->ne[1], ids->ne[0], ids->ne[1], args)
                 : op(c, SM_GATE_UP, GGML_TYPE_F32, gate->ne[1], ids->ne[0], ids->ne[1], {x, ids, gate, up});
+}
+ggml_tensor *metal_down_exps(ggml_context *c, ggml_tensor *down, ggml_tensor *mid, ggml_tensor *ids_or_jobs,
+                             bool dedup) {
+    if (!ids_or_jobs || !ggml_is_contiguous(down) || !ggml_is_contiguous(mid) || mid->ne[0] % 256 != 0 ||
+        mid->ne[1] != 8 || (dedup ? mid->ne[2] != 4 : (mid->ne[2] < 1 || mid->ne[2] > 4)))
+        return nullptr;
+    switch (down->type) {
+    case GGML_TYPE_IQ2_S:
+    case GGML_TYPE_IQ3_XXS:
+    case GGML_TYPE_IQ3_S:
+    case GGML_TYPE_IQ4_XS:
+    case GGML_TYPE_Q4_K:
+    case GGML_TYPE_Q5_K:
+    case GGML_TYPE_Q6_K:
+        break;
+    default:
+        return nullptr;
+    }
+    if (!dedup && !ggml_is_contiguous(ids_or_jobs))
+        ids_or_jobs = ggml_cont(c, ids_or_jobs);
+    auto *t = op(c, SM_DOWN_EXPS, GGML_TYPE_F32, down->ne[1], mid->ne[1], mid->ne[2], {mid, down, ids_or_jobs});
+    t->op_params[7] = dedup ? 2 : 0;
+    return t;
 }
 ggml_tensor *metal_live_ids(ggml_context *c, ggml_tensor *ids, ggml_tensor *live) {
     return op(c, SM_LIVE_IDS, GGML_TYPE_I32, ids->ne[0], ids->ne[1], 1, {ids, live});
@@ -114,11 +247,8 @@ ggml_tensor *metal_expert_sum(ggml_context *c, ggml_tensor *down, ggml_tensor *w
                 : op(c, SM_EXPERT_SUM, GGML_TYPE_F32, down->ne[0], down->ne[2], 1, {down, weights, shared});
 }
 ggml_tensor *metal_conv4(ggml_context *c, ggml_tensor *qkv, ggml_tensor *kernel, ggml_tensor *bank,
-                         ggml_tensor *back, ggml_tensor *&history) {
-    int64_t channels = qkv->ne[0], rows = qkv->ne[1], plane = channels * rows;
-    auto *t = op(c, SM_CONV4, GGML_TYPE_F32, plane * 4, 1, 1, {qkv, kernel, bank, back});
-    history = ggml_view_2d(c, t, channels * 3, rows, channels * 3 * sizeof(float), plane * sizeof(float));
-    return ggml_view_2d(c, t, channels, rows, channels * sizeof(float), 0);
+                         ggml_tensor *back) {
+    return op(c, SM_CONV4, GGML_TYPE_F32, qkv->ne[0], qkv->ne[1], 1, {qkv, kernel, bank, back});
 }
 ggml_tensor *metal_gate_norm(ggml_context *c, ggml_tensor *attn, ggml_tensor *gate, ggml_tensor *scale,
                              float eps, bool sigmoid) {

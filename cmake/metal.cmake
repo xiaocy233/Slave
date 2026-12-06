@@ -7,9 +7,94 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${metal_ext}/rou
 file(READ "${metal_ext}/round.metal" shader)
 file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/slave-metal-shader.h"
      CONTENT "static const char slave_shader[] = R\"MSL(${shader})MSL\";" @ONLY)
-foreach(name IN ITEMS ggml-metal-device.m ggml-metal-context.m ggml-metal-device.cpp ggml-metal-ops.cpp)
+foreach(name IN ITEMS ggml-metal-common.cpp ggml-metal-device.m ggml-metal-context.m ggml-metal-device.cpp ggml-metal-ops.cpp)
     file(READ "${metal_dir}/${name}" source)
-    if(name STREQUAL "ggml-metal-context.m")
+    if(name STREQUAL "ggml-metal-common.cpp")
+        set(m_check [=[bool ggml_mem_ranges_check(ggml_mem_ranges_t mrs, const ggml_tensor * tensor) {
+    for (int i = 0; i < GGML_MAX_SRC; i++) {
+        if (tensor->src[i]) {
+            if (!ggml_mem_ranges_check_src(mrs, tensor->src[i])) {
+                return false;
+            }
+        }
+    }]=])
+        set(r_check [=[bool ggml_mem_ranges_check(ggml_mem_ranges_t mrs, const ggml_tensor * tensor) {
+    for (int i = 0; i < GGML_MAX_SRC; i++) {
+        if (tensor->src[i]) {
+            const bool ok = sm_src_is_inplace(tensor, i)
+                ? ggml_mem_ranges_check_dst(mrs, tensor->src[i])
+                : ggml_mem_ranges_check_src(mrs, tensor->src[i]);
+            if (!ok) {
+                return false;
+            }
+        }
+    }]=])
+        set(m_hadd [=[            const ggml_tensor * src = node.node->src[i];
+            if (src && !node.is_output(src)) {
+                if (!ggml_mem_ranges_add_src(mrs, src)) {
+                    return false;
+                }
+            }]=])
+        set(r_hadd [=[            const ggml_tensor * src = node.node->src[i];
+            if (src && !node.is_output(src)) {
+                const bool ok = sm_src_is_inplace(node.node, i)
+                    ? ggml_mem_ranges_add_dst(mrs, src)
+                    : ggml_mem_ranges_add_src(mrs, src);
+                if (!ok) {
+                    return false;
+                }
+            }]=])
+        set(m_hchk [=[            const ggml_tensor * src = node.node->src[i];
+            if (src && !node.is_output(src)) {
+                if (!ggml_mem_ranges_check_src(mrs, src)) {
+                    return false;
+                }
+            }]=])
+        set(r_hchk [=[            const ggml_tensor * src = node.node->src[i];
+            if (src && !node.is_output(src)) {
+                const bool ok = sm_src_is_inplace(node.node, i)
+                    ? ggml_mem_ranges_check_dst(mrs, src)
+                    : ggml_mem_ranges_check_src(mrs, src);
+                if (!ok) {
+                    return false;
+                }
+            }]=])
+        foreach(sub IN ITEMS "${m_check}" "${m_hadd}" "${m_hchk}")
+            string(FIND "${source}" "${sub}" found)
+            if(found EQUAL -1)
+                message(FATAL_ERROR "Pinned Metal memory-range ABI changed in ${name}")
+            endif()
+        endforeach()
+        string(REPLACE "${m_check}" "${r_check}" source "${source}")
+        string(REPLACE "${m_hadd}" "${r_hadd}" source "${source}")
+        string(REPLACE "${m_hchk}" "${r_hchk}" source "${source}")
+        set(marker [=[bool ggml_mem_ranges_add(ggml_mem_ranges_t mrs, const ggml_tensor * tensor) {
+    for (int i = 0; i < GGML_MAX_SRC; i++) {
+        if (tensor->src[i]) {
+            ggml_mem_ranges_add_src(mrs, tensor->src[i]);
+        }
+    }]=])
+        set(replacement [=[static inline bool sm_src_is_inplace(const ggml_tensor * op, int i) {
+    if (!slave_metal_handles(op)) return false;
+    switch (op->op_params[6]) {
+        case SM_EXPERT_BEGIN: return i == 4;
+        case SM_CONV4:        return i == 2;
+        case SM_GDN128:       return i == 7;
+        case SM_PLE_CONV:     return i == 1;
+        default:              return false;
+    }
+}
+bool ggml_mem_ranges_add(ggml_mem_ranges_t mrs, const ggml_tensor * tensor) {
+    for (int i = 0; i < GGML_MAX_SRC; i++) {
+        if (tensor->src[i]) {
+            if (sm_src_is_inplace(tensor, i)) {
+                ggml_mem_ranges_add_dst(mrs, tensor->src[i]);
+            } else {
+                ggml_mem_ranges_add_src(mrs, tensor->src[i]);
+            }
+        }
+    }]=])
+    elseif(name STREQUAL "ggml-metal-context.m")
         set(marker "enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph * gf) {")
         set(replacement "#include \"context.inc\"\n${marker}\n    if (!ctx->has_error && slave_metal_plan_graph(ctx,gf)) return GGML_STATUS_SUCCESS;")
     elseif(name STREQUAL "ggml-metal-device.m")
@@ -27,18 +112,22 @@ foreach(name IN ITEMS ggml-metal-device.m ggml-metal-context.m ggml-metal-device
             message(FATAL_ERROR "Pinned Metal MMA tiling ABI changed")
         endif()
         set(m6_tiling [=[
-    // On Apple11, a single eight-channel tile per group gives the few-row
-    // K-quant path more independent work. Keep its existing K reduction.
+    // On Apple10+, a single eight-channel tile per group avoids register spills
+    // and L1D cache thrashing on 210-byte Q6_K superblocks.
     const auto type = op->src[0]->type;
-    if (op->src[1]->ne[1] <= 8 && (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K) &&
-        ggml_metal_device_get_props(ggml_metal_library_get_device(lib))->gpu_family == 11)
-        tiling.nt = 1;
+    if (op->src[1]->ne[1] <= 8 && op->src[1]->ne[2] == 1 &&
+        (type == GGML_TYPE_Q6_K || type == GGML_TYPE_Q5_K) &&
+        ggml_metal_device_get_props(ggml_metal_library_get_device(lib))->gpu_family >= 10) {
+        tiling.nt  = 1;
+        tiling.nsg = std::min(tiling.nsg, 4);
+    }
 ]=])
         string(REPLACE "${tiling_marker}" "${tiling_marker}\n${m6_tiling}" source "${source}")
         set(marker [=[    snprintf(base, 256, "kernel_mul_mv_%s_%s%s",]=])
         set(replacement [=[    // Four SIMD groups compute four adjacent output rows each. Only select full tiles.
-    if ((tsrc0 == GGML_TYPE_Q4_K || tsrc0 == GGML_TYPE_Q5_K || tsrc0 == GGML_TYPE_Q6_K) &&
-        tsrc1 == GGML_TYPE_F32 && ne00 >= 1024 && ne01 % 16 == 0 && ne02 == 1 &&
+    if (((tsrc0 == GGML_TYPE_Q4_K && ne00 >= 1024) ||
+         ((tsrc0 == GGML_TYPE_Q5_K || tsrc0 == GGML_TYPE_Q6_K) && ne00 >= 512)) &&
+        tsrc1 == GGML_TYPE_F32 && ne01 % 16 == 0 && ne02 == 1 &&
         ne03 == 1 && ne11 == 1 && ne12 <= 3 && ne13 == 1) {
         nr0 = 4;
         nsg = 4;
@@ -48,8 +137,22 @@ foreach(name IN ITEMS ggml-metal-device.m ggml-metal-context.m ggml-metal-device
         string(APPEND replacement "${marker}")
     else()
         string(PREPEND source "#include \"gate_up.hpp\"\n")
+        set(m_fuse_chk [=[            if (fusion) {
+                // fused kernels write to the last node of the group, not necessarily to the first node's dst
+                is_concurrent = ggml_mem_ranges_check(ctx->mem_ranges, ctx->node(idx + n_fuse - 1));
+            }]=])
+        set(r_fuse_chk [=[            if (fusion) {
+                for (int k = 1; k < n_fuse && is_concurrent; ++k) {
+                    is_concurrent = ggml_mem_ranges_check(ctx->mem_ranges, ctx->node(idx + k));
+                }
+            }]=])
+        string(FIND "${source}" "${m_fuse_chk}" found)
+        if(found EQUAL -1)
+            message(FATAL_ERROR "Pinned Metal fusion concurrency check ABI changed in ${name}")
+        endif()
+        string(REPLACE "${m_fuse_chk}" "${r_fuse_chk}" source "${source}")
         set(marker "case GGML_OP_ARANGE:")
-        set(replacement "case GGML_OP_CUSTOM: {\n            ggml_metal_buffer_id buffers[GGML_MAX_SRC + 1]{};\n            buffers[0] = ggml_metal_get_buffer_id(node);\n            for (int i = 0; i < GGML_MAX_SRC && node->src[i]; ++i) buffers[i+1] = ggml_metal_get_buffer_id(node->src[i]);\n            if (node->op_params[6] == SM_GATE_UP) { slave_gate_up(ctx->lib,ctx->enc,node,buffers); } else { slave_metal_encode(ctx->enc, node, buffers); }\n        } break;\n        ${marker}")
+        set(replacement "case GGML_OP_CUSTOM: {\n            ggml_metal_buffer_id buffers[GGML_MAX_SRC + 1]{};\n            buffers[0] = ggml_metal_get_buffer_id(node);\n            for (int i = 0; i < GGML_MAX_SRC && node->src[i]; ++i) buffers[i+1] = ggml_metal_get_buffer_id(node->src[i]);\n            if (node->op_params[6] == SM_GATE_UP || node->op_params[6] == SM_DOWN_EXPS) { slave_gate_up(ctx->lib,ctx->enc,node,buffers); } else { slave_metal_encode(ctx->enc, node, buffers); }\n        } break;\n        ${marker}")
     endif()
     string(FIND "${source}" "${marker}" found)
     if(found EQUAL -1)
