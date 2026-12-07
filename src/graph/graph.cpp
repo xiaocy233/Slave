@@ -44,7 +44,7 @@ Memory::Memory(Devices &d, const Weights &w, const Shape &s, int cap, int width,
                 kernel->ne[0] == 4 && kernel->type == GGML_TYPE_F32 && ggml_is_contiguous(kernel) &&
                 s.k_groups > 0 && s.v_groups % s.k_groups == 0;
 #else
-            const bool compact = w.resident_backbone && (!s.experts || s.hc > 1) && width > 1;
+            const bool compact = (w.resident_backbone || s.hc > 1) && (!s.experts || s.hc > 1) && width > 1;
 #endif
             if (compact && d.gpu && capture_final && width > 0 && width < 16 &&
                 !host_kv && !cb.host_kv && !cb.place && !cb.keep && s.state_dim == 128) {
@@ -462,7 +462,7 @@ Tensor *Plan::mm(Tensor *w, Tensor *x) {
         batched = true;
 #endif
 #ifdef SLAVE_HAS_METAL
-    if (s.hc > 1 && !split) batched = true;
+    if (s.hc > 1) batched = true;
     // Four to eight verification rows fit in one SIMD matrix tile. This
     // shares each decoded K-quant weight across the whole candidate prefix.
     if (n >= 4 && n <= 8 && !s.experts &&
@@ -600,7 +600,7 @@ Tensor *Plan::attention(int i, Tensor *x) {
         }
     } else if (pass == Pass::Verify && devices.gpu && !cpu && n > 1
 #ifdef SLAVE_HAS_METAL
-               && !(s.hc > 1 && !split)
+               && !(s.hc > 1)
 #endif
     ) {
         // Each causal row uses the serial query geometry against the same KV cache.
@@ -798,7 +798,7 @@ Tensor *Plan::ffn(int i, Tensor *x, Tensor **shared, Tensor **shared_gate) {
     Tensor *expert = nullptr, *weights = nullptr;
     Tensor *expert_jobs = nullptr;
 #ifdef SLAVE_HAS_METAL
-    if (((pass == Pass::Verify && !split) || q4_mtp) && devices.gpu && s.experts == 256 && s.used == 8 && !active_rows) {
+    if ((pass == Pass::Verify || q4_mtp) && devices.gpu && s.experts == 256 && s.used == 8 && !active_rows) {
         if (auto *route = metal_route_top8(c, logits, expert, weights, expert_jobs))
             ggml_backend_sched_set_tensor_backend(sched, route, devices.fast());
     }
@@ -887,6 +887,11 @@ Tensor *Plan::ffn(int i, Tensor *x, Tensor **shared, Tensor **shared_gate) {
         auto *routed = split->begin_predicted(c, i, x, expert, weights, predicted, staged, shared_x_q8);
         ggml_backend_sched_set_tensor_backend(sched, routed, devices.fast());
         expand(routed);
+        if (shared && shared_gate && split->supports_direct_routed(i, n)) {
+            shared_expert(true);
+            if (auto *direct = split->direct_routed(c, sched, devices.fast(), graph, routed, weights, *shared, *shared_gate))
+                return direct;
+        }
         Tensor *output = nullptr;
         if (split->supports_shared_join(n)) {
             Tensor *s_down = nullptr, *s_gate = nullptr;
@@ -1183,7 +1188,7 @@ Tensor *Plan::mtp(Tensor *conditioning) {
         auto *f = mix(x, 0, "hc_ffn", &injection);
         Tensor *next_norm = nullptr;
 #ifdef SLAVE_HAS_METAL
-        if (devices.gpu && target.resident_backbone && !split && !active_rows && n <= 8 &&
+        if (devices.gpu && !mem.host_buffer && !split && !active_rows && n <= 8 &&
             s.hidden == 2048 && s.hc == 4 && s.used == 8 && ggml_is_contiguous(x)) {
             Tensor *s_down = nullptr, *s_gate = nullptr;
             auto *routed = ffn(0, f, &s_down, &s_gate);
@@ -1526,11 +1531,14 @@ std::vector<int> Runner::run(Pass p, int pos, int rollback, std::span<const int>
         plans.clear();
         bucket = win;
     }
-    if (target.minimum_graph_window && !draft && (p == Pass::Prefill || p == Pass::MtpSeed)) {
+    if (target.minimum_graph_window && !draft &&
+        (p == Pass::Prefill || (p == Pass::MtpSeed && ids.size() > 8))) {
         // Prompts have arbitrary lengths. Keep only their current workspace,
         // leaving the fixed-width decoder graph alive for the next request.
         for (auto it = plans.begin(); it != plans.end();) {
-            if (it->first.first == p && it->first.second != int(ids.size())) it = plans.erase(it);
+            if (it->first.first == p && (p != Pass::MtpSeed || it->first.second > 8) &&
+                it->first.second != int(ids.size()))
+                it = plans.erase(it);
             else ++it;
         }
     }

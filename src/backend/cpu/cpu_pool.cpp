@@ -1,6 +1,9 @@
 #include "cpu_pool.hpp"
 #include <algorithm>
 #include <stdexcept>
+#ifdef __APPLE__
+#include <pthread/qos.h>
+#endif
 #if defined(_M_X64) || defined(__x86_64__) || defined(__i386__)
 #include <immintrin.h>
 #endif
@@ -8,20 +11,29 @@
 namespace slave {
 namespace {
 template<class T>
-void wait_ticket(const std::atomic<T> &ticket, T seen, int spins) {
+void wait_ticket(const std::atomic<T> &ticket, T seen, int spins, std::atomic<bool> *sleeping = nullptr) {
     for (int i = 0; i < spins; ++i) {
         if (ticket.load(std::memory_order_acquire) != seen) return;
 #if defined(_M_X64) || defined(__x86_64__) || defined(__i386__)
         _mm_pause();
+#elif defined(__aarch64__) || defined(_M_ARM64)
+        asm volatile("yield" ::: "memory");
 #else
         std::atomic_signal_fence(std::memory_order_acq_rel);
 #endif
     }
-    ticket.wait(seen, std::memory_order_acquire);
+    if (sleeping) {
+        sleeping->store(true, std::memory_order_seq_cst);
+        if (ticket.load(std::memory_order_seq_cst) == seen)
+            ticket.wait(seen, std::memory_order_acquire);
+        sleeping->store(false, std::memory_order_relaxed);
+    } else {
+        ticket.wait(seen, std::memory_order_acquire);
+    }
 }
 }
 CpuPool::CpuPool(std::size_t workers, int default_spins)
-    : wait_spins_(std::clamp(default_spins, 0, 65536)) {
+    : wait_spins_(std::clamp(default_spins, 0, 262144)) {
     if (workers == 0) throw std::invalid_argument("CPU pool needs at least one worker");
     signals_ = std::make_unique<Signal[]>(workers - 1);
     threads_.reserve(workers - 1);
@@ -55,17 +67,19 @@ void CpuPool::run(std::size_t count, Task task, void* context) {
     const auto participants = std::min(count, threads_.size() + 1);
     next_.store(participants, std::memory_order_relaxed);
     remaining_.store(participants - 1, std::memory_order_relaxed);
+    done_sleeping_.store(false, std::memory_order_relaxed);
     error_ = {};
     // A worker receives a new ticket only after it completed the previous
     // one. Unused workers need no notification and never read this group.
     for (std::size_t i = 0; i + 1 < participants; ++i) {
         auto &signal = signals_[i];
-        signal.ticket.fetch_add(1, std::memory_order_release);
-        signal.ticket.notify_one();
+        signal.ticket.fetch_add(1, std::memory_order_seq_cst);
+        if (signal.sleeping.load(std::memory_order_seq_cst))
+            signal.ticket.notify_one();
     }
     auto failure = execute(task, context, count, 0);
     while (auto pending = remaining_.load(std::memory_order_acquire))
-        wait_ticket(remaining_, pending, wait_spins_);
+        wait_ticket(remaining_, pending, wait_spins_, &done_sleeping_);
     if (failure) std::rethrow_exception(failure);
     if (error_) std::rethrow_exception(error_);
 }
@@ -81,10 +95,14 @@ std::exception_ptr CpuPool::execute(Task task, void *context, std::size_t count,
     return failure;
 }
 void CpuPool::worker(std::size_t index) {
-    auto &ticket = signals_[index - 1].ticket;
+#ifdef __APPLE__
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#endif
+    auto &signal = signals_[index - 1];
+    auto &ticket = signal.ticket;
     unsigned seen = 0;
     while (true) {
-        wait_ticket(ticket, seen, wait_spins_);
+        wait_ticket(ticket, seen, wait_spins_, &signal.sleeping);
         seen = ticket.load(std::memory_order_acquire);
         if (stopping_.load(std::memory_order_relaxed)) return;
         auto failure = execute(task_, context_, count_, index);
@@ -92,7 +110,8 @@ void CpuPool::worker(std::size_t index) {
             std::lock_guard lock(error_mutex_);
             if (!error_) error_ = failure;
         }
-        if (remaining_.fetch_sub(1, std::memory_order_acq_rel) == 1)
+        if (remaining_.fetch_sub(1, std::memory_order_seq_cst) == 1 &&
+            done_sleeping_.load(std::memory_order_seq_cst))
             remaining_.notify_one();
     }
 }

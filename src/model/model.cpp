@@ -31,6 +31,7 @@ extern "C" { GGML_BACKEND_API void slave_cuda_prepare_prefill_blas(ggml_backend_
 #include <sys/mman.h>
 #include <sys/stat.h>
 #ifdef __APPLE__
+#include <dispatch/dispatch.h>
 #include <sys/sysctl.h>
 #endif
 #include <unistd.h>
@@ -215,8 +216,12 @@ class PleRowCache {
     Set *sets = nullptr;
     uint32_t num_sets = 0;
     size_t byte_size = 0;
+    bool direct_io = false;
+    size_t file_offset = 0;
+    std::array<int, 16> fds{-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
 
-    explicit PleRowCache(size_t budget_bytes) {
+    explicit PleRowCache(size_t budget_bytes, const std::string &ple_path = {}, size_t table_off = 0)
+        : direct_io(!ple_path.empty()), file_offset(table_off) {
         size_t count = budget_bytes / sizeof(Set);
         if (count < 4096)
             return;
@@ -230,8 +235,19 @@ class PleRowCache {
         }
         sets = static_cast<Set *>(p);
         num_sets = uint32_t(count);
+        if (direct_io) {
+            for (int &fd : fds) {
+                fd = open(ple_path.c_str(), O_RDONLY | O_CLOEXEC);
+#ifdef F_NOCACHE
+                if (fd >= 0) fcntl(fd, F_NOCACHE, 1);
+#endif
+            }
+            if (fds[0] < 0) direct_io = false;
+        }
     }
     ~PleRowCache() {
+        for (int fd : fds)
+            if (fd >= 0) close(fd);
         if (sets)
             munmap(sets, byte_size);
     }
@@ -295,6 +311,11 @@ void Weights::prefetch_rows(const Tensor &table, std::vector<int> rows) const {
 void Weights::advise_ple_uncached(const Tensor &table, std::span<const int> rows) const {
     if (rows.empty())
         return;
+    if (ple_cache && ple_cache->direct_io && rows.size() <= 64) {
+        uint8_t scratch[64 * PleRowCache::row_bytes];
+        gather_ple_rows(table, rows, scratch);
+        return;
+    }
     int small_miss[128];
     std::vector<int> large_miss;
     int *miss = rows.size() <= 128 ? small_miss : (large_miss.resize(rows.size()), large_miss.data());
@@ -355,6 +376,57 @@ bool Weights::gather_ple_rows(const Tensor &table, std::span<const int> rows, vo
     }
     if (!miss_count)
         return true;
+
+    if (ple_cache->direct_io) {
+        const auto &fds = ple_cache->fds;
+        const size_t table_off = ple_cache->file_offset;
+        struct AlignedPleBuf {
+            uint8_t *ptr = nullptr;
+            AlignedPleBuf() {
+                void *p = nullptr;
+                if (posix_memalign(&p, 16384, 16384) == 0) {
+                    ptr = static_cast<uint8_t *>(p);
+                    std::memset(ptr, 0, 16384);
+                }
+            }
+            ~AlignedPleBuf() { std::free(ptr); }
+        };
+        auto fetch_one = [&](size_t m) {
+            thread_local AlignedPleBuf bounce;
+            const auto &item = misses[m];
+            const size_t byte_off = table_off + size_t(item.row) * PleRowCache::row_bytes;
+            const size_t off_4k = byte_off & ~size_t(4095);
+            const size_t head = byte_off - off_4k;
+            const size_t len_4k = (head + PleRowCache::row_bytes > 4096) ? 8192 : 4096;
+            const int fd = fds[m & 15] >= 0 ? fds[m & 15] : fds[0];
+            uint8_t *dst_row = out + size_t(item.dst_idx) * PleRowCache::row_bytes;
+            if (bounce.ptr && pread(fd, bounce.ptr, len_4k, off_t(off_4k)) == ssize_t(len_4k)) {
+                std::memcpy(dst_row, bounce.ptr + head, PleRowCache::row_bytes);
+            } else {
+                std::memcpy(dst_row, base + size_t(item.row) * PleRowCache::row_bytes, PleRowCache::row_bytes);
+            }
+        };
+        if (miss_count >= 2) {
+            dispatch_apply(miss_count, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(size_t m) {
+              fetch_one(m);
+            });
+        } else {
+            fetch_one(0);
+        }
+        for (size_t m = 0; m < miss_count; ++m) {
+            const auto &item = misses[m];
+            const uint8_t *src = out + size_t(item.dst_idx) * PleRowCache::row_bytes;
+            auto &set = sets[item.set_idx];
+            const uint32_t tag = uint32_t(item.row) + 1;
+            if (set.tags[0] != tag && set.tags[1] != tag && set.tags[2] != tag && set.tags[3] != tag) {
+                const uint8_t way = set.clock & 3;
+                set.clock = (way + 1) & 3;
+                set.tags[way] = tag;
+                std::memcpy(set.data[way], src, PleRowCache::row_bytes);
+            }
+        }
+        return true;
+    }
 
     if (miss_count >= 2) {
         int small_rows[128];
@@ -424,8 +496,11 @@ void Weights::place_tensors(Devices &dev, int gpu_layers, bool cpu_experts, bool
 #if defined(SLAVE_HAS_CUDA) || defined(SLAVE_HAS_METAL)
     group = group || (dev.gpu && gpu_layers >= layers && architecture.graph == BlockGraph::HyperConnection);
 #endif
-#ifndef SLAVE_HAS_CUDA
+#if !defined(SLAVE_HAS_CUDA) && !defined(SLAVE_HAS_METAL)
     group = group && !cpu_experts;
+#elif defined(SLAVE_HAS_METAL)
+    if (architecture.graph != BlockGraph::HyperConnection)
+        group = group && !cpu_experts;
 #endif
 #ifdef SLAVE_HAS_CUDA
     std::future<void> blas;
@@ -703,11 +778,19 @@ void Weights::place_tensors(Devices &dev, int gpu_layers, bool cpu_experts, bool
             if (sysctlbyname("hw.memsize", &memsize, &len, nullptr, 0) == 0 && memsize > 0) {
                 const size_t dev_bytes = device_weight_bytes();
                 const size_t reserve = dev_bytes + (size_t(6) << 30) + (size_t(512) << 20);
-                if (memsize > reserve) {
-                    const size_t budget = std::min<size_t>(memsize - reserve, (size_t(1) << 30) + (size_t(256) << 20));
-                    auto cache = std::make_unique<PleRowCache>(budget);
-                    if (cache->sets)
+                size_t budget = 0;
+                if (memsize > reserve)
+                    budget = std::min<size_t>(memsize - reserve, (size_t(1) << 30) + (size_t(256) << 20));
+                else if (cpu_experts && memsize >= (size_t(12) << 30))
+                    budget = size_t(192) << 20;
+                if (budget) {
+                    auto src = cpu_experts ? tensor_source(*ple) : TensorSource{};
+                    auto cache = std::make_unique<PleRowCache>(budget, src.path, src.offset);
+                    if (cache->sets) {
+                        if (cache->direct_io)
+                            discard_mapped_pages(*ple);
                         ple_cache = std::move(cache);
+                    }
                 }
             }
         }
@@ -867,6 +950,20 @@ size_t Weights::device_weight_bytes() const {
     for (const auto &part : parts)
         size += bytes(*part);
     return size;
+}
+Weights::TensorSource Weights::tensor_source(const Tensor &t) const {
+    auto check = [&](const Part &part) -> TensorSource {
+        if (!part.file || !part.file->base) return {};
+        const auto *base = static_cast<const char *>(part.file->base);
+        const auto *ptr = static_cast<const char *>(t.data);
+        if (ptr >= base && size_t(ptr - base) + ggml_nbytes(&t) <= part.file->size)
+            return {part.file->path, size_t(ptr - base)};
+        return {};
+    };
+    if (auto src = check(*this); !src.path.empty()) return src;
+    for (const auto &part : parts)
+        if (auto src = check(*part); !src.path.empty()) return src;
+    return {};
 }
 Tensor *Weights::output_weight() const {
     if (auto *output = find("output.weight"))

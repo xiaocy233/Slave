@@ -130,34 +130,84 @@ kernel void sm_top_reduce(device uint *out, device const Tile *tiles, constant u
     if (sg == 0 && lane == 0) out[row] = gi;
 }
 
-// Keep inputs in a shared work area until the listener completes. Missing GPU
+// Keep inputs in a shared work area until the coordinator completes. Missing GPU
 // slots are negative. Neither the vector kernel nor the final sum reads them.
-struct ExpertArgs { uint width, top, rows, live, xstride, istride, wstride, resident; };
-kernel void sm_expert_begin(device int *slots, device const float *x, device const int *ids,
-                            device const float *weights, device const int *map, device float *work,
-                            constant ExpertArgs &a, uint2 p [[thread_position_in_grid]]) {
-    uint r=p.y, i=p.x, tokens=a.rows*a.width, jobs=a.rows*a.top;
-    if (i<a.width && r<a.live) work[r*a.width+i]=x[r*a.xstride+i];
-    if (i<a.top) {
-        uint j=r*a.top+i;
-        int id=ids[r*a.istride+i];
-        slots[j]=r<a.live ? map[id] : -1;
-        ((device int *)(work+tokens))[j]=id;
-        work[tokens+jobs+j]=weights[r*a.wstride+i];
+struct ExpertBeginArgs {
+    uint width, top, rows, live, xstride, istride, wstride, pstride, pred_mode, skip_x;
+};
+kernel void sm_expert_begin(device float *work, device const float *x, device const int *ids,
+                            device const float *weights, device const float *pred,
+                            constant ExpertBeginArgs &a, uint2 g [[threadgroup_position_in_grid]],
+                            uint tid [[thread_index_in_threadgroup]],
+                            uint sg [[simdgroup_index_in_threadgroup]],
+                            uint lane [[thread_index_in_simdgroup]]) {
+    uint r = g.y, col = g.x * 256 + tid;
+    size_t tokens = size_t(a.rows) * a.width, jobs = size_t(a.rows) * a.top;
+    if (!a.skip_x && col < a.width && r < a.live)
+        work[size_t(r) * a.width + col] = x[size_t(r) * a.xstride + col];
+    if (g.x != 0) return;
+    if (tid < a.top) {
+        size_t j = size_t(r) * a.top + tid;
+        ((device int *)(work + tokens))[j] = ids[size_t(r) * a.istride + tid];
+        if (!a.skip_x)
+            work[tokens + jobs + j] = weights[size_t(r) * a.wstride + tid];
+    }
+    if (a.pred_mode == 1 && sg == 0 && r < a.live && a.top == 8) {
+        device const float *prow = pred + size_t(r) * a.pstride;
+        float v[8];
+        for (ushort j = 0; j < 8; ++j)
+            v[j] = prow[lane * 8 + j];
+        uint my_id = 0;
+        for (ushort k = 0; k < 8; ++k) {
+            float best_p = -INFINITY;
+            uint best_i = 0xffffffffu;
+            for (ushort j = 0; j < 8; ++j) {
+                uint idx = lane * 8 + j;
+                if (v[j] > best_p || (v[j] == best_p && idx < best_i)) {
+                    best_p = v[j];
+                    best_i = idx;
+                }
+            }
+            float peak = simd_max(best_p);
+            uint winner = simd_min(best_p == peak ? best_i : 0xffffffffu);
+            if (lane == k) my_id = winner;
+            for (ushort j = 0; j < 8; ++j)
+                if (lane * 8 + j == winner) v[j] = -INFINITY;
+        }
+        if (lane < 8)
+            ((device int *)(work + tokens + 2 * jobs))[size_t(r) * 8 + lane] = int(my_id);
+    } else if (a.pred_mode == 2 && tid < a.top && r < a.live) {
+        ((device int *)(work + tokens + 2 * jobs))[size_t(r) * a.top + tid] =
+            ((device const int *)pred)[size_t(r) * a.pstride + tid];
     }
 }
-kernel void sm_expert_end(device float *out, device const int *slots, device const float *shared,
-                          device const float *down, device const float *work, constant ExpertArgs &a,
-                          uint2 p [[thread_position_in_grid]]) {
-    uint r=p.y, i=p.x, j=r*a.top, tokens=a.rows*a.width, jobs=a.rows*a.top;
-    float sum=0;
-    if (r<a.live) {
-        if (a.resident) for (uint k=0;k<a.top;++k) {
-            if (slots[j+k]>=0) sum+=down[(j+k)*a.width+i]*work[tokens+jobs+j+k];
+struct ExpertEndArgs {
+    uint width, top, rows, live, sstride, gstride, has_res, has_gate;
+};
+kernel void sm_expert_end(device float *out, device const int *slots, device const float *down,
+                          device const float *shared_down, device const float *shared_gate,
+                          device const float *work, constant ExpertEndArgs &a,
+                          uint2 g [[threadgroup_position_in_grid]],
+                          uint tid [[thread_index_in_threadgroup]]) {
+    uint r = g.y, i = g.x * 256 + tid;
+    if (i >= a.width || r >= a.rows) return;
+    size_t tokens = size_t(a.rows) * a.width, jobs = size_t(a.rows) * a.top;
+    float sum = 0.f;
+    if (r < a.live) {
+        size_t j = size_t(r) * a.top;
+        if (a.has_res) {
+            device const float *w = work + tokens + jobs + j;
+            for (uint k = 0; k < a.top; ++k)
+                if (slots[j + k] >= 0)
+                    sum = fma(down[(j + k) * a.width + i], w[k], sum);
         }
-        sum+=work[tokens+2*jobs+r*a.width+i];
+        if (((device const int *)(work + tokens + 3 * jobs))[0])
+            sum += (work + tokens + 3 * jobs + 4)[size_t(r) * a.width + i];
     }
-    out[r*a.width+i]=sum+shared[r*a.xstride+i];
+    float sval = shared_down[size_t(r) * a.sstride + i];
+    if (a.has_gate)
+        sval *= 1.f / (1.f + exp(-shared_gate[size_t(r) * a.gstride]));
+    out[size_t(r) * a.width + i] = sum + sval;
 }
 
 kernel void sm_live_ids(device int *out,device const int *ids,device const int *live,constant uint4 &a,uint2 p [[thread_position_in_grid]]) {

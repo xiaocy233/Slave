@@ -10,7 +10,7 @@ ggml_tensor *metal_expert_hc_combine(ggml_context *, ggml_tensor *residual, ggml
                                      ggml_tensor *inject, ggml_tensor *gamma, float eps,
                                      ggml_tensor *&combined, ggml_tensor *&normalized);
 ggml_tensor *metal_hc_activate(ggml_context *, ggml_tensor *both, int rank, int hc, ggml_tensor *&lo, ggml_tensor **inject);
-ggml_tensor *metal_ple_iq4(ggml_context *, ggml_tensor *packed);
+ggml_tensor *metal_ple_iq4(ggml_context *, ggml_tensor *packed, ggml_tensor *dependency = nullptr);
 ggml_tensor *metal_ple_conv(ggml_context *, ggml_tensor *normed, ggml_tensor *state, ggml_tensor *snapshot,
                             ggml_tensor *kernel, ggml_tensor *gated, ggml_tensor *x, int ngram, int slots);
 ggml_tensor *metal_qsa_mask(ggml_context *, ggml_tensor *scores, ggml_tensor *positions, int window, int pool, int top);
@@ -28,8 +28,12 @@ ggml_tensor *metal_add_norm(ggml_context *, ggml_tensor *residual, ggml_tensor *
 ggml_tensor *metal_features(ggml_context *, ggml_tensor **features, size_t count);
 ggml_tensor *metal_gate_up(ggml_context *, ggml_tensor *gate, ggml_tensor *up, ggml_tensor *x,
                            ggml_tensor *ids, ggml_tensor *live, ggml_tensor *jobs = nullptr);
+ggml_tensor *metal_gate_up_inplace(ggml_context *, ggml_tensor *mid, ggml_tensor *gate, ggml_tensor *up,
+                                   ggml_tensor *x, ggml_tensor *ids, ggml_tensor *jobs, ggml_tensor *dep);
 ggml_tensor *metal_down_exps(ggml_context *, ggml_tensor *down, ggml_tensor *mid, ggml_tensor *ids_or_jobs,
                              bool dedup = true);
+ggml_tensor *metal_down_exps_inplace(ggml_context *, ggml_tensor *out, ggml_tensor *down, ggml_tensor *mid,
+                                     ggml_tensor *jobs);
 ggml_tensor *metal_expert_sum(ggml_context *, ggml_tensor *down, ggml_tensor *weights, ggml_tensor *shared,
                               ggml_tensor *live);
 ggml_tensor *metal_live_ids(ggml_context *, ggml_tensor *ids, ggml_tensor *live);

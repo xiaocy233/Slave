@@ -83,6 +83,11 @@ struct Weights : Part {
     static std::string layer_name(int i, const char *tensor);
     Tensor *find(const std::string &name) const;
     Tensor *get(const std::string &name) const;
+    struct TensorSource {
+        std::string path;
+        size_t offset = 0;
+    };
+    TensorSource tensor_source(const Tensor &t) const;
     Tensor *output_weight() const;
     size_t device_weight_bytes() const;
 #ifdef __APPLE__

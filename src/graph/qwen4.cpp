@@ -193,7 +193,7 @@ Tensor *Plan::mix(Tensor *&x, int i, std::string name, Tensor **inject, Tensor *
 }
 Tensor *Plan::combine(Tensor *residual, Tensor *output, Tensor *inject) {
 #ifdef SLAVE_HAS_METAL
-    if (devices.gpu && target.resident_backbone && s.hc <= 32 && s.hidden % 32 == 0 &&
+    if (devices.gpu && !mem.host_buffer && s.hc <= 32 && s.hidden % 32 == 0 &&
         ggml_is_contiguous(residual) && output->nb[0] == sizeof(float) && inject->nb[0] == sizeof(float)) {
         auto *out = metal_hc_combine(c, residual, output, inject);
         ggml_backend_sched_set_tensor_backend(sched, out, devices.fast());
@@ -264,6 +264,12 @@ void Plan::hash(int pos, std::span<const int> tokens) {
     auto *dst = ple_staging ? static_cast<float *>(ggml_backend_buffer_get_base(ple_staging.get())) : ple_values.data();
     const bool packed = ple_input->type == GGML_TYPE_IQ4_NL;
 #ifdef __APPLE__
+#ifdef SLAVE_HAS_METAL
+    if (packed && pass == Pass::Verify && split && s.ple_layer > 0 &&
+        split->submit_async_ple(model, *ple_table, rows, ple_input)) {
+        return;
+    }
+#endif
     if (packed && model.gather_ple_rows(*ple_table, rows, dst)) {
         if (ple_staging) ggml_backend_tensor_set_async(devices.fast(), ple_input, dst, 0, bytes);
         else ggml_backend_tensor_set(ple_input, dst, 0, bytes);
@@ -300,6 +306,10 @@ void Runner::advise_ple(int pos, std::span<const int> tokens) {
             }
         }
     }
+#ifdef SLAVE_HAS_METAL
+    if (split && split->submit_async_ple_warm(model, *table, {rows, total}))
+        return;
+#endif
     model.advise_ple_uncached(*table, {rows, total});
 #else
     (void)pos;
@@ -423,7 +433,7 @@ Tensor *Plan::ple_embedding(Tensor *dependency, Tensor *published) {
         ple_input = input(GGML_TYPE_IQ4_NL, int(table->ne[0]), n * int(s.offsets.size()));
         ggml_backend_sched_set_tensor_backend(sched, ple_input, devices.fast());
         ple_values.resize((ggml_nbytes(ple_input) + sizeof(float) - 1) / sizeof(float));
-        selected = metal_ple_iq4(c, ple_input);
+        selected = metal_ple_iq4(c, ple_input, dependency);
         ggml_backend_sched_set_tensor_backend(sched, selected, devices.fast());
     } else
 #endif
@@ -529,9 +539,19 @@ void Plan::qwen4() {
     }
 #else
     if (s.ple_layer >= 0 && s.ple_layer < s.layers) {
-        // Gather file-backed rows before the GPU backbone to avoid a mid-graph host round trip.
-        ple_emb = ple_embedding(nullptr, nullptr);
-        expand(ple_emb);
+        // Gather file-backed rows before the GPU backbone unless overlapped with Layer 0 on Metal.
+        bool defer_ple = false;
+#ifdef SLAVE_HAS_METAL
+        if (devices.gpu && pass == Pass::Verify && split && s.ple_layer > 0) {
+            auto *table = model.get("per_layer_token_embd.weight");
+            defer_ple = table->type == GGML_TYPE_IQ4_NL && table->buffer &&
+                        ggml_backend_buffer_is_host(table->buffer) && ggml_is_contiguous(table);
+        }
+#endif
+        if (!defer_ple) {
+            ple_emb = ple_embedding(nullptr, nullptr);
+            expand(ple_emb);
+        }
     }
 #endif
     Tensor *next_norm = nullptr;
@@ -544,8 +564,8 @@ void Plan::qwen4() {
         x = combine(x, s.recurrent[i] ? linear(i, a) : attention(i, a), inj);
         auto *f = mix(x, i, "hc_ffn", &inj);
 #ifdef SLAVE_HAS_METAL
-        if (devices.gpu && target.resident_backbone && !split && !active_rows && n <= 8 &&
-            s.hidden == 2048 && s.hc == 4 && s.used == 8 && ggml_is_contiguous(x)) {
+        if (devices.gpu && !mem.host_buffer && (target.resident_backbone || (split && split->supports_direct_routed(i, n))) &&
+            !active_rows && n <= 8 && s.hidden == 2048 && s.hc == 4 && s.used == 8 && ggml_is_contiguous(x)) {
             Tensor *s_down = nullptr, *s_gate = nullptr;
             auto *routed = ffn(i, f, &s_down, &s_gate);
             if (routed && s_down && s_gate && routed->op == GGML_OP_CUSTOM &&

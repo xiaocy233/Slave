@@ -13,21 +13,31 @@ static bool slave_metal_plan_graph(ggml_metal_t ctx, struct ggml_cgraph *gf) {
         @autoreleasepool {
             id<MTLCommandQueue> queue = ggml_metal_device_get_queue(ctx->dev);
             const int n = gf->n_nodes;
-            int cuts[3];
+            int cuts[12];
             int n_chunks = 0;
-            if (n <= 400) {
+            if (n <= 96) {
+                cuts[n_chunks++] = n;
+            } else if (n <= 320) {
+                int c_pos = 56;
+                while (c_pos < n && gf->nodes[c_pos]->op != GGML_OP_MUL_MAT &&
+                       gf->nodes[c_pos]->op != GGML_OP_MUL_MAT_ID && gf->nodes[c_pos]->op != GGML_OP_CUSTOM)
+                    ++c_pos;
+                if (c_pos > 0 && c_pos < n - 16)
+                    cuts[n_chunks++] = c_pos;
                 cuts[n_chunks++] = n;
             } else {
-                int c0 = 192;
-                while (c0 < n && gf->nodes[c0]->op != GGML_OP_MUL_MAT &&
-                       gf->nodes[c0]->op != GGML_OP_MUL_MAT_ID && gf->nodes[c0]->op != GGML_OP_CUSTOM)
-                    ++c0;
-                if (c0 < n) cuts[n_chunks++] = c0;
-                int c1 = MIN(960, n);
-                while (c1 < n && gf->nodes[c1]->op != GGML_OP_MUL_MAT &&
-                       gf->nodes[c1]->op != GGML_OP_MUL_MAT_ID && gf->nodes[c1]->op != GGML_OP_CUSTOM)
-                    ++c1;
-                if (c1 > c0 && c1 < n) cuts[n_chunks++] = c1;
+                int step = MAX(280, (n - 36 + 6) / 7);
+                int prev = 0;
+                for (int target = 36; target < n && n_chunks < 11; target += step) {
+                    int c_pos = target;
+                    while (c_pos < n && gf->nodes[c_pos]->op != GGML_OP_MUL_MAT &&
+                           gf->nodes[c_pos]->op != GGML_OP_MUL_MAT_ID && gf->nodes[c_pos]->op != GGML_OP_CUSTOM)
+                        ++c_pos;
+                    if (c_pos > prev && c_pos < n) {
+                        cuts[n_chunks++] = c_pos;
+                        prev = c_pos;
+                    }
+                }
                 cuts[n_chunks++] = n;
             }
             int start = 0;

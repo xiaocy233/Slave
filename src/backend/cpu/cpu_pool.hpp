@@ -23,6 +23,7 @@ private:
     void stop();
     struct alignas(64) Signal {
         std::atomic<unsigned> ticket{0};
+        std::atomic<bool> sleeping{false};
     };
     std::unique_ptr<Signal[]> signals_;
     std::atomic_flag submitting_{};
@@ -32,6 +33,7 @@ private:
     void* context_ = nullptr;
     std::atomic<std::size_t> next_{0};
     std::atomic<std::size_t> remaining_{0};
+    std::atomic<bool> done_sleeping_{false};
     std::size_t count_ = 0;
     const int wait_spins_;
     std::atomic<bool> stopping_{false};

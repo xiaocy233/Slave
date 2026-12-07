@@ -121,12 +121,6 @@ struct Session::State {
             throw std::runtime_error("Expected a Qwen target checkpoint");
         // Fix target placement before loading an optional drafter. A change
         // of draft width must not move target experts between numeric backends.
-#ifdef SLAVE_HAS_METAL
-        if (devices.gpu && mixed && model.dimensions.used) {
-            split = make_metal_experts(model, devices.fast(), o.resident, o.expert_threads ? o.expert_threads : o.threads,
-                                       std::min(std::max(o.prefill_rows, 16), o.context), cb.place != nullptr);
-        }
-#endif
         Weights *draft_weights = nullptr;
         std::vector<int> taps;
         if (!o.draft.empty()) {
@@ -165,14 +159,32 @@ struct Session::State {
         if (!devices.gpu && o.resident > 0)
             throw std::runtime_error("--gpu-experts requires a visible GPU");
         const bool use_kv_ssd = !o.kv_ssd_dir.empty() && model.architecture.graph == BlockGraph::HyperConnection;
-#ifdef SLAVE_HAS_CUDA
+#if defined(SLAVE_HAS_CUDA) || defined(SLAVE_HAS_METAL)
         bool compact_q4 = false;
         if (devices.gpu && mixed && model.architecture.graph == BlockGraph::HyperConnection && o.context > 512) {
             size_t available = 0, total = 0;
             ggml_backend_dev_memory(ggml_backend_get_device(devices.fast()), &available, &total);
+#ifdef SLAVE_HAS_CUDA
             compact_q4 = total > 0 && total <= (size_t(10) << 30);
+#else
+            compact_q4 = total > 0 && total <= (size_t(16) << 30);
+#endif
         }
         grow_q4_context = !use_kv_ssd && compact_q4 && !drafter && !o.cpu_kv && !cb.place && !cb.host_kv && !cb.keep;
+#endif
+#ifdef SLAVE_HAS_METAL
+        if (devices.gpu && mixed && model.dimensions.used) {
+            int work_rows = std::min(std::max(o.prefill_rows, std::max(width + 1, 16)), o.context);
+            if (grow_q4_context) work_rows = std::min(work_rows, 128);
+            expert_workspace_rows = work_rows;
+            if (grow_q4_context || (use_kv_ssd && compact_q4)) trim_experts_above = 256;
+            split = make_metal_experts(model, devices.fast(), o.resident,
+                                       o.expert_threads ? o.expert_threads : o.threads, work_rows,
+                                       cb.place != nullptr, o.pin_layers, o.prefetch,
+                                       o.cpu_expert_cap < 0 ? 0 : o.cpu_expert_cap);
+        }
+#endif
+#ifdef SLAVE_HAS_CUDA
         if (devices.gpu && mixed && model.dimensions.used) {
             int count = model.dimensions.experts;
             int cap = o.resident >= 0 ? o.resident : std::min(count, 16);
@@ -183,7 +195,8 @@ struct Session::State {
             split = make_experts(model,
                                  model.dimensions.target_blocks(),
                                  model.dimensions.used, cap, o.expert_threads ? o.expert_threads : o.threads,
-                                 work_rows, o.pin_layers, o.prefetch, o.cpu_expert_cap);
+                                 work_rows, o.pin_layers, o.prefetch,
+                                 o.cpu_expert_cap < 0 ? 8 : o.cpu_expert_cap);
         }
         model.warm_host_ple();
 #endif
@@ -332,6 +345,18 @@ slave_result Session::State::append(const std::string &text, int limit) {
         throw std::runtime_error("Prompt and requested output exceed --ctx");
     faulted = true;
     const auto start = Clock::now();
+#ifdef SLAVE_HAS_METAL
+    int resume_metal_slots = 0;
+    if (grow_q4_context && split) {
+        const int new_rows = int(history.size() + tokens.size()) - position;
+        if (new_rows >= 512) {
+            ggml_backend_synchronize(devices.fast());
+            target->release_plans();
+            if (draft) draft->release_plans();
+            resume_metal_slots = split->pause_for_prefill(48);
+        }
+    }
+#endif
 #ifdef SLAVE_HAS_CUDA
     constexpr int kDualPrefillThreshold = 256;
     const int total_new_rows = int(history.size() + tokens.size()) - position;
@@ -441,6 +466,14 @@ slave_result Session::State::append(const std::string &text, int limit) {
         target->release_prefill_plans();
         if (draft) draft->release_prefill_plans();
     }
+#ifdef SLAVE_HAS_METAL
+    if (resume_metal_slots) {
+        ggml_backend_synchronize(devices.fast());
+        target->release_plans();
+        if (draft) draft->release_plans();
+        split->resume_after_prefill(resume_metal_slots, devices.fast());
+    }
+#endif
 #ifdef SLAVE_HAS_CUDA
     if (resume_draft_slots) {
         ggml_backend_synchronize(devices.fast());
@@ -465,6 +498,13 @@ slave_result Session::State::append(const std::string &text, int limit) {
     const bool score = devices.gpu && draft && !mtp && !cb.keep;
     const bool adapt = score && !cb.place;
     const bool fixed = split && score && model.architecture.accepts_feature_draft();
+#ifdef SLAVE_HAS_METAL
+    const Tensor *mtp_norm = mtp ? (drafter ? *drafter : model).find(
+                                       Weights::layer_name(draft->shape.first_layer, "hc_attn_norm.weight"))
+                                 : nullptr;
+    const bool metal_mtp_chain = mtp && draft->shape.hc > 1 && !draft->memory.host_buffer &&
+                                 mtp_norm && mtp_norm->buffer && !ggml_backend_buffer_is_host(mtp_norm->buffer);
+#endif
     constexpr float min_confidence = 0.15f;
     while (active && int(history.size()) < prompt + limit) {
         const auto round_start = Clock::now();
@@ -524,8 +564,7 @@ slave_result Session::State::append(const std::string &text, int limit) {
             std::copy_n(picks.begin(), draft_width, block.begin() + 1);
             picks.erase(picks.begin(), picks.begin() + draft_width);
 #ifdef SLAVE_HAS_METAL
-        } else if (mtp && draft->shape.hc > 1 && model.resident_backbone && !split &&
-                   !draft->memory.host_buffer && k > 1 && k < 8) {
+        } else if (metal_mtp_chain && k > 1 && k < 8) {
             // PLE row hashes need the proposed IDs on the host, once per round.
             target->advise_ple(position, std::span<const int>(&anchor, 1));
             block.resize(k, anchor);

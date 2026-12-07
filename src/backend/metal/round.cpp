@@ -100,7 +100,9 @@ ggml_tensor *metal_hc_activate(ggml_context *c, ggml_tensor *both, int rank, int
         *inject = ggml_view_2d(c, t, hc, rows, hc * sizeof(float), size_t(rank) * rows * sizeof(float));
     return t;
 }
-ggml_tensor *metal_ple_iq4(ggml_context *c, ggml_tensor *packed) {
+ggml_tensor *metal_ple_iq4(ggml_context *c, ggml_tensor *packed, ggml_tensor *dependency) {
+    if (dependency)
+        return op(c, SM_PLE_IQ4, GGML_TYPE_F32, packed->ne[0], packed->ne[1], 1, {packed, dependency});
     return op(c, SM_PLE_IQ4, GGML_TYPE_F32, packed->ne[0], packed->ne[1], 1, {packed});
 }
 ggml_tensor *metal_ple_conv(ggml_context *c, ggml_tensor *normed, ggml_tensor *state, ggml_tensor *snapshot,
@@ -214,6 +216,24 @@ ggml_tensor *metal_gate_up(ggml_context *c, ggml_tensor *gate, ggml_tensor *up, 
     return live ? op(c, SM_GATE_UP, GGML_TYPE_F32, gate->ne[1], ids->ne[0], ids->ne[1], args)
                 : op(c, SM_GATE_UP, GGML_TYPE_F32, gate->ne[1], ids->ne[0], ids->ne[1], {x, ids, gate, up});
 }
+ggml_tensor *metal_gate_up_inplace(ggml_context *c, ggml_tensor *mid, ggml_tensor *gate, ggml_tensor *up,
+                                   ggml_tensor *x, ggml_tensor *ids, ggml_tensor *jobs, ggml_tensor *dep) {
+    if (!mid || !jobs || gate->type != up->type || !ggml_are_same_shape(gate, up) || !ggml_is_contiguous(gate) ||
+        !ggml_is_contiguous(up) || !ggml_is_contiguous(x) || x->ne[0] % 256)
+        return nullptr;
+    auto *t = ggml_custom_inplace(c, mid, nullptr, 0, require_metal, 1, nullptr);
+    t->src[0] = x;
+    t->src[1] = ids;
+    t->src[2] = gate;
+    t->src[3] = up;
+    t->src[4] = jobs;
+    t->src[5] = mid;
+    t->src[6] = dep;
+    t->op_params[6] = SM_GATE_UP;
+    t->op_params[7] = 2;
+    t->op_params[14] = SLAVE_METAL_TAG;
+    return t;
+}
 ggml_tensor *metal_down_exps(ggml_context *c, ggml_tensor *down, ggml_tensor *mid, ggml_tensor *ids_or_jobs,
                              bool dedup) {
     if (!ids_or_jobs || !ggml_is_contiguous(down) || !ggml_is_contiguous(mid) || mid->ne[0] % 256 != 0 ||
@@ -235,6 +255,21 @@ ggml_tensor *metal_down_exps(ggml_context *c, ggml_tensor *down, ggml_tensor *mi
         ids_or_jobs = ggml_cont(c, ids_or_jobs);
     auto *t = op(c, SM_DOWN_EXPS, GGML_TYPE_F32, down->ne[1], mid->ne[1], mid->ne[2], {mid, down, ids_or_jobs});
     t->op_params[7] = dedup ? 2 : 0;
+    return t;
+}
+ggml_tensor *metal_down_exps_inplace(ggml_context *c, ggml_tensor *out, ggml_tensor *down, ggml_tensor *mid,
+                                     ggml_tensor *jobs) {
+    if (!out || !jobs || !ggml_is_contiguous(down) || !ggml_is_contiguous(mid) || mid->ne[0] % 256 != 0 ||
+        mid->ne[1] != 8 || mid->ne[2] != 4)
+        return nullptr;
+    auto *t = ggml_custom_inplace(c, out, nullptr, 0, require_metal, 1, nullptr);
+    t->src[0] = mid;
+    t->src[1] = down;
+    t->src[2] = jobs;
+    t->src[3] = out;
+    t->op_params[6] = SM_DOWN_EXPS;
+    t->op_params[7] = 2;
+    t->op_params[14] = SLAVE_METAL_TAG;
     return t;
 }
 ggml_tensor *metal_live_ids(ggml_context *c, ggml_tensor *ids, ggml_tensor *live) {

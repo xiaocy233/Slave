@@ -35,7 +35,8 @@ static id<MTLComputePipelineState> pipeline(id<MTLDevice> device, int op) {
 static void encode_expert(ggml_metal_encoder_t, const ggml_tensor *, const ggml_metal_buffer_id *);
 extern "C" void slave_metal_encode(ggml_metal_encoder_t encoder, const ggml_tensor *t,
                                    const ggml_metal_buffer_id *b) {
-    if (t->op_params[6] == SM_EXPERT_BEGIN || t->op_params[6] == SM_EXPERT_END) {
+    if (t->op_params[6] == SM_EXPERT_BEGIN || t->op_params[6] == SM_EXPERT_READY ||
+        t->op_params[6] == SM_EXPERT_DONE || t->op_params[6] == SM_EXPERT_END) {
         if (!sm_record_expert(t, b))
             encode_expert(encoder, t, b);
         return;
@@ -270,89 +271,195 @@ extern "C" void slave_metal_encode(ggml_metal_encoder_t encoder, const ggml_tens
 }
 
 #include "expert_jobs.h"
+#include <atomic>
 #include <cstring>
+#include <thread>
 extern "C" void slave_metal_event(ggml_metal_encoder_t, id<MTLSharedEvent>, uint64_t, bool);
 struct ExpertStorage {
-    id<MTLBuffer> buffer;
-    MTLSharedEventListener *listener;
-    dispatch_queue_t queue;
+    static constexpr size_t ring_cap = 256;
+    id<MTLDevice> device = nil;
+    id<MTLBuffer> buffer = nil;
+    id<MTLSharedEvent> pub_event = nil;
+    id<MTLSharedEvent> ready_event = nil;
+    id<MTLSharedEvent> done_event = nil;
+    size_t slot_bytes = 0;
+    uint32_t num_slots = 4;
+    uint64_t next_seq = 0;
+    uint64_t consume_seq = 0;
+    alignas(64) std::atomic<uint64_t> enqueued_seq{0};
+    sm_dispatched_job ring[ring_cap]{};
+    uint64_t layer_seq[128]{};
+    size_t layer_offs[128]{};
 };
+static void configure_storage_slots(ExpertStorage *s, size_t total_bytes) {
+    // Use 4 ring slots normally, or 2 ring slots for large prefill workspaces.
+    s->num_slots = total_bytes > (size_t(32) << 20) ? 2 : 4;
+    s->slot_bytes = (total_bytes / s->num_slots) & ~size_t(255);
+}
 extern "C" void *sm_storage_create(size_t bytes) {
     @autoreleasepool {
         auto *s = new ExpertStorage{};
-        id<MTLDevice> device = MTLCreateSystemDefaultDevice();
-        s->buffer = [device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
-        [device release];
-        s->queue = dispatch_queue_create("slave.experts", DISPATCH_QUEUE_SERIAL);
-        s->listener = [[MTLSharedEventListener alloc] initWithDispatchQueue:s->queue];
-        if (!s->listener || !s->buffer) {
+        s->device = MTLCreateSystemDefaultDevice();
+        if (!s->device) {
+            delete s;
+            return nullptr;
+        }
+        s->buffer = [s->device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+        s->pub_event = [s->device newSharedEvent];
+        s->ready_event = [s->device newSharedEvent];
+        s->done_event = [s->device newSharedEvent];
+        if (!s->buffer || !s->pub_event || !s->ready_event || !s->done_event) {
             sm_storage_free(s);
             return nullptr;
         }
+        configure_storage_slots(s, bytes);
         return s;
+    }
+}
+extern "C" bool sm_storage_resize(void *ptr, size_t bytes) {
+    @autoreleasepool {
+        auto *s = static_cast<ExpertStorage *>(ptr);
+        if (!s || !s->device) return false;
+        id<MTLBuffer> next = [s->device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+        if (!next) return false;
+        [s->buffer release];
+        s->buffer = next;
+        configure_storage_slots(s, bytes);
+        return true;
     }
 }
 extern "C" void sm_storage_free(void *ptr) {
     auto *s = static_cast<ExpertStorage *>(ptr);
     if (s) {
+        [s->done_event release];
+        [s->ready_event release];
+        [s->pub_event release];
         [s->buffer release];
-        [s->listener release];
-        dispatch_release(s->queue);
+        [s->device release];
         delete s;
     }
 }
-extern "C" void sm_storage_drain(void *ptr) {
-    if (auto *s = static_cast<ExpertStorage *>(ptr))
-        dispatch_sync(s->queue, ^{
-                      });
+extern "C" bool sm_storage_next_job(void *ptr, sm_dispatched_job *out, const volatile bool *active) {
+    auto *s = static_cast<ExpertStorage *>(ptr);
+    const uint64_t want = s->consume_seq + 1;
+    unsigned spins = 0;
+    while (*active || s->enqueued_seq.load(std::memory_order_acquire) >= want) {
+        if (s->enqueued_seq.load(std::memory_order_acquire) >= want && s->pub_event.signaledValue >= want) {
+            *out = s->ring[want & (ExpertStorage::ring_cap - 1)];
+            s->consume_seq = want;
+            return true;
+        }
+        if (++spins < 6000000) {
+#if defined(__aarch64__) || defined(_M_ARM64)
+            for (int p = 0; p < 8; ++p)
+                asm volatile("yield" ::: "memory");
+#endif
+        } else if ((spins & 1023) == 0 && s->enqueued_seq.load(std::memory_order_acquire) >= want) {
+            @autoreleasepool {
+                [s->pub_event waitUntilSignaledValue:want timeoutMS:1];
+            }
+        } else {
+            std::this_thread::yield();
+        }
+    }
+    return false;
 }
-extern "C" void *sm_event_create() {
-    id<MTLDevice> device = MTLCreateSystemDefaultDevice();
-    auto event = [device newSharedEvent];
-    [device release];
-    return event;
+extern "C" void sm_storage_signal_ready(void *ptr, uint64_t seq) {
+    auto *s = static_cast<ExpertStorage *>(ptr);
+    s->ready_event.signaledValue = seq;
 }
-extern "C" void sm_event_free(void *event) { [(id<MTLSharedEvent>)event release]; }
+extern "C" void sm_storage_signal_done(void *ptr, uint64_t seq) {
+    auto *s = static_cast<ExpertStorage *>(ptr);
+    s->done_event.signaledValue = seq;
+}
 
 static void encode_expert(ggml_metal_encoder_t encoder, const ggml_tensor *t, const ggml_metal_buffer_id *b) {
     sm_expert_job *job;
     memcpy(&job, t->op_params + 10, sizeof(job));
     auto *s = static_cast<ExpertStorage *>(job->storage);
-    auto event = (id<MTLSharedEvent>)job->event;
-    uint64_t ready = 2 * job->epoch - 1;
-    const bool begin = t->op_params[6] == SM_EXPERT_BEGIN;
-    const uint32_t width = t->op_params[7], top = t->op_params[8], rows = t->ne[1];
-    const int live = MIN((int)rows, job->live);
-    if (!begin)
-        slave_metal_event(encoder, event, ready + 1, false);
+    const int op = t->op_params[6];
+    const int idx = job->index & 127;
+
+    if (op == SM_EXPERT_READY) {
+        slave_metal_event(encoder, s->ready_event, s->layer_seq[idx], false);
+        return;
+    }
+    if (op == SM_EXPERT_DONE) {
+        slave_metal_event(encoder, s->done_event, s->layer_seq[idx], false);
+        return;
+    }
+
+    const uint32_t width = uint32_t(t->op_params[7]), top = uint32_t(t->op_params[8]);
+    if (op == SM_EXPERT_BEGIN) {
+        const uint32_t rows = uint32_t(t->src[0]->ne[1]);
+        const int live = MIN(int(rows), job->live);
+        const uint64_t seq = ++s->next_seq;
+        const size_t work_offs = size_t(seq % s->num_slots) * s->slot_bytes;
+        s->layer_seq[idx] = seq;
+        s->layer_offs[idx] = work_offs;
+
+        int pred_mode = 0;
+        uint32_t pstride = 0;
+        if (t->src[3]) {
+            pred_mode = t->src[3]->type == GGML_TYPE_F32 ? 1 : 2;
+            pstride = uint32_t(t->src[3]->nb[1] / 4);
+        }
+
+        id<MTLComputeCommandEncoder> enc = (id<MTLComputeCommandEncoder>)slave_metal_native_encoder(encoder);
+        [enc setComputePipelineState:pipeline(enc.device, SM_EXPERT_BEGIN)];
+        [enc setBuffer:s->buffer offset:work_offs atIndex:0];
+        [enc setBuffer:(id<MTLBuffer>)b[1].metal offset:b[1].offs atIndex:1];
+        [enc setBuffer:(id<MTLBuffer>)b[2].metal offset:b[2].offs atIndex:2];
+        [enc setBuffer:(id<MTLBuffer>)b[3].metal offset:b[3].offs atIndex:3];
+        auto pbuf = b[4].metal ? b[4] : b[1];
+        [enc setBuffer:(id<MTLBuffer>)pbuf.metal offset:pbuf.offs atIndex:4];
+        const bool skip_x = (t->op_params[9] & 1) != 0;
+        uint32_t args[] = {width, top, rows, uint32_t(live),
+                           uint32_t(t->src[0]->nb[1] / 4), uint32_t(t->src[1]->nb[1] / 4),
+                           uint32_t(t->src[2]->nb[1] / 4), pstride, uint32_t(pred_mode),
+                           uint32_t(skip_x)};
+        [enc setBytes:args length:sizeof(args) atIndex:5];
+        [enc dispatchThreadgroups:MTLSizeMake(skip_x ? 1 : (width + 255) / 256, rows, 1)
+            threadsPerThreadgroup:MTLSizeMake(skip_x ? 32 : 256, 1, 1)];
+
+        auto *routed_ptr = reinterpret_cast<int *>(static_cast<char *>(((id<MTLBuffer>)b[0].metal).contents) + b[0].offs);
+        auto *work_ptr = reinterpret_cast<float *>(static_cast<char *>(s->buffer.contents) + work_offs);
+        s->ring[seq & (ExpertStorage::ring_cap - 1)] = {job->layer, routed_ptr, work_ptr, int(rows), live,
+                                                        pred_mode, t->op_params[9], seq};
+        s->enqueued_seq.store(seq, std::memory_order_release);
+        slave_metal_event(encoder, s->pub_event, seq, true);
+        return;
+    }
+
+    // SM_EXPERT_END
+    const uint64_t seq = s->layer_seq[idx];
+    const size_t work_offs = s->layer_offs[idx];
+    const uint32_t rows = uint32_t(t->ne[1]);
+    const int live = MIN(int(rows), job->live);
+    const bool has_res = (t->op_params[9] & 1) != 0;
+    const bool wait_done = (t->op_params[9] & 2) != 0;
+    const ggml_tensor *s_down_t = t->src[has_res ? 3 : 1];
+    const ggml_tensor *s_gate_t = t->src[has_res ? 4 : 2];
+    const bool has_gate = s_gate_t != nullptr;
+
+    if (wait_done)
+        slave_metal_event(encoder, s->done_event, seq, false);
     id<MTLComputeCommandEncoder> enc = (id<MTLComputeCommandEncoder>)slave_metal_native_encoder(encoder);
-    [enc setComputePipelineState:pipeline(enc.device, t->op_params[6])];
-    unsigned int a[] = {width,
-                        top,
-                        rows,
-                        (uint32_t)live,
-                        (uint32_t)(t->src[begin ? 0 : 1]->nb[1] / 4),
-                        begin ? (uint32_t)(t->src[1]->nb[1] / 4) : 0,
-                        begin ? (uint32_t)(t->src[2]->nb[1] / 4) : 0,
-                        (uint32_t)(!begin && t->src[2] != nullptr)};
-    int count = begin ? 5 : 4;
-    for (int i = 0; i < count; ++i) {
-        auto id = b[i];
-        if (!id.metal)
-            id = b[0]; // unused 'down' binding when all routed jobs are on CPU
-        [enc setBuffer:(__typeof__(s->buffer))id.metal offset:id.offs atIndex:i];
-    }
-    [enc setBuffer:s->buffer offset:0 atIndex:count];
-    [enc setBytes:a length:sizeof(a) atIndex:count + 1];
-    [enc dispatchThreads:MTLSizeMake(begin ? MAX(top, width) : width, rows, 1)
-        threadsPerThreadgroup:MTLSizeMake(MIN(width, 256), 1, 1)];
-    if (begin) {
-        [event notifyListener:s->listener
-                      atValue:ready
-                        block:^(id<MTLSharedEvent> signaled, uint64_t value) {
-                          job->compute(job->context, (float *)s->buffer.contents, rows, live);
-                          signaled.signaledValue = ready + 1;
-                        }];
-        slave_metal_event(encoder, event, ready, true);
-    }
+    [enc setComputePipelineState:pipeline(enc.device, SM_EXPERT_END)];
+    auto rbuf = b[has_res ? 3 : 1];
+    auto dbuf = has_res ? b[2] : b[0];
+    auto sbuf = b[has_res ? 4 : 2];
+    auto gbuf = has_gate ? b[has_res ? 5 : 3] : b[0];
+    [enc setBuffer:(id<MTLBuffer>)b[0].metal offset:b[0].offs atIndex:0];
+    [enc setBuffer:(id<MTLBuffer>)rbuf.metal offset:rbuf.offs atIndex:1];
+    [enc setBuffer:(id<MTLBuffer>)dbuf.metal offset:dbuf.offs atIndex:2];
+    [enc setBuffer:(id<MTLBuffer>)sbuf.metal offset:sbuf.offs atIndex:3];
+    [enc setBuffer:(id<MTLBuffer>)gbuf.metal offset:gbuf.offs atIndex:4];
+    [enc setBuffer:s->buffer offset:work_offs atIndex:5];
+    uint32_t args[] = {width, top, rows, uint32_t(live),
+                       uint32_t(s_down_t->nb[1] / 4), has_gate ? uint32_t(s_gate_t->nb[1] / 4) : 0u,
+                       uint32_t(has_res), uint32_t(has_gate)};
+    [enc setBytes:args length:sizeof(args) atIndex:6];
+    [enc dispatchThreadgroups:MTLSizeMake((width + 255) / 256, rows, 1)
+        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 }

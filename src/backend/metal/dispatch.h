@@ -30,7 +30,9 @@ enum slave_metal_op {
     SM_HC_Q8_MIX,
     SM_EXPERT_HC_COMBINE,
     SM_GATE_UP,
-    SM_DOWN_EXPS
+    SM_DOWN_EXPS,
+    SM_EXPERT_READY,
+    SM_EXPERT_DONE
 };
 #define SLAVE_METAL_TAG 0x534d544c
 static inline bool slave_metal_handles(const struct ggml_tensor *t) {

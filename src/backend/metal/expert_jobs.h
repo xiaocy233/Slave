@@ -1,20 +1,32 @@
 #pragma once
 #include <stdint.h>
 #include <stddef.h>
+#include <stdbool.h>
 #ifdef __cplusplus
 extern "C" {
 #endif
 struct sm_expert_job {
-    void *context, *storage, *event;
-    uint64_t epoch;
+    void *layer;
+    void *storage;
+    int index;
     int live;
-    void (*compute)(void *context, float *buffer, int rows, int live);
+};
+struct sm_dispatched_job {
+    void *layer;
+    int *routed_out;
+    float *work_buf;
+    int rows;
+    int live;
+    int pred_mode;
+    int flags;
+    uint64_t seq;
 };
 void *sm_storage_create(size_t bytes);
-void sm_storage_free(void *);
-void sm_storage_drain(void *);
-void *sm_event_create(void);
-void sm_event_free(void *);
+bool sm_storage_resize(void *storage, size_t bytes);
+void sm_storage_free(void *storage);
+bool sm_storage_next_job(void *storage, struct sm_dispatched_job *out, const volatile bool *active);
+void sm_storage_signal_ready(void *storage, uint64_t seq);
+void sm_storage_signal_done(void *storage, uint64_t seq);
 #ifdef __cplusplus
 }
 #endif

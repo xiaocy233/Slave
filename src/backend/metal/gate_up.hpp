@@ -19,7 +19,7 @@ static void slave_gate_up(ggml_metal_library_t lib, ggml_metal_encoder_t enc, co
         uint32_t args[] = {uint32_t(t->src[0]->ne[0]), uint32_t(t->ne[0]), uint32_t(t->ne[1]), dedup ? 2u : 0u};
         ggml_metal_encoder_set_bytes(enc, args, sizeof(args), 4);
         if (dedup)
-            ggml_metal_encoder_dispatch_threadgroups(enc, (t->ne[0] + 3) / 4, 32, 1, 128, 1, 1);
+            ggml_metal_encoder_dispatch_threadgroups(enc, (t->ne[0] + 3) / 4, t->src[2]->ne[1], 1, 128, 1, 1);
         else
             ggml_metal_encoder_dispatch_threadgroups(enc, (t->ne[0] + 3) / 4, t->ne[1], t->ne[2], 128, 1, 1);
         return;
@@ -37,7 +37,7 @@ static void slave_gate_up(ggml_metal_library_t lib, ggml_metal_encoder_t enc, co
     uint32_t args[] = {uint32_t(t->src[0]->ne[0]), uint32_t(t->ne[0]), uint32_t(t->ne[1]), mode};
     ggml_metal_encoder_set_bytes(enc, args, sizeof(args), 6);
     if (dedup)
-        ggml_metal_encoder_dispatch_threadgroups(enc, (t->ne[0] + 3) / 4, 32, 1, 128, 1, 1);
+        ggml_metal_encoder_dispatch_threadgroups(enc, (t->ne[0] + 3) / 4, t->src[4]->ne[1], 1, 128, 1, 1);
     else
         ggml_metal_encoder_dispatch_threadgroups(enc, (t->ne[0] + 3) / 4, t->ne[1], t->ne[2], 128, 1, 1);
 }

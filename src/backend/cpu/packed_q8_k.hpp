@@ -34,6 +34,9 @@ SOFTWARE.
 
 #if defined(__AVX2__) || defined(_M_AVX2)
 #include <immintrin.h>
+#elif defined(__ARM_NEON)
+#include <arm_neon.h>
+#include <cfenv>
 #endif
 
 namespace slave::native {
@@ -106,6 +109,66 @@ inline void quantize_q8_k_exact(const float *input, void *output, int64_t count)
             b.bsums[j / 16 + 1] = int16_t(_mm_cvtsi128_si32(_mm256_extracti128_si256(sums16, 1)) - 2048);
         }
         b.d = 1 / inv;
+    }
+#elif defined(__ARM_NEON)
+    if (std::fegetround() != FE_TONEAREST || count % QK_K) {
+        reference(input, output, count);
+        return;
+    }
+    auto *blocks = static_cast<block_q8_K *>(output);
+    for (int64_t i = 0; i < count / QK_K; ++i, input += QK_K) {
+        auto &b = blocks[i];
+        float32x4_t max0 = vdupq_n_f32(0.f), max1 = vdupq_n_f32(0.f);
+        uint32x4_t nan0 = vdupq_n_u32(0), nan1 = vdupq_n_u32(0);
+        for (int j = 0; j < QK_K; j += 8) {
+            float32x4_t v0 = vld1q_f32(input + j);
+            float32x4_t v1 = vld1q_f32(input + j + 4);
+            nan0 = vorrq_u32(nan0, vmvnq_u32(vceqq_f32(v0, v0)));
+            nan1 = vorrq_u32(nan1, vmvnq_u32(vceqq_f32(v1, v1)));
+            max0 = vmaxq_f32(max0, vabsq_f32(v0));
+            max1 = vmaxq_f32(max1, vabsq_f32(v1));
+        }
+        const float peak = vmaxvq_f32(vmaxq_f32(max0, max1));
+        uint32_t bits;
+        std::memcpy(&bits, &peak, sizeof(bits));
+        if (vmaxvq_u32(vorrq_u32(nan0, nan1)) || bits >= 0x7f800000u || (bits && bits < 0x04000000u)) {
+            reference(input, &b, QK_K);
+            continue;
+        }
+        if (peak == 0.f) {
+            b.d = 0.f;
+            std::memset(b.qs, 0, sizeof(b.qs));
+            std::memset(b.bsums, 0, sizeof(b.bsums));
+            continue;
+        }
+        float signed_peak = 0.f;
+        const float32x4_t target = vdupq_n_f32(peak);
+        for (int j = 0; j < QK_K; j += 4) {
+            const uint32x4_t eq = vceqq_f32(vabsq_f32(vld1q_f32(input + j)), target);
+            if (vmaxvq_u32(eq)) {
+                for (int l = 0; l < 4; ++l) {
+                    if (std::fabs(input[j + l]) == peak) {
+                        signed_peak = input[j + l];
+                        break;
+                    }
+                }
+                break;
+            }
+        }
+        const float inv = -127.f / signed_peak;
+        const float32x4_t scale = vdupq_n_f32(inv);
+        for (int j = 0; j < QK_K; j += 16) {
+            int32x4_t q0 = vcvtnq_s32_f32(vmulq_f32(vld1q_f32(input + j +  0), scale));
+            int32x4_t q1 = vcvtnq_s32_f32(vmulq_f32(vld1q_f32(input + j +  4), scale));
+            int32x4_t q2 = vcvtnq_s32_f32(vmulq_f32(vld1q_f32(input + j +  8), scale));
+            int32x4_t q3 = vcvtnq_s32_f32(vmulq_f32(vld1q_f32(input + j + 12), scale));
+            int16x8_t p0 = vcombine_s16(vqmovn_s32(q0), vqmovn_s32(q1));
+            int16x8_t p1 = vcombine_s16(vqmovn_s32(q2), vqmovn_s32(q3));
+            int8x16_t q8 = vcombine_s8(vqmovn_s16(p0), vqmovn_s16(p1));
+            vst1q_s8(b.qs + j, q8);
+            b.bsums[j / 16] = vaddlvq_s8(q8);
+        }
+        b.d = 1.f / inv;
     }
 #else
     reference(input, output, count);

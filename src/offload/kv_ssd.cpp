@@ -1190,6 +1190,7 @@ struct QsaSsdStore::Impl {
                 ++promoted_cnt;
             }
         }
+#endif
 
         // Batch-prefetch all cold SSD pages selected across an entire tiled prefill chunk in one QD128 NVMe sweep.
         void prefetch_chunk_ssd(const Tensor *all_sel, const Tensor *all_pos) {
@@ -1271,6 +1272,7 @@ struct QsaSsdStore::Impl {
             gather_us += elapsed_us(t0);
         }
 
+#ifdef SLAVE_HAS_CUDA
         // Zero-split decode mailbox gather: overlaps with GPU attn_qkv + norm + rope!
         void gather_mailbox_host(const QsaMailboxSlot &slot) {
             const auto t0 = SteadyClock::now();
