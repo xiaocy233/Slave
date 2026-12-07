@@ -226,6 +226,10 @@ struct Session::State {
             }
         }
 #endif
+#ifdef SLAVE_HAS_METAL
+        if (devices.gpu && model.resident_backbone && model.architecture.graph == BlockGraph::HyperConnection)
+            model.minimum_graph_window = std::min(o.context, 1024);
+#endif
 #ifdef SLAVE_HAS_CUDA
         if (devices.gpu && mixed && o.pin_layers >= 0 && model.architecture.graph == BlockGraph::HyperConnection)
             model.minimum_graph_window = std::min(o.context, 512);
@@ -307,6 +311,26 @@ struct Session::State {
                    std::span<const int>(history).subspan(start, deferred_rows));
         deferred_rows = 0;
     }
+    void reset() {
+        target->finish_recording();
+        if (devices.gpu)
+            ggml_backend_synchronize(devices.fast());
+        if (kv_ssd) {
+            kv_ssd->drain();
+            kv_ssd->clear();
+        }
+        target->reset();
+        if (draft)
+            draft->reset();
+        history.clear();
+        position = 0;
+        rollback = 0;
+        deferred_rows = 0;
+        started = false;
+        faulted = false;
+        budget = {};
+        budget_window = 0;
+    }
     slave_result append(const std::string &text, int limit);
 };
 Session::Session(const GenerationOptions &o, const slave_callbacks &cb)
@@ -315,6 +339,7 @@ Session::~Session() = default;
 slave_result Session::append(const std::string &text, int max_tokens) {
     return state->append(text, max_tokens);
 }
+void Session::reset() { state->reset(); }
 slave_result Session::State::append(const std::string &text, int limit) {
     using Clock = std::chrono::steady_clock;
     if (faulted)

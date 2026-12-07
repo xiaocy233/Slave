@@ -113,8 +113,10 @@ ggml_tensor *metal_ple_conv(ggml_context *c, ggml_tensor *normed, ggml_tensor *s
     t->op_params[8] = slots;
     return t;
 }
-ggml_tensor *metal_qsa_mask(ggml_context *c, ggml_tensor *scores, ggml_tensor *positions, int window, int pool, int top) {
-    auto *t = op(c, SM_QSA_MASK, GGML_TYPE_F16, window, scores->ne[1], 1, {scores, positions});
+ggml_tensor *metal_qsa_mask(ggml_context *c, ggml_tensor *scores, ggml_tensor *positions, int window, int pool, int top,
+                            ggml_tensor *dependency) {
+    auto *t = dependency ? op(c, SM_QSA_MASK, GGML_TYPE_F16, window, scores->ne[1], 1, {scores, positions, dependency})
+                         : op(c, SM_QSA_MASK, GGML_TYPE_F16, window, scores->ne[1], 1, {scores, positions});
     t->op_params[7] = pool;
     t->op_params[8] = top;
     return t;

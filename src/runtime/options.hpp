@@ -22,6 +22,7 @@ class Session {
     Session(const GenerationOptions &, const slave_callbacks &);
     ~Session();
     slave_result append(const std::string &text, int max_tokens);
+    void reset();
 };
 slave_result generate(const GenerationOptions &options, const slave_callbacks &callbacks);
 } // namespace slave

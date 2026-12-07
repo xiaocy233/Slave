@@ -113,6 +113,13 @@ extern "C" int slave_session_append(slave_session *session, const char *text, in
         *result = session->engine.append(text, tokens);
     });
 }
+extern "C" int slave_session_reset(slave_session *session, char *error, size_t capacity) {
+    return checked(error, capacity, [&] {
+        if (!session)
+            throw std::invalid_argument("Missing session");
+        session->engine.reset();
+    });
+}
 extern "C" void slave_session_close(slave_session *session) { delete session; }
 extern "C" int slave_generate(const slave_options *p, const slave_callbacks *cb, slave_result *result,
                               char *error, size_t capacity) {

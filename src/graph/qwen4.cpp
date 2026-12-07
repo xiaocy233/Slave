@@ -977,8 +977,8 @@ Tensor *Plan::qsa(int i, Tensor *x) {
         total = total ? ggml_add(c, total, v) : ggml_cont(c, v);
     }
 #ifdef SLAVE_HAS_METAL
-    if (devices.gpu && !mem.host_buffer && groups <= 4096 && s.index_budget >= r) {
-        auto *node = metal_qsa_mask(c, total, positions, window, r, s.index_budget / r);
+    if (devices.gpu && !mem.host_buffer && groups > 0 && s.index_budget >= r) {
+        auto *node = metal_qsa_mask(c, total, positions, window, r, s.index_budget / r, index_dep);
         ggml_backend_sched_set_tensor_backend(sched, node, devices.fast());
         return node;
     }

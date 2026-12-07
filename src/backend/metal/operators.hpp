@@ -13,7 +13,8 @@ ggml_tensor *metal_hc_activate(ggml_context *, ggml_tensor *both, int rank, int 
 ggml_tensor *metal_ple_iq4(ggml_context *, ggml_tensor *packed, ggml_tensor *dependency = nullptr);
 ggml_tensor *metal_ple_conv(ggml_context *, ggml_tensor *normed, ggml_tensor *state, ggml_tensor *snapshot,
                             ggml_tensor *kernel, ggml_tensor *gated, ggml_tensor *x, int ngram, int slots);
-ggml_tensor *metal_qsa_mask(ggml_context *, ggml_tensor *scores, ggml_tensor *positions, int window, int pool, int top);
+ggml_tensor *metal_qsa_mask(ggml_context *, ggml_tensor *scores, ggml_tensor *positions, int window, int pool, int top,
+                            ggml_tensor *dependency = nullptr);
 ggml_tensor *metal_gdn128(ggml_context *c, ggml_tensor *q, ggml_tensor *k, ggml_tensor *v,
                           ggml_tensor *alpha, ggml_tensor *beta, ggml_tensor *bias, ggml_tensor *rate,
                           ggml_tensor *storage, ggml_tensor *control, int update_slots);

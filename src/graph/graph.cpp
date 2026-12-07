@@ -188,6 +188,17 @@ void Memory::copy_to(Memory &dst, int live_positions) const {
     dst.read_half = read_half;
 #endif
 }
+void Memory::reset() {
+    if (fast_buffer)
+        ggml_backend_buffer_clear(fast_buffer.get(), 0);
+    if (host_buffer)
+        ggml_backend_buffer_clear(host_buffer.get(), 0);
+    std::fill(token_history.begin(), token_history.end(), 0);
+#if defined(SLAVE_HAS_CUDA) || defined(SLAVE_HAS_METAL)
+    update_rows = 0;
+    read_half = 0;
+#endif
+}
 static int graph_capacity(const Shape &shape, const DraftContext *draft, Pass pass, int rows) {
     const int draft_steps = draft && draft->shape.first_layer ? rows - 1 : 1;
     const int64_t layers = int64_t(shape.layers) * (pass == Pass::MtpChain ? rows : 1) +
@@ -1482,6 +1493,14 @@ void Runner::release_prefill_plans() {
         return pass == Pass::Prefill || (pass == Pass::MtpSeed && entry.first.second > 8) ||
                pass == Pass::WarmPrefill;
     });
+}
+void Runner::reset() {
+    finish_recording();
+    if (devices.gpu) ggml_backend_synchronize(devices.fast());
+    release_prefill_plans();
+    if (bucket > std::max(1024, target.minimum_graph_window))
+        release_plans();
+    memory.reset();
 }
 void Runner::commit_mtp(Runner &draft, int accepted_rows) {
     auto *states = memory.final_hidden;

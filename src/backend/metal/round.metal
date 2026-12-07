@@ -428,33 +428,119 @@ kernel void sm_ple_conv(device float *out, device const float *normed, device fl
     }
 }
 
+inline ulong sm_qsa_key(float value, uint group) {
+    uint bits = value > 0.0f ? as_type<uint>(value) : 0u;
+    return (ulong(bits) << 32) | ulong(0xffffffffu - group);
+}
+
 kernel void sm_qsa_mask(device half *out, device const float *scores, device const int *positions,
                         constant uint *a, uint row [[threadgroup_position_in_grid]],
                         uint tid [[thread_index_in_threadgroup]]) {
     uint window = a[0], stride = a[2], pool = a[3], top = a[4];
     int visible = positions[row] + 1;
-    int complete = visible / int(pool);
+    int complete = visible > 0 ? visible / int(pool) : 0;
     device half *dst = out + size_t(row) * window;
     if (complete <= int(top)) {
-        for (uint i = tid; i < window; i += 256)
-            dst[i] = int(i) < visible ? half(0) : -half(INFINITY);
+        if ((window & 3u) == 0u) {
+            device ushort4 *dst4 = (device ushort4 *)dst;
+            uint n4 = window >> 2;
+            for (uint g = tid; g < n4; g += 256) {
+                int col = int(g << 2);
+                if (col >= visible) {
+                    dst4[g] = ushort4(0xfc00u);
+                } else if (col + 4 <= visible) {
+                    dst4[g] = ushort4(0u);
+                } else {
+                    dst4[g] = ushort4(col < visible ? 0u : 0xfc00u,
+                                      col + 1 < visible ? 0u : 0xfc00u,
+                                      col + 2 < visible ? 0u : 0xfc00u,
+                                      col + 3 < visible ? 0u : 0xfc00u);
+                }
+            }
+        } else {
+            for (uint i = tid; i < window; i += 256)
+                dst[i] = int(i) < visible ? half(0) : -half(INFINITY);
+        }
         return;
     }
-    threadgroup uchar keep[4096];
+
+    threadgroup atomic_uint hist[256];
+    threadgroup atomic_uint s_pos_total;
+    threadgroup ulong s_cutoff;
     device const float *probs = scores + size_t(row) * stride;
-    for (int b = int(tid); b < complete; b += 256) {
-        float v = probs[b];
-        int better = 0;
-        for (int j = 0; j < complete; ++j) {
-            float u = probs[j];
-            better += (u > v) || (u == v && j < b);
-        }
-        keep[b] = better < int(top);
-    }
+
+    if (tid == 0)
+        atomic_store_explicit(&s_pos_total, 0u, memory_order_relaxed);
     threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint local_pos = 0;
+    for (int id = int(tid); id < complete; id += 256)
+        local_pos += uint(probs[id] > 0.0f);
+    if (local_pos)
+        atomic_fetch_add_explicit(&s_pos_total, local_pos, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    bool positive_only = atomic_load_explicit(&s_pos_total, memory_order_relaxed) >= top;
+    ulong prefix_val = 0ul, prefix_mask = 0ul;
+    int rank = int(top) - 1;
+
+    for (int b = 7; b >= 0; --b) {
+        uint shift = uint(b * 8);
+        atomic_store_explicit(&hist[tid], 0u, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (int id = int(tid); id < complete; id += 256) {
+            float sc = probs[id];
+            if (positive_only && !(sc > 0.0f))
+                continue;
+            ulong k = sm_qsa_key(sc, uint(id));
+            if ((k & prefix_mask) == prefix_val)
+                atomic_fetch_add_explicit(&hist[uint((k >> shift) & 0xfful)], 1u, memory_order_relaxed);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (tid == 0) {
+            uint chosen = 0;
+            for (int bin = 255; bin >= 0; --bin) {
+                int c = int(atomic_load_explicit(&hist[bin], memory_order_relaxed));
+                if (rank < c) {
+                    chosen = uint(bin);
+                    break;
+                }
+                rank -= c;
+            }
+            s_cutoff = prefix_val | (ulong(chosen) << shift);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        prefix_val = s_cutoff;
+        prefix_mask |= (0xfful << shift);
+    }
+
+    ulong cutoff = s_cutoff;
+    if (pool == 4u && (window & 3u) == 0u) {
+        device ushort4 *dst4 = (device ushort4 *)dst;
+        uint n_groups = window >> 2;
+        for (uint g = tid; g < n_groups; g += 256) {
+            int col = int(g << 2);
+            if (col >= visible) {
+                dst4[g] = ushort4(0xfc00u);
+            } else if (col + 4 <= visible) {
+                bool kept = int(g) >= complete || sm_qsa_key(probs[g], g) >= cutoff;
+                dst4[g] = ushort4(kept ? 0u : 0xfc00u);
+            } else {
+                dst4[g] = ushort4(col < visible ? 0u : 0xfc00u,
+                                  col + 1 < visible ? 0u : 0xfc00u,
+                                  col + 2 < visible ? 0u : 0xfc00u,
+                                  col + 3 < visible ? 0u : 0xfc00u);
+            }
+        }
+        return;
+    }
+
     int tail_start = complete * int(pool);
     for (uint i = tid; i < window; i += 256) {
-        bool ok = int(i) < tail_start ? bool(keep[i / pool]) : (int(i) < visible);
+        uint g = i / pool;
+        bool ok = int(i) < tail_start ? (sm_qsa_key(probs[g], g) >= cutoff) : (int(i) < visible);
         dst[i] = ok ? half(0) : -half(INFINITY);
     }
 }

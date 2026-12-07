@@ -61,6 +61,7 @@ int slave_session_open_ex(const slave_options *, const slave_runtime_options *, 
                           slave_session **, char *error, size_t error_capacity);
 int slave_session_append(slave_session *, const char *text, int32_t max_tokens, slave_result *,
                          char *error, size_t error_capacity);
+int slave_session_reset(slave_session *, char *error, size_t error_capacity);
 void slave_session_close(slave_session *);
 /* Synchronous single-sequence entry point. Returns zero on success. */
 int slave_generate(const slave_options *, const slave_callbacks *, slave_result *, char *error,

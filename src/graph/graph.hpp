@@ -40,6 +40,7 @@ struct Memory {
            int prefill_rows = prefill_chunk, bool growing = false,
            std::shared_ptr<QsaSsdStore> ssd = nullptr);
     void copy_to(Memory &, int live_positions) const;
+    void reset();
 };
 enum class Pass { Prefill, Verify, Propose, ProposeScored, Inject, MtpSeed, MtpFirst, MtpNext, DraftVerify, VerifyKnown, MtpPropose, MtpChain, WarmPrefill };
 struct DraftContext {
@@ -154,6 +155,7 @@ class Runner {
     void finish_recording();
     void release_plans();
     void release_prefill_plans();
+    void reset();
     void advise_ple(int pos, std::span<const int> tokens);
     void commit_mtp(Runner &draft, int accepted_rows);
     Runner(Devices &, Weights &, Weights &, int cap, int width, bool cpu_kv, const slave_callbacks &,
