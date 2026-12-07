@@ -31,7 +31,7 @@ bool split_experts(const GenerationOptions &o, const native::Weights &model, con
 #ifdef SLAVE_HAS_METAL
     if (!devices.gpu || !model.dimensions.used)
         return false;
-    if (o.resident >= 0 || place)
+    if (o.resident >= 0 || o.pin_layers >= 0 || place)
         return true;
     if (o.gpu_layers >= 0)
         return false;
@@ -175,13 +175,12 @@ struct Session::State {
 #ifdef SLAVE_HAS_METAL
         if (devices.gpu && mixed && model.dimensions.used) {
             int work_rows = std::min(std::max(o.prefill_rows, std::max(width + 1, 16)), o.context);
-            if (grow_q4_context) work_rows = std::min(work_rows, 128);
             expert_workspace_rows = work_rows;
             if (grow_q4_context || (use_kv_ssd && compact_q4)) trim_experts_above = 256;
             split = make_metal_experts(model, devices.fast(), o.resident,
                                        o.expert_threads ? o.expert_threads : o.threads, work_rows,
                                        cb.place != nullptr, o.pin_layers, o.prefetch,
-                                       o.cpu_expert_cap < 0 ? 0 : o.cpu_expert_cap);
+                                       o.cpu_expert_cap < 0 ? 0 : o.cpu_expert_cap, o.context);
         }
 #endif
 #ifdef SLAVE_HAS_CUDA
@@ -247,7 +246,11 @@ struct Session::State {
                                         std::max(o.prefill_rows, width + 1));
         }
         const int capacity = grow_q4_context ? std::min(o.context, 512) : o.context;
+#ifdef SLAVE_HAS_METAL
+        allocated_prefill = o.prefill_rows;
+#else
         allocated_prefill = grow_q4_context ? std::min(o.prefill_rows, 128) : o.prefill_rows;
+#endif
         target = std::make_unique<Runner>(devices, model, model, capacity, width, o.cpu_kv, cb, taps,
                                           nullptr, split.get(), mtp, allocated_prefill, grow_q4_context, kv_ssd);
         if (draft_weights)
@@ -370,21 +373,11 @@ slave_result Session::State::append(const std::string &text, int limit) {
         throw std::runtime_error("Prompt and requested output exceed --ctx");
     faulted = true;
     const auto start = Clock::now();
-#ifdef SLAVE_HAS_METAL
-    int resume_metal_slots = 0;
-    if (grow_q4_context && split) {
-        const int new_rows = int(history.size() + tokens.size()) - position;
-        if (new_rows >= 512) {
-            ggml_backend_synchronize(devices.fast());
-            target->release_plans();
-            if (draft) draft->release_plans();
-            resume_metal_slots = split->pause_for_prefill(48);
-        }
-    }
-#endif
-#ifdef SLAVE_HAS_CUDA
+#if defined(SLAVE_HAS_CUDA) || defined(SLAVE_HAS_METAL)
     constexpr int kDualPrefillThreshold = 256;
     const int total_new_rows = int(history.size() + tokens.size()) - position;
+#endif
+#ifdef SLAVE_HAS_CUDA
     int resume_draft_slots = 0;
     if ((grow_q4_context || kv_ssd) && mtp && split && model.mtp_cache) {
         if (total_new_rows >= kDualPrefillThreshold) {
@@ -404,6 +397,13 @@ slave_result Session::State::append(const std::string &text, int limit) {
     started = true;
     history.insert(history.end(), tokens.begin(), tokens.end());
     const int prompt = int(history.size());
+    target->set_prefill_window_hint(prompt);
+    if (draft)
+        draft->set_prefill_window_hint(prompt);
+    if (position < prompt) {
+        const int first_len = std::min(o.prefill_rows, prompt - position);
+        target->advise_ple(position, std::span<const int>(history).subspan(position, first_len));
+    }
     slave_result result{}, before{};
     if (split)
         split->stats(before);
@@ -423,6 +423,8 @@ slave_result Session::State::append(const std::string &text, int limit) {
         if (free_b < (768ull << 20))
             serial_prefill = 512;
     }
+#endif
+#if defined(SLAVE_HAS_CUDA) || defined(SLAVE_HAS_METAL)
     struct DualPrefillGuard {
         Experts *ex = nullptr;
         ggml_backend_t dev = nullptr;
@@ -437,6 +439,8 @@ slave_result Session::State::append(const std::string &text, int limit) {
     } dual_guard;
     if (split && devices.gpu && total_new_rows >= kDualPrefillThreshold) {
         ggml_backend_synchronize(devices.fast());
+        target->release_prefill_plans();
+        if (draft) draft->release_prefill_plans();
         split->begin_prefill(total_new_rows);
         dual_guard.ex = split.get();
         dual_guard.dev = devices.fast();
@@ -445,7 +449,7 @@ slave_result Session::State::append(const std::string &text, int limit) {
     while (position < prompt) {
         const int chunk_len = std::min(o.prefill_rows, prompt - position);
         auto chunk = std::span<const int>(history).subspan(position, chunk_len);
-#ifdef SLAVE_HAS_CUDA
+#if defined(SLAVE_HAS_CUDA) || defined(SLAVE_HAS_METAL)
         if (dual_guard.ex) {
             const int rem_after = prompt - (position + chunk_len);
             const bool seed_decode_cache =
@@ -453,9 +457,23 @@ slave_result Session::State::append(const std::string &text, int limit) {
             dual_guard.ex->begin_prefill_chunk(chunk_len, seed_decode_cache);
         }
 #endif
-        if (joined_round && !split && !kv_ssd && limit > 2 && position + int(chunk.size()) == prompt)
+        const int next_pos = position + chunk_len;
+        if (next_pos < prompt) {
+            const int next_len = std::min(o.prefill_rows, prompt - next_pos);
+            target->queue_ple_prefetch(next_pos, std::span<const int>(history).subspan(next_pos, next_len));
+        }
+        const bool last_chunk = position + int(chunk.size()) == prompt;
+        if (joined_round && !split && !kv_ssd && limit > 2 && last_chunk
+#ifdef __APPLE__
+            && int(chunk.size()) < 1024
+#endif
+        )
             target->start_recording(prompt, std::min(mtp_depth + 1, o.context - prompt), *draft);
-        const bool discard_stage = serial_prefill && int(chunk.size()) >= serial_prefill;
+        const bool discard_stage = (serial_prefill && int(chunk.size()) >= serial_prefill)
+#ifdef __APPLE__
+                                   || (!split && int(chunk.size()) >= 512)
+#endif
+            ;
         if (position > 0 && int(chunk.size()) < o.prefill_rows) {
             target->release_prefill_plans();
             if (draft) draft->release_prefill_plans();
@@ -474,13 +492,16 @@ slave_result Session::State::append(const std::string &text, int limit) {
         position += int(chunk.size());
         rollback = 0;
     }
-#ifdef SLAVE_HAS_CUDA
-    dual_guard.finish();
-#endif
+    target->set_prefill_window_hint(0);
+    if (draft)
+        draft->set_prefill_window_hint(0);
     if (devices.gpu) {
         target->release_prefill_plans();
         if (draft) draft->release_prefill_plans();
     }
+#if defined(SLAVE_HAS_CUDA) || defined(SLAVE_HAS_METAL)
+    dual_guard.finish();
+#endif
     if (split && trim_experts_above && expert_workspace_rows > trim_experts_above) {
         ggml_backend_synchronize(devices.fast());
         target->release_plans();
@@ -491,14 +512,6 @@ slave_result Session::State::append(const std::string &text, int limit) {
         target->release_prefill_plans();
         if (draft) draft->release_prefill_plans();
     }
-#ifdef SLAVE_HAS_METAL
-    if (resume_metal_slots) {
-        ggml_backend_synchronize(devices.fast());
-        target->release_plans();
-        if (draft) draft->release_plans();
-        split->resume_after_prefill(resume_metal_slots, devices.fast());
-    }
-#endif
 #ifdef SLAVE_HAS_CUDA
     if (resume_draft_slots) {
         ggml_backend_synchronize(devices.fast());

@@ -14,10 +14,12 @@ extern "C" { GGML_BACKEND_API void slave_cuda_prepare_prefill_blas(ggml_backend_
 #include <array>
 #include <atomic>
 #include <charconv>
+#include <condition_variable>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <mutex>
 #include <cstdio>
 #include <thread>
 #ifdef _WIN32
@@ -206,6 +208,9 @@ Part::Part(const std::string &path) {
 class PleRowCache {
   public:
     static constexpr size_t row_bytes = 72;
+    static constexpr size_t io_workers = 24;
+    static constexpr size_t page_align = 16384;
+    static constexpr size_t max_coalesce_bytes = 65536;
     struct Set {
         uint32_t tags[4];
         uint8_t clock;
@@ -213,15 +218,44 @@ class PleRowCache {
         uint8_t data[4][row_bytes];
     };
     static_assert(sizeof(Set) == 308);
+    struct MissItem {
+        int row;
+        uint32_t dst_idx;
+        uint32_t set_idx;
+    };
+    struct PageJob {
+        size_t off_4k;
+        uint32_t len_4k;
+        uint32_t first_miss;
+        uint32_t count;
+    };
+
     Set *sets = nullptr;
     uint32_t num_sets = 0;
     size_t byte_size = 0;
     bool direct_io = false;
     size_t file_offset = 0;
-    std::array<int, 16> fds{-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
+    std::array<int, io_workers> fds;
+
+    std::mutex io_call_mtx;
+    std::mutex pool_mtx;
+    std::condition_variable cv_start, cv_done;
+    std::vector<std::thread> workers;
+    std::vector<uint8_t *> worker_bufs;
+    bool pool_started = false;
+    bool pool_stop = false;
+    uint64_t batch_gen = 0;
+    size_t active_workers = 0;
+    std::atomic<size_t> next_job{0};
+    const PageJob *cur_jobs = nullptr;
+    size_t cur_job_count = 0;
+    const MissItem *cur_misses = nullptr;
+    uint8_t *cur_out = nullptr;
+    const uint8_t *cur_base = nullptr;
 
     explicit PleRowCache(size_t budget_bytes, const std::string &ple_path = {}, size_t table_off = 0)
         : direct_io(!ple_path.empty()), file_offset(table_off) {
+        fds.fill(-1);
         size_t count = budget_bytes / sizeof(Set);
         if (count < 4096)
             return;
@@ -243,9 +277,87 @@ class PleRowCache {
 #endif
             }
             if (fds[0] < 0) direct_io = false;
+            else ensure_pool();
         }
     }
+    void ensure_pool() {
+        if (pool_started) return;
+        pool_started = true;
+        worker_bufs.resize(io_workers, nullptr);
+        workers.reserve(io_workers);
+        for (size_t tid = 0; tid < io_workers; ++tid) {
+            void *p = nullptr;
+            if (posix_memalign(&p, 16384, max_coalesce_bytes) == 0) {
+                worker_bufs[tid] = static_cast<uint8_t *>(p);
+                std::memset(p, 0, max_coalesce_bytes);
+            }
+            workers.emplace_back([this, tid] { worker_loop(tid); });
+        }
+    }
+    void worker_loop(size_t tid) {
+        pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+        uint8_t *bounce = worker_bufs[tid];
+        const int fd = fds[tid] >= 0 ? fds[tid] : fds[0];
+        uint64_t seen_gen = 0;
+        std::unique_lock<std::mutex> lk(pool_mtx);
+        for (;;) {
+            cv_start.wait(lk, [&] { return pool_stop || batch_gen != seen_gen; });
+            if (pool_stop) return;
+            seen_gen = batch_gen;
+            lk.unlock();
+
+            for (;;) {
+                const size_t j0 = next_job.fetch_add(16, std::memory_order_relaxed);
+                if (j0 >= cur_job_count) break;
+                const size_t j_end = std::min(j0 + 16, cur_job_count);
+                for (size_t j = j0; j < j_end; ++j) {
+                    const PageJob &job = cur_jobs[j];
+                    const ssize_t got = bounce ? pread(fd, bounce, job.len_4k, off_t(job.off_4k)) : -1;
+                    for (uint32_t k = 0; k < job.count; ++k) {
+                        const MissItem &m = cur_misses[job.first_miss + k];
+                        const size_t byte_off = file_offset + size_t(m.row) * row_bytes;
+                        const size_t rel = byte_off - job.off_4k;
+                        uint8_t *dst_row = cur_out + size_t(m.dst_idx) * row_bytes;
+                        if (got >= 0 && rel + row_bytes <= size_t(got)) {
+                            std::memcpy(dst_row, bounce + rel, row_bytes);
+                        } else {
+                            std::memcpy(dst_row, cur_base + size_t(m.row) * row_bytes, row_bytes);
+                        }
+                    }
+                }
+            }
+
+            lk.lock();
+            if (--active_workers == 0)
+                cv_done.notify_one();
+        }
+    }
+    void run_jobs(const PageJob *jobs, size_t n_jobs, const MissItem *misses, uint8_t *out, const uint8_t *base) {
+        ensure_pool();
+        std::unique_lock<std::mutex> lk(pool_mtx);
+        cur_jobs = jobs;
+        cur_job_count = n_jobs;
+        cur_misses = misses;
+        cur_out = out;
+        cur_base = base;
+        next_job.store(0, std::memory_order_relaxed);
+        active_workers = io_workers;
+        ++batch_gen;
+        cv_start.notify_all();
+        cv_done.wait(lk, [&] { return active_workers == 0; });
+    }
     ~PleRowCache() {
+        if (pool_started) {
+            {
+                std::lock_guard<std::mutex> lk(pool_mtx);
+                pool_stop = true;
+            }
+            cv_start.notify_all();
+            for (auto &t : workers)
+                if (t.joinable()) t.join();
+            for (uint8_t *p : worker_bufs)
+                std::free(p);
+        }
         for (int fd : fds)
             if (fd >= 0) close(fd);
         if (sets)
@@ -311,9 +423,14 @@ void Weights::prefetch_rows(const Tensor &table, std::vector<int> rows) const {
 void Weights::advise_ple_uncached(const Tensor &table, std::span<const int> rows) const {
     if (rows.empty())
         return;
-    if (ple_cache && ple_cache->direct_io && rows.size() <= 64) {
-        uint8_t scratch[64 * PleRowCache::row_bytes];
-        gather_ple_rows(table, rows, scratch);
+    if (ple_cache && ple_cache->direct_io) {
+        if (rows.size() <= 64) {
+            uint8_t scratch[64 * PleRowCache::row_bytes];
+            gather_ple_rows(table, rows, scratch);
+        } else {
+            std::vector<uint8_t> scratch(rows.size() * PleRowCache::row_bytes);
+            gather_ple_rows(table, rows, scratch.data());
+        }
         return;
     }
     int small_miss[128];
@@ -344,16 +461,13 @@ bool Weights::gather_ple_rows(const Tensor &table, std::span<const int> rows, vo
     if (!ple_cache || !ple_cache->sets || table.type != GGML_TYPE_IQ4_NL ||
         table.nb[1] != PleRowCache::row_bytes || !ggml_is_contiguous(&table))
         return false;
+    std::lock_guard<std::mutex> call_lk(ple_cache->io_call_mtx);
     auto *out = static_cast<uint8_t *>(dst);
     const auto *base = static_cast<const uint8_t *>(table.data);
     auto *sets = ple_cache->sets;
     const uint32_t nsets = ple_cache->num_sets;
 
-    struct Miss {
-        int row;
-        uint32_t dst_idx;
-        uint32_t set_idx;
-    };
+    using Miss = PleRowCache::MissItem;
     Miss small_miss[128];
     std::vector<Miss> large_miss;
     Miss *misses = rows.size() <= 128 ? small_miss : (large_miss.resize(rows.size()), large_miss.data());
@@ -380,38 +494,68 @@ bool Weights::gather_ple_rows(const Tensor &table, std::span<const int> rows, vo
     if (ple_cache->direct_io) {
         const auto &fds = ple_cache->fds;
         const size_t table_off = ple_cache->file_offset;
-        struct AlignedPleBuf {
-            uint8_t *ptr = nullptr;
-            AlignedPleBuf() {
-                void *p = nullptr;
-                if (posix_memalign(&p, 16384, 16384) == 0) {
-                    ptr = static_cast<uint8_t *>(p);
-                    std::memset(ptr, 0, 16384);
+        if (miss_count > 1) {
+            std::sort(misses, misses + miss_count, [](const Miss &a, const Miss &b) {
+                return a.row != b.row ? a.row < b.row : a.dst_idx < b.dst_idx;
+            });
+        }
+        PleRowCache::PageJob small_jobs[128];
+        std::vector<PleRowCache::PageJob> large_jobs;
+        PleRowCache::PageJob *jobs = miss_count <= 128 ? small_jobs : (large_jobs.resize(miss_count), large_jobs.data());
+        size_t job_count = 0;
+        for (size_t m = 0; m < miss_count;) {
+            const size_t byte0 = table_off + size_t(misses[m].row) * PleRowCache::row_bytes;
+            const size_t off0 = byte0 & ~size_t(PleRowCache::page_align - 1);
+            size_t end_off = (byte0 + PleRowCache::row_bytes + PleRowCache::page_align - 1) &
+                             ~size_t(PleRowCache::page_align - 1);
+            size_t end_m = m + 1;
+            while (end_m < miss_count) {
+                const size_t b = table_off + size_t(misses[end_m].row) * PleRowCache::row_bytes;
+                const size_t next_end = (b + PleRowCache::row_bytes + PleRowCache::page_align - 1) &
+                                        ~size_t(PleRowCache::page_align - 1);
+                // Deduplicate same-page hits and coalesce contiguous 16 KiB pages up to 64 KiB.
+                if (b <= end_off && (next_end - off0) <= PleRowCache::max_coalesce_bytes) {
+                    end_off = std::max(end_off, next_end);
+                    ++end_m;
+                } else {
+                    break;
                 }
             }
-            ~AlignedPleBuf() { std::free(ptr); }
-        };
-        auto fetch_one = [&](size_t m) {
-            thread_local AlignedPleBuf bounce;
-            const auto &item = misses[m];
-            const size_t byte_off = table_off + size_t(item.row) * PleRowCache::row_bytes;
-            const size_t off_4k = byte_off & ~size_t(4095);
-            const size_t head = byte_off - off_4k;
-            const size_t len_4k = (head + PleRowCache::row_bytes > 4096) ? 8192 : 4096;
-            const int fd = fds[m & 15] >= 0 ? fds[m & 15] : fds[0];
-            uint8_t *dst_row = out + size_t(item.dst_idx) * PleRowCache::row_bytes;
-            if (bounce.ptr && pread(fd, bounce.ptr, len_4k, off_t(off_4k)) == ssize_t(len_4k)) {
-                std::memcpy(dst_row, bounce.ptr + head, PleRowCache::row_bytes);
-            } else {
-                std::memcpy(dst_row, base + size_t(item.row) * PleRowCache::row_bytes, PleRowCache::row_bytes);
-            }
-        };
-        if (miss_count >= 2) {
-            dispatch_apply(miss_count, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(size_t m) {
-              fetch_one(m);
-            });
+            jobs[job_count++] = {off0, uint32_t(end_off - off0), uint32_t(m), uint32_t(end_m - m)};
+            m = end_m;
+        }
+
+        if (job_count >= 4) {
+            ple_cache->run_jobs(jobs, job_count, misses, out, base);
         } else {
-            fetch_one(0);
+            struct AlignedPleBuf {
+                uint8_t *ptr = nullptr;
+                AlignedPleBuf() {
+                    void *p = nullptr;
+                    if (posix_memalign(&p, 16384, PleRowCache::max_coalesce_bytes) == 0) {
+                        ptr = static_cast<uint8_t *>(p);
+                        std::memset(ptr, 0, PleRowCache::max_coalesce_bytes);
+                    }
+                }
+                ~AlignedPleBuf() { std::free(ptr); }
+            };
+            static thread_local AlignedPleBuf bounce;
+            for (size_t j = 0; j < job_count; ++j) {
+                const auto &job = jobs[j];
+                const int fd = fds[j % fds.size()] >= 0 ? fds[j % fds.size()] : fds[0];
+                const ssize_t got = bounce.ptr ? pread(fd, bounce.ptr, job.len_4k, off_t(job.off_4k)) : -1;
+                for (uint32_t k = 0; k < job.count; ++k) {
+                    const auto &item = misses[job.first_miss + k];
+                    const size_t byte_off = table_off + size_t(item.row) * PleRowCache::row_bytes;
+                    const size_t rel = byte_off - job.off_4k;
+                    uint8_t *dst_row = out + size_t(item.dst_idx) * PleRowCache::row_bytes;
+                    if (got >= 0 && rel + PleRowCache::row_bytes <= size_t(got)) {
+                        std::memcpy(dst_row, bounce.ptr + rel, PleRowCache::row_bytes);
+                    } else {
+                        std::memcpy(dst_row, base + size_t(item.row) * PleRowCache::row_bytes, PleRowCache::row_bytes);
+                    }
+                }
+            }
         }
         for (size_t m = 0; m < miss_count; ++m) {
             const auto &item = misses[m];
@@ -779,12 +923,16 @@ void Weights::place_tensors(Devices &dev, int gpu_layers, bool cpu_experts, bool
                 const size_t dev_bytes = device_weight_bytes();
                 const size_t reserve = dev_bytes + (size_t(6) << 30) + (size_t(512) << 20);
                 size_t budget = 0;
-                if (memsize > reserve)
-                    budget = std::min<size_t>(memsize - reserve, (size_t(1) << 30) + (size_t(256) << 20));
-                else if (cpu_experts && memsize >= (size_t(12) << 30))
-                    budget = size_t(192) << 20;
+                if (memsize > reserve) {
+                    const size_t cap_bytes = (memsize <= (size_t(28) << 30))
+                                                 ? (size_t(384) << 20)
+                                                 : ((size_t(1) << 30) + (size_t(256) << 20));
+                    budget = std::min<size_t>(memsize - reserve, cap_bytes);
+                } else if (memsize >= (size_t(12) << 30)) {
+                    budget = (memsize <= (size_t(28) << 30)) ? (size_t(64) << 20) : (size_t(256) << 20);
+                }
                 if (budget) {
-                    auto src = cpu_experts ? tensor_source(*ple) : TensorSource{};
+                    auto src = tensor_source(*ple);
                     auto cache = std::make_unique<PleRowCache>(budget, src.path, src.offset);
                     if (cache->sets) {
                         if (cache->direct_io)

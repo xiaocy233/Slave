@@ -4,6 +4,7 @@
 #include "offload/kv_ssd.hpp"
 #include "execution_limits.hpp"
 #include <array>
+#include <functional>
 #include <map>
 #include <future>
 #include <span>
@@ -116,7 +117,7 @@ class Plan {
     Tensor *combine(Tensor *, Tensor *, Tensor *);
     Tensor *ple_embedding(Tensor *dependency, Tensor *published);
     Tensor *ple(int, Tensor *, Tensor *embedding);
-    void hash(int, std::span<const int>);
+    void hash(int, std::span<const int>, const std::function<void()> &after_signal = {});
 
   public:
     Plan(Devices &, const Weights &, const Weights &target, const Shape &, Memory &,
@@ -124,7 +125,8 @@ class Plan {
     bool prepare_replay();
     bool has_round_record_control() const { return record_control != nullptr; }
     bool replayed = false;
-    std::vector<int> run(int pos, int rollback, std::span<const int>, std::vector<float> *);
+    std::vector<int> run(int pos, int rollback, std::span<const int>, std::vector<float> *,
+                         const std::function<void()> &after_hash = {});
 };
 class Runner {
     Devices &devices;
@@ -148,15 +150,23 @@ class Runner {
     } pending;
     // Graphs reference state buffers. Release the graphs first.
     std::map<std::pair<Pass, int>, std::unique_ptr<Plan>> plans;
+    std::future<void> ple_prefetch_future;
+    std::vector<int> next_ple_tokens;
+    int next_ple_pos = 0;
+    int prefill_window_hint = 0;
 
   public:
     int builds = 0, runs = 0;
+    ~Runner();
     void start_recording(int pos, int rows, Runner &draft);
     void finish_recording();
     void release_plans();
     void release_prefill_plans();
     void reset();
     void advise_ple(int pos, std::span<const int> tokens);
+    void queue_ple_prefetch(int pos, std::span<const int> tokens);
+    void wait_ple_prefetch();
+    void set_prefill_window_hint(int hint) { prefill_window_hint = hint; }
     void commit_mtp(Runner &draft, int accepted_rows);
     Runner(Devices &, Weights &, Weights &, int cap, int width, bool cpu_kv, const slave_callbacks &,
            std::span<const int> taps, const Memory *source = nullptr, Experts *split = nullptr,

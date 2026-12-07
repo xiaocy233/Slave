@@ -41,7 +41,8 @@ class Experts {
 };
 #ifdef SLAVE_HAS_METAL
 std::unique_ptr<Experts> make_metal_experts(const Weights &, ggml_backend_t, int capacity, int threads, int rows,
-                                            bool movable, int pin_layers = -1, int prefetch = 8, int cpu_cap = 8);
+                                            bool movable, int pin_layers = -1, int prefetch = 8, int cpu_cap = 8,
+                                            int context_tokens = 0);
 #endif
 #ifdef SLAVE_HAS_CUDA
 std::unique_ptr<Experts> make_experts(const Weights &, int layers, int used, int resident, int threads,
