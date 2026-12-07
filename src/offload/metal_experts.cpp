@@ -220,6 +220,7 @@ struct Layer {
     Arena arena_ctx;
     Buffer resident_buf;
     Matrix gate, up, down;
+    int *gpu_lookup = nullptr;
     std::vector<int> slots, lookup;
     std::vector<int> frequency, last_use, last_routed;
     std::vector<int> scratch_victims;
@@ -234,6 +235,36 @@ struct Layer {
         if (!dynamic_cache) return;
         std::unique_lock lock(prefetch_mtx);
         prefetch_cv.wait(lock, [this] { return !prefetch_busy; });
+    }
+
+    void sync_gpu_lookup() {
+        if (!gpu_lookup) return;
+        std::fill_n(gpu_lookup, 1024, -1);
+        if (slots_count > 0)
+            std::copy(lookup.begin(), lookup.end(), gpu_lookup);
+    }
+
+    void finish_prefetch_gpu_map() {
+        wait_prefetch();
+        if (!prefetch_transfers.empty()) {
+            if (gpu_lookup) {
+                for (const auto &tr : prefetch_transfers)
+                    if (lookup[tr.expert] == tr.slot)
+                        gpu_lookup[tr.expert] = tr.slot;
+            }
+            prefetch_transfers.clear();
+        }
+    }
+
+    void finish_demand_gpu_map() {
+        if (!demand_transfers.empty()) {
+            if (gpu_lookup) {
+                for (const auto &tr : demand_transfers)
+                    if (lookup[tr.expert] == tr.slot)
+                        gpu_lookup[tr.expert] = tr.slot;
+            }
+            demand_transfers.clear();
+        }
     }
 
     void plan_cache(const int *ids, int map_rows, int credit_rows, int top, int total, bool predict,
@@ -326,6 +357,7 @@ struct Layer {
             for (int k = 0; k < loads; ++k) {
                 const int src = misses[k], old = victims[k], dst = lookup[old];
                 lookup[old] = -1;
+                if (gpu_lookup) gpu_lookup[old] = -1;
                 lookup[src] = dst;
                 slots[dst] = src;
                 if (credit[src] > 0 || predict)
@@ -832,6 +864,7 @@ class MetalExperts final : public Experts {
                 if (old.layer >= 0) {
                     auto &ol = *layers[old.layer];
                     ol.lookup[old.expert] = -1;
+                    if (ol.gpu_lookup) ol.gpu_lookup[old.expert] = -1;
                     --ol.owned_slots;
                 }
                 sp.owners[dst] = {int16_t(l.index), int16_t(src)};
@@ -846,16 +879,20 @@ class MetalExperts final : public Experts {
         record_stats();
     }
 
-    void trigger_next_prefetch(Layer &l, const int *pred_ids, int live, int max_loads = 2) {
-        if (!prefetcher || live <= 0 || max_loads <= 0 || l.index + 1 >= int(layers.size())) return;
+    Layer *plan_next_prefetch(Layer &l, const int *pred_ids, int live, int max_loads = 2) {
+        if (!prefetcher || live <= 0 || max_loads <= 0 || l.index + 1 >= int(layers.size())) return nullptr;
         Layer &next = *layers[l.index + 1];
-        if (!next.dynamic_cache || prefetch_budget <= 0) return;
-        next.wait_prefetch();
+        if (!next.dynamic_cache || prefetch_budget <= 0) return nullptr;
+        next.finish_prefetch_gpu_map();
         const int eff_limit = std::min(prefetch_budget, max_loads);
         plan_layer_cache(next, pred_ids, live, live, /*predict=*/true, eff_limit,
                          next.prefetch_transfers, nullptr, 0, /*forbid_layer=*/l.index);
-        if (!next.prefetch_transfers.empty())
-            prefetcher->submit(next);
+        return next.prefetch_transfers.empty() ? nullptr : &next;
+    }
+
+    void trigger_next_prefetch(Layer &l, const int *pred_ids, int live, int max_loads = 2) {
+        if (Layer *next = plan_next_prefetch(l, pred_ids, live, max_loads))
+            prefetcher->submit(*next);
     }
 
     static void pack_dedup_job(int &num_unique, int *unique_slots, uint32_t *unique_masks,
@@ -892,6 +929,7 @@ class MetalExperts final : public Experts {
         const int live = std::clamp(dj.live, 0, rows);
         const bool direct_mode = (dj.flags & 1) != 0;
         const bool two_stage = (dj.flags & 4) != 0;
+        const bool gpu_stage1 = (dj.flags & 8) != 0;
         const bool need_done = (l.index == 0 && direct_mode) ||
                                (!direct_mode && !(rows <= 4 && cpu_cap == 0 && l.slots_count >= rows * top));
         const int active_map_rows = direct_mode ? rows : live;
@@ -905,7 +943,19 @@ class MetalExperts final : public Experts {
         float *cpu_sum = dj.work_buf + tokens + 3 * assignments + 4;
 
         if (two_stage) {
-            static constexpr int max_deferred_misses = 8;
+            static constexpr int max_deferred_misses = 32;
+            bool stage1_hit[32];
+            int raw_stage1_misses = 0;
+            const int n_assign = active_map_rows * 8;
+            for (int j = 0; j < n_assign; ++j) {
+                const int id = ids[j];
+                if (id < 0 || id >= total)
+                    throw std::runtime_error("Invalid Metal expert route");
+                stage1_hit[j] = (l.gpu_lookup[id] >= 0);
+                if (!stage1_hit[j])
+                    ++raw_stage1_misses;
+            }
+
             bool pref_in_flight = false;
             {
                 std::lock_guard plock(l.prefetch_mtx);
@@ -916,6 +966,8 @@ class MetalExperts final : public Experts {
             if (pref_in_flight) {
                 for (const auto &tr : l.prefetch_transfers)
                     if (n_in_flight < 32) in_flight_ids[n_in_flight++] = tr.slot;
+            } else if (!l.prefetch_transfers.empty()) {
+                l.finish_prefetch_gpu_map();
             }
 
             DeferredStats dstats{};
@@ -923,92 +975,68 @@ class MetalExperts final : public Experts {
                              prefetch_budget, l.demand_transfers,
                              n_in_flight ? in_flight_ids : nullptr, n_in_flight, -1, &dstats);
 
-            const size_t total_pending = l.demand_transfers.size() +
-                                         (pref_in_flight ? l.prefetch_transfers.size() : 0);
-            const bool defer_misses = total_pending > 0 && int(total_pending) <= max_deferred_misses;
-
-            if (total_pending > 0 && !defer_misses) {
-                if (pref_in_flight)
-                    l.wait_prefetch();
-                if (!l.demand_transfers.empty()) {
-                    DemandLoadCtx dctx{shard_files, l};
-                    pool.run(l.demand_transfers.size() * 3, load_demand_matrix, &dctx);
-                }
-            }
-
-            int pending_ids[64];
-            int n_pending = 0;
-            if (defer_misses) {
-                if (pref_in_flight) {
-                    for (const auto &tr : l.prefetch_transfers)
-                        if (n_pending < 64) pending_ids[n_pending++] = tr.slot;
-                }
-                for (const auto &tr : l.demand_transfers)
-                    if (n_pending < 64) pending_ids[n_pending++] = tr.slot;
-            }
-
-            int hit_slots[32], miss_slots[32];
-            uint32_t hit_masks[32], miss_masks[32];
-            int num_hit = 0, num_miss = 0;
-            for (int r = 0; r < rows; ++r) {
-                for (int k = 0; k < 8; ++k) {
-                    const int j = r * 8 + k;
-                    if (r >= active_map_rows) {
-                        dj.routed_out[j] = -1;
-                        continue;
+            int miss_slots[32];
+            uint32_t miss_masks[32];
+            int num_miss = 0;
+            if (raw_stage1_misses > 0) {
+                for (int r = 0; r < active_map_rows; ++r) {
+                    for (int k = 0; k < 8; ++k) {
+                        const int j = r * 8 + k;
+                        if (stage1_hit[j]) continue;
+                        const int slot = l.lookup[ids[j]];
+                        if (slot >= 0)
+                            pack_dedup_job(num_miss, miss_slots, miss_masks, slot, r, k);
                     }
-                    const int id = ids[j];
-                    if (id < 0 || id >= total)
-                        throw std::runtime_error("Invalid Metal expert route");
-                    const int slot = l.lookup[id];
-                    dj.routed_out[j] = slot;
-                    if (slot < 0) continue;
-                    if (has_slot(pending_ids, n_pending, slot))
-                        pack_dedup_job(num_miss, miss_slots, miss_masks, slot, r, k);
-                    else
-                        pack_dedup_job(num_hit, hit_slots, hit_masks, slot, r, k);
                 }
             }
-            flush_dedup_jobs(dj.routed_out + 32, 32, num_hit, hit_slots, hit_masks);
             flush_dedup_jobs(dj.routed_out + 96, max_deferred_misses, num_miss, miss_slots, miss_masks);
-            cpu_flag[0] = 0;
             gpu_jobs += size_t(live) * top;
-
-            // Unblock GPU Stage-1 resident hit experts immediately with ZERO prefetch/demand wait!
-            sm_storage_signal_ready(storage.get(), dj.seq);
             if (dstats.count > 0)
                 apply_deferred_stats(l, dstats);
 
-            // On L1 hit layers (idle NVMe), launch Layer i+1 prefetch immediately!
-            bool prefetched_early = false;
-            if (dj.pred_mode && !pref_in_flight && l.demand_transfers.empty()) {
-                trigger_next_prefetch(l, pred_ids, live, 2);
-                prefetched_early = true;
-            }
-
-            if (defer_misses) {
+            Layer *deferred_pref = nullptr;
+            if (!pref_in_flight && l.demand_transfers.empty()) {
+                if (dj.pred_mode)
+                    trigger_next_prefetch(l, pred_ids, live, 2);
+            } else {
                 if (!l.demand_transfers.empty()) {
                     DemandLoadCtx dctx{shard_files, l};
                     pool.run(l.demand_transfers.size() * 3, load_demand_matrix, &dctx);
+                    l.finish_demand_gpu_map();
                 }
                 if (pref_in_flight)
-                    l.wait_prefetch();
+                    l.finish_prefetch_gpu_map();
+                if (dj.pred_mode)
+                    deferred_pref = plan_next_prefetch(l, pred_ids, live, 2);
             }
+
             if (l.index == 0)
                 wait_async_ple();
             sm_storage_signal_done(storage.get(), dj.seq);
-            if (dj.pred_mode && !prefetched_early)
-                trigger_next_prefetch(l, pred_ids, live, 2);
+            if (deferred_pref)
+                prefetcher->submit(*deferred_pref);
             return;
         }
 
-        l.wait_prefetch();
+        if (gpu_stage1) {
+            gpu_jobs += size_t(live) * top;
+            if (dj.pred_mode)
+                trigger_next_prefetch(l, pred_ids, live, 2);
+            if (l.index == 0)
+                wait_async_ple();
+            if (need_done)
+                sm_storage_signal_done(storage.get(), dj.seq);
+            return;
+        }
+
+        l.finish_prefetch_gpu_map();
         if (l.dynamic_cache && active_map_rows > 0) {
             plan_layer_cache(l, ids, active_map_rows, live, /*predict=*/false,
                              prefetch_budget, l.demand_transfers);
             if (!l.demand_transfers.empty()) {
                 DemandLoadCtx dctx{shard_files, l};
                 pool.run(l.demand_transfers.size() * 3, load_demand_matrix, &dctx);
+                l.finish_demand_gpu_map();
             }
         }
 
@@ -1061,13 +1089,13 @@ class MetalExperts final : public Experts {
             if (l.index == 0 && !need_done)
                 wait_async_ple();
             sm_storage_signal_ready(storage.get(), dj.seq);
+            if (dj.pred_mode)
+                trigger_next_prefetch(l, pred_ids, live, 2);
             if (need_done) {
                 if (l.index == 0)
                     wait_async_ple();
                 sm_storage_signal_done(storage.get(), dj.seq);
             }
-            if (dj.pred_mode)
-                trigger_next_prefetch(l, pred_ids, live, 2);
             return;
         }
 
@@ -1395,8 +1423,11 @@ class MetalExperts final : public Experts {
         ple_group = dispatch_group_create();
 
         reserve_rows(max_rows);
-        for (auto &l : layers)
+        for (auto &l : layers) {
             l->job = {l.get(), storage.get(), l->index, INT_MAX};
+            l->gpu_lookup = sm_storage_layer_map(storage.get(), l->index);
+            l->sync_gpu_lookup();
+        }
 
         if (pin_layers >= 0 && prefetch_budget > 0)
             prefetcher = std::make_unique<PrefetchWorker>(shard_files);
@@ -1472,7 +1503,7 @@ class MetalExperts final : public Experts {
             for (auto &sp_ptr : slot_pools) {
                 auto &sp = *sp_ptr;
                 for (int li : sp.member_layers)
-                    layers[li]->wait_prefetch();
+                    layers[li]->finish_prefetch_gpu_map();
                 const int min_pool = int(sp.member_layers.size()) * 32;
                 const int new_slots = std::max(min_pool, sp.slots_count - int(sp.member_layers.size()) * delta_per_layer);
                 if (new_slots >= sp.slots_count) continue;
@@ -1496,13 +1527,14 @@ class MetalExperts final : public Experts {
                     ml.gate.resident = sp.gate_res;
                     ml.up.resident = sp.up_res;
                     ml.down.resident = sp.down_res;
+                    ml.sync_gpu_lookup();
                 }
             }
             cap = next_cap;
             return saved;
         }
         for (auto &l : layers) {
-            l->wait_prefetch();
+            l->finish_prefetch_gpu_map();
             if (!l->dynamic_cache) continue;
             for (int s = next_cap; s < l->slots_count; ++s) {
                 int old = l->slots[s];
@@ -1532,6 +1564,7 @@ class MetalExperts final : public Experts {
             std::memcpy(l->gate.resident->data, sg.data(), gb);
             std::memcpy(l->up.resident->data, su.data(), ub);
             std::memcpy(l->down.resident->data, sd.data(), db);
+            l->sync_gpu_lookup();
         }
         cap = next_cap;
         return saved;
@@ -1544,7 +1577,7 @@ class MetalExperts final : public Experts {
             for (auto &sp_ptr : slot_pools) {
                 auto &sp = *sp_ptr;
                 for (int li : sp.member_layers)
-                    layers[li]->wait_prefetch();
+                    layers[li]->finish_prefetch_gpu_map();
                 const auto &l0 = *layers[sp.member_layers[0]];
                 const size_t sb = l0.gate.weight->nb[2] + l0.up.weight->nb[2] + l0.down.weight->nb[2];
                 cur_bytes += size_t(sp.slots_count) * sb;
@@ -1596,6 +1629,7 @@ class MetalExperts final : public Experts {
                     ml.gate.resident = sp.gate_res;
                     ml.up.resident = sp.up_res;
                     ml.down.resident = sp.down_res;
+                    ml.sync_gpu_lookup();
                 }
             }
             if (total_dyn_layers)
@@ -1604,7 +1638,7 @@ class MetalExperts final : public Experts {
         }
         size_t free_ws = 0, total_ws = 0, unpinned_per_slot = 0;
         for (auto &l : layers) {
-            l->wait_prefetch();
+            l->finish_prefetch_gpu_map();
             if (!l->dynamic_cache) continue;
             unpinned_per_slot += l->gate.weight->nb[2] + l->up.weight->nb[2] + l->down.weight->nb[2];
         }
@@ -1670,6 +1704,7 @@ class MetalExperts final : public Experts {
                     ++fill_e;
                 }
             }
+            l.sync_gpu_lookup();
         }
         cap = target_cap;
     }
@@ -1736,7 +1771,9 @@ class MetalExperts final : public Experts {
         const bool dedup_gpu = l.slots_count > 0 && rows == 4 && top == 8 && l.supports_zero_spill;
         const bool direct = supports_direct_routed(i, rows);
         const bool two_stage = direct && dedup_gpu && l.dynamic_cache;
-        const int flags = (direct ? 1 : 0) | (two_stage ? 4 : 0);
+        const bool gpu_stage1 = direct && rows <= 4 && top == 8 && (two_stage || !l.dynamic_cache);
+        const bool pack_dedup = gpu_stage1 && dedup_gpu;
+        const int flags = (direct ? 1 : 0) | (two_stage ? 4 : 0) | (gpu_stage1 ? 8 : 0) | (pack_dedup ? 16 : 0);
         if (prediction && !(prediction->type == GGML_TYPE_F32 && prediction->nb[0] == sizeof(float) &&
                             prediction->nb[1] % sizeof(float) == 0) &&
             !ggml_is_contiguous(prediction)) {
@@ -1744,7 +1781,7 @@ class MetalExperts final : public Experts {
         }
         Tensor *inputs[]{x, ids, weights, prediction};
         const int nargs = prediction ? 4 : 3;
-        const int out_rows = two_stage ? (rows + 10) : (dedup_gpu ? (rows + 8) : rows);
+        const int out_rows = two_stage ? (rows + 16) : (dedup_gpu ? (rows + 8) : rows);
         return dispatch(c, l, SM_EXPERT_BEGIN, GGML_TYPE_I32, top, out_rows,
                         inputs, nargs, hidden, top, flags);
     }
@@ -1759,18 +1796,21 @@ class MetalExperts final : public Experts {
         const int rows = int(x->ne[1]);
         if (!ggml_is_contiguous(x)) return nullptr;
 
-        Tensor *ready_inputs[]{routed, shared_down, shared_gate};
-        auto *ready = dispatch(c, l, SM_EXPERT_READY, GGML_TYPE_I32, 1, 1, ready_inputs,
-                               shared_gate ? 3 : 2, hidden, top);
-        ggml_backend_sched_set_tensor_backend(sched, ready, gpu);
-        ggml_build_forward_expand(graph, ready);
+        const bool gpu_stage1 = (routed->op_params[9] & 8) != 0;
+        if (!gpu_stage1) {
+            Tensor *ready_inputs[]{routed, shared_down, shared_gate};
+            auto *ready = dispatch(c, l, SM_EXPERT_READY, GGML_TYPE_I32, 1, 1, ready_inputs,
+                                   shared_gate ? 3 : 2, hidden, top);
+            ggml_backend_sched_set_tensor_backend(sched, ready, gpu);
+            ggml_build_forward_expand(graph, ready);
+        }
 
         auto *slots_2d = routed->ne[1] == rows
                              ? routed
                              : ggml_view_2d(c, routed, top, rows, top * sizeof(int), 0);
-        if (rows == 4 && routed->ne[1] == rows + 10) {
+        if (rows == 4 && routed->ne[1] == rows + 16) {
             auto *hit_jobs_2d = ggml_view_2d(c, routed, 2, 32, 2 * sizeof(int), 32 * sizeof(int));
-            auto *miss_jobs_2d = ggml_view_2d(c, routed, 2, 8, 2 * sizeof(int), 96 * sizeof(int));
+            auto *miss_jobs_2d = ggml_view_2d(c, routed, 2, 32, 2 * sizeof(int), 96 * sizeof(int));
             auto *mid1 = metal_gate_up(c, l.gate.resident, l.up.resident, x, slots_2d, nullptr, hit_jobs_2d);
             if (!mid1) return nullptr;
             ggml_backend_sched_set_tensor_backend(sched, mid1, gpu);
@@ -1779,8 +1819,13 @@ class MetalExperts final : public Experts {
             ggml_backend_sched_set_tensor_backend(sched, down1, gpu);
             ggml_build_forward_expand(graph, down1);
 
-            Tensor *done_inputs[]{down1, routed};
-            auto *done_wait = dispatch(c, l, SM_EXPERT_DONE, GGML_TYPE_I32, 1, 1, done_inputs, 2, hidden, top);
+            Tensor *done_inputs[4]{down1, routed, nullptr, nullptr};
+            int n_done = 2;
+            if (gpu_stage1) {
+                if (shared_down) done_inputs[n_done++] = shared_down;
+                if (shared_gate) done_inputs[n_done++] = shared_gate;
+            }
+            auto *done_wait = dispatch(c, l, SM_EXPERT_DONE, GGML_TYPE_I32, 1, 1, done_inputs, n_done, hidden, top);
             ggml_backend_sched_set_tensor_backend(sched, done_wait, gpu);
             ggml_build_forward_expand(graph, done_wait);
 
@@ -1805,8 +1850,13 @@ class MetalExperts final : public Experts {
         ggml_backend_sched_set_tensor_backend(sched, down, gpu);
         if (l.index == 0) {
             ggml_build_forward_expand(graph, down);
-            Tensor *done_inputs[]{down, routed};
-            auto *done_wait = dispatch(c, l, SM_EXPERT_DONE, GGML_TYPE_I32, 1, 1, done_inputs, 2, hidden, top);
+            Tensor *done_inputs[4]{down, routed, nullptr, nullptr};
+            int n_done = 2;
+            if (gpu_stage1) {
+                if (shared_down) done_inputs[n_done++] = shared_down;
+                if (shared_gate) done_inputs[n_done++] = shared_gate;
+            }
+            auto *done_wait = dispatch(c, l, SM_EXPERT_DONE, GGML_TYPE_I32, 1, 1, done_inputs, n_done, hidden, top);
             ggml_backend_sched_set_tensor_backend(sched, done_wait, gpu);
             ggml_build_forward_expand(graph, done_wait);
         }
@@ -1880,6 +1930,9 @@ class MetalExperts final : public Experts {
             std::lock_guard lock(coord_mtx);
             const_cast<MetalExperts *>(this)->round_active = false;
         }
+        for (const auto &l : layers)
+            if (l->dynamic_cache && !l->prefetch_transfers.empty())
+                l->finish_prefetch_gpu_map();
         if (failure)
             std::rethrow_exception(failure);
     }
@@ -1894,7 +1947,7 @@ class MetalExperts final : public Experts {
             return;
         for (size_t i = 0; i < layers.size(); ++i) {
             auto &l = *layers[i];
-            l.wait_prefetch();
+            l.finish_prefetch_gpu_map();
             if (!l.slots_count) continue;
             auto next = l.slots;
             cb.place(cb.user, round, int(i), next.data(), next.size());
@@ -1914,6 +1967,7 @@ class MetalExperts final : public Experts {
                         m->load_slot(shard_files, next[j], j);
             l.slots.swap(next);
             l.lookup.swap(lookup);
+            l.sync_gpu_lookup();
         }
     }
 };

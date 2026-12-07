@@ -230,7 +230,7 @@ ggml_tensor *metal_gate_up_inplace(ggml_context *c, ggml_tensor *mid, ggml_tenso
     t->src[5] = mid;
     t->src[6] = dep;
     t->op_params[6] = SM_GATE_UP;
-    t->op_params[7] = 2;
+    t->op_params[7] = 3;
     t->op_params[14] = SLAVE_METAL_TAG;
     return t;
 }
@@ -268,7 +268,7 @@ ggml_tensor *metal_down_exps_inplace(ggml_context *c, ggml_tensor *out, ggml_ten
     t->src[2] = jobs;
     t->src[3] = out;
     t->op_params[6] = SM_DOWN_EXPS;
-    t->op_params[7] = 2;
+    t->op_params[7] = 3;
     t->op_params[14] = SLAVE_METAL_TAG;
     return t;
 }

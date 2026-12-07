@@ -277,8 +277,11 @@ extern "C" void slave_metal_encode(ggml_metal_encoder_t encoder, const ggml_tens
 extern "C" void slave_metal_event(ggml_metal_encoder_t, id<MTLSharedEvent>, uint64_t, bool);
 struct ExpertStorage {
     static constexpr size_t ring_cap = 256;
+    static constexpr size_t max_layers = 128;
+    static constexpr size_t map_stride = 1024;
     id<MTLDevice> device = nil;
     id<MTLBuffer> buffer = nil;
+    id<MTLBuffer> map_buffer = nil;
     id<MTLSharedEvent> pub_event = nil;
     id<MTLSharedEvent> ready_event = nil;
     id<MTLSharedEvent> done_event = nil;
@@ -305,13 +308,16 @@ extern "C" void *sm_storage_create(size_t bytes) {
             return nullptr;
         }
         s->buffer = [s->device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+        const size_t map_bytes = ExpertStorage::max_layers * ExpertStorage::map_stride * sizeof(int);
+        s->map_buffer = [s->device newBufferWithLength:map_bytes options:MTLResourceStorageModeShared];
         s->pub_event = [s->device newSharedEvent];
         s->ready_event = [s->device newSharedEvent];
         s->done_event = [s->device newSharedEvent];
-        if (!s->buffer || !s->pub_event || !s->ready_event || !s->done_event) {
+        if (!s->buffer || !s->map_buffer || !s->pub_event || !s->ready_event || !s->done_event) {
             sm_storage_free(s);
             return nullptr;
         }
+        std::memset(s->map_buffer.contents, 0xff, map_bytes);
         configure_storage_slots(s, bytes);
         return s;
     }
@@ -334,10 +340,17 @@ extern "C" void sm_storage_free(void *ptr) {
         [s->done_event release];
         [s->ready_event release];
         [s->pub_event release];
+        [s->map_buffer release];
         [s->buffer release];
         [s->device release];
         delete s;
     }
+}
+extern "C" int *sm_storage_layer_map(void *ptr, int layer_idx) {
+    auto *s = static_cast<ExpertStorage *>(ptr);
+    if (!s || !s->map_buffer) return nullptr;
+    return static_cast<int *>(s->map_buffer.contents) +
+           size_t(layer_idx & (ExpertStorage::max_layers - 1)) * ExpertStorage::map_stride;
 }
 extern "C" bool sm_storage_next_job(void *ptr, sm_dispatched_job *out, const volatile bool *active) {
     auto *s = static_cast<ExpertStorage *>(ptr);
@@ -366,10 +379,12 @@ extern "C" bool sm_storage_next_job(void *ptr, sm_dispatched_job *out, const vol
 }
 extern "C" void sm_storage_signal_ready(void *ptr, uint64_t seq) {
     auto *s = static_cast<ExpertStorage *>(ptr);
+    std::atomic_thread_fence(std::memory_order_release);
     s->ready_event.signaledValue = seq;
 }
 extern "C" void sm_storage_signal_done(void *ptr, uint64_t seq) {
     auto *s = static_cast<ExpertStorage *>(ptr);
+    std::atomic_thread_fence(std::memory_order_release);
     s->done_event.signaledValue = seq;
 }
 
@@ -413,14 +428,24 @@ static void encode_expert(ggml_metal_encoder_t encoder, const ggml_tensor *t, co
         [enc setBuffer:(id<MTLBuffer>)b[3].metal offset:b[3].offs atIndex:3];
         auto pbuf = b[4].metal ? b[4] : b[1];
         [enc setBuffer:(id<MTLBuffer>)pbuf.metal offset:pbuf.offs atIndex:4];
+        [enc setBuffer:(id<MTLBuffer>)b[0].metal offset:b[0].offs atIndex:5];
+        [enc setBuffer:s->map_buffer offset:size_t(idx) * ExpertStorage::map_stride * sizeof(int) atIndex:6];
         const bool skip_x = (t->op_params[9] & 1) != 0;
+        const bool gpu_stage1 = (t->op_params[9] & 8) != 0;
+        const bool pack_dedup = (t->op_params[9] & 16) != 0;
+        const uint32_t map_rows = skip_x ? rows : uint32_t(live);
         uint32_t args[] = {width, top, rows, uint32_t(live),
                            uint32_t(t->src[0]->nb[1] / 4), uint32_t(t->src[1]->nb[1] / 4),
                            uint32_t(t->src[2]->nb[1] / 4), pstride, uint32_t(pred_mode),
-                           uint32_t(skip_x)};
-        [enc setBytes:args length:sizeof(args) atIndex:5];
-        [enc dispatchThreadgroups:MTLSizeMake(skip_x ? 1 : (width + 255) / 256, rows, 1)
-            threadsPerThreadgroup:MTLSizeMake(skip_x ? 32 : 256, 1, 1)];
+                           uint32_t(skip_x), uint32_t(gpu_stage1), uint32_t(pack_dedup), map_rows};
+        [enc setBytes:args length:sizeof(args) atIndex:7];
+        if (gpu_stage1) {
+            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        } else {
+            [enc dispatchThreadgroups:MTLSizeMake(skip_x ? 1 : (width + 255) / 256, rows, 1)
+                threadsPerThreadgroup:MTLSizeMake(skip_x ? 32 : 256, 1, 1)];
+        }
 
         auto *routed_ptr = reinterpret_cast<int *>(static_cast<char *>(((id<MTLBuffer>)b[0].metal).contents) + b[0].offs);
         auto *work_ptr = reinterpret_cast<float *>(static_cast<char *>(s->buffer.contents) + work_offs);

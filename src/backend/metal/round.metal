@@ -134,15 +134,85 @@ kernel void sm_top_reduce(device uint *out, device const Tile *tiles, constant u
 // slots are negative. Neither the vector kernel nor the final sum reads them.
 struct ExpertBeginArgs {
     uint width, top, rows, live, xstride, istride, wstride, pstride, pred_mode, skip_x;
+    uint gpu_stage1, pack_dedup, map_rows;
 };
 kernel void sm_expert_begin(device float *work, device const float *x, device const int *ids,
                             device const float *weights, device const float *pred,
+                            device int *routed_out, device const int *gpu_map,
                             constant ExpertBeginArgs &a, uint2 g [[threadgroup_position_in_grid]],
                             uint tid [[thread_index_in_threadgroup]],
                             uint sg [[simdgroup_index_in_threadgroup]],
                             uint lane [[thread_index_in_simdgroup]]) {
-    uint r = g.y, col = g.x * 256 + tid;
     size_t tokens = size_t(a.rows) * a.width, jobs = size_t(a.rows) * a.top;
+    if (a.gpu_stage1) {
+        threadgroup int tg_slots[32];
+        if (sg < 4 && lane < 8) {
+            int slot = -1;
+            if (sg < a.rows) {
+                int id = ids[size_t(sg) * a.istride + lane];
+                ((device int *)(work + tokens))[size_t(sg) * 8 + lane] = id;
+                if (sg < a.map_rows && uint(id) < 1024u)
+                    slot = gpu_map[id];
+                routed_out[size_t(sg) * 8 + lane] = slot;
+            }
+            tg_slots[sg * 8 + lane] = slot;
+        }
+        if (a.pred_mode == 1 && sg < a.live) {
+            device const float *prow = pred + size_t(sg) * a.pstride;
+            float v[8];
+            for (ushort j = 0; j < 8; ++j)
+                v[j] = prow[lane * 8 + j];
+            uint my_id = 0;
+            for (ushort k = 0; k < 8; ++k) {
+                float best_p = -INFINITY;
+                uint best_i = 0xffffffffu;
+                for (ushort j = 0; j < 8; ++j) {
+                    uint idx = lane * 8 + j;
+                    if (v[j] > best_p || (v[j] == best_p && idx < best_i)) {
+                        best_p = v[j];
+                        best_i = idx;
+                    }
+                }
+                float peak = simd_max(best_p);
+                uint winner = simd_min(best_p == peak ? best_i : 0xffffffffu);
+                if (lane == k) my_id = winner;
+                for (ushort j = 0; j < 8; ++j)
+                    if (lane * 8 + j == winner) v[j] = -INFINITY;
+            }
+            if (lane < 8)
+                ((device int *)(work + tokens + 2 * jobs))[size_t(sg) * 8 + lane] = int(my_id);
+        } else if (a.pred_mode == 2 && sg < a.live && lane < 8) {
+            ((device int *)(work + tokens + 2 * jobs))[size_t(sg) * 8 + lane] =
+                ((device const int *)pred)[size_t(sg) * a.pstride + lane];
+        }
+        if (a.pack_dedup) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sg == 0) {
+                int slot = tg_slots[lane];
+                bool valid = (slot >= 0);
+                bool is_first = valid;
+                uchar4 mask = uchar4(0xff);
+                if (valid) {
+                    for (ushort j = 0; j < 32; ++j) {
+                        if (tg_slots[j] == slot) {
+                            if (j < lane) is_first = false;
+                            mask[j >> 3] = uchar(j & 7);
+                        }
+                    }
+                }
+                ushort u = simd_prefix_exclusive_sum(ushort(is_first ? 1 : 0));
+                ushort total_hit = simd_sum(ushort(is_first ? 1 : 0));
+                device int2 *hit_jobs = (device int2 *)(routed_out + 32);
+                if (lane >= total_hit)
+                    hit_jobs[lane] = int2(-1, -1);
+                if (is_first)
+                    hit_jobs[u] = int2(slot, as_type<int>(mask));
+            }
+        }
+        return;
+    }
+
+    uint r = g.y, col = g.x * 256 + tid;
     if (!a.skip_x && col < a.width && r < a.live)
         work[size_t(r) * a.width + col] = x[size_t(r) * a.xstride + col];
     if (g.x != 0) return;

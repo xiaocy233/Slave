@@ -155,55 +155,58 @@ inline void sm_gate_row(device float *mid, device const float *x, device const i
                         constant uint4 &a, uint3 g, uint lane, uint sg) {
     uint row = g.x * 4 + sg;
     if (row >= a.y) return;
-    if (a.w == 2) {
-        int2 job = ((device const int2 *)active)[g.y];
-        if (job.x < 0) return;
-        uchar4 slots = as_type<uchar4>(job.y);
-        uint blocks = a.x / 256;
-        size_t base = (size_t(job.x) * a.y + row) * blocks;
-        uint mask = (slots.x < 8 ? 1u : 0u) | (slots.y < 8 ? 2u : 0u) |
-                    (slots.z < 8 ? 4u : 0u) | (slots.w < 8 ? 8u : 0u);
-        if (mask && (mask & (mask - 1u)) == 0u) {
-            uint tok = ctz(mask);
-            uint sl = tok == 0 ? slots.x : (tok == 1 ? slots.y : (tok == 2 ? slots.z : slots.w));
-            device const float *xt = x + size_t(tok) * a.x;
-            float gs = 0.f, us = 0.f;
+    if (a.w == 2 || a.w == 3) {
+        const uint step = (a.w == 3) ? 8u : 32u;
+        for (uint jy = g.y; jy < 32u; jy += step) {
+            int2 job = ((device const int2 *)active)[jy];
+            if (job.x < 0) break;
+            uchar4 slots = as_type<uchar4>(job.y);
+            uint blocks = a.x / 256;
+            size_t base = (size_t(job.x) * a.y + row) * blocks;
+            uint mask = (slots.x < 8 ? 1u : 0u) | (slots.y < 8 ? 2u : 0u) |
+                        (slots.z < 8 ? 4u : 0u) | (slots.w < 8 ? 8u : 0u);
+            if (mask && (mask & (mask - 1u)) == 0u) {
+                uint tok = ctz(mask);
+                uint sl = tok == 0 ? slots.x : (tok == 1 ? slots.y : (tok == 2 ? slots.z : slots.w));
+                device const float *xt = x + size_t(tok) * a.x;
+                float gs = 0.f, us = 0.f;
+                for (uint j = lane; j < a.x / 16; j += 32) {
+                    device const float4 *vp = (device const float4 *)(xt + 16 * j);
+                    float4 vx0 = vp[0], vx1 = vp[1], vx2 = vp[2], vx3 = vp[3];
+                    float sc;
+                    float4 w0, w1, w2, w3;
+                    unpack(gate + base + j / 16, short(j % 16), sc, w0, w1, w2, w3);
+                    gs = fma(sc, sm_dot16_reg(vx0, vx1, vx2, vx3, w0, w1, w2, w3), gs);
+                    unpack(up + base + j / 16, short(j % 16), sc, w0, w1, w2, w3);
+                    us = fma(sc, sm_dot16_reg(vx0, vx1, vx2, vx3, w0, w1, w2, w3), us);
+                }
+                gs = simd_sum(gs);
+                us = simd_sum(us);
+                if (!lane) mid[(size_t(tok) * a.z + sl) * a.y + row] = (gs / (1.f + exp(-gs))) * us;
+                continue;
+            }
+            float g0 = 0.f, g1 = 0.f, g2 = 0.f, g3 = 0.f;
+            float u0 = 0.f, u1 = 0.f, u2 = 0.f, u3 = 0.f;
             for (uint j = lane; j < a.x / 16; j += 32) {
-                device const float4 *vp = (device const float4 *)(xt + 16 * j);
-                float4 vx0 = vp[0], vx1 = vp[1], vx2 = vp[2], vx3 = vp[3];
                 float sc;
                 float4 w0, w1, w2, w3;
                 unpack(gate + base + j / 16, short(j % 16), sc, w0, w1, w2, w3);
-                gs = fma(sc, sm_dot16_reg(vx0, vx1, vx2, vx3, w0, w1, w2, w3), gs);
-                unpack(up + base + j / 16, short(j % 16), sc, w0, w1, w2, w3);
-                us = fma(sc, sm_dot16_reg(vx0, vx1, vx2, vx3, w0, w1, w2, w3), us);
-            }
-            gs = simd_sum(gs);
-            us = simd_sum(us);
-            if (!lane) mid[(size_t(tok) * a.z + sl) * a.y + row] = (gs / (1.f + exp(-gs))) * us;
-            return;
-        }
-        float g0 = 0.f, g1 = 0.f, g2 = 0.f, g3 = 0.f;
-        float u0 = 0.f, u1 = 0.f, u2 = 0.f, u3 = 0.f;
-        for (uint j = lane; j < a.x / 16; j += 32) {
-            float sc;
-            float4 w0, w1, w2, w3;
-            unpack(gate + base + j / 16, short(j % 16), sc, w0, w1, w2, w3);
-            if (slots.x < 8) g0 = fma(sc, sm_dot16(x + 0 * size_t(a.x) + 16 * j, w0, w1, w2, w3), g0);
-            if (slots.y < 8) g1 = fma(sc, sm_dot16(x + 1 * size_t(a.x) + 16 * j, w0, w1, w2, w3), g1);
-            if (slots.z < 8) g2 = fma(sc, sm_dot16(x + 2 * size_t(a.x) + 16 * j, w0, w1, w2, w3), g2);
-            if (slots.w < 8) g3 = fma(sc, sm_dot16(x + 3 * size_t(a.x) + 16 * j, w0, w1, w2, w3), g3);
+                if (slots.x < 8) g0 = fma(sc, sm_dot16(x + 0 * size_t(a.x) + 16 * j, w0, w1, w2, w3), g0);
+                if (slots.y < 8) g1 = fma(sc, sm_dot16(x + 1 * size_t(a.x) + 16 * j, w0, w1, w2, w3), g1);
+                if (slots.z < 8) g2 = fma(sc, sm_dot16(x + 2 * size_t(a.x) + 16 * j, w0, w1, w2, w3), g2);
+                if (slots.w < 8) g3 = fma(sc, sm_dot16(x + 3 * size_t(a.x) + 16 * j, w0, w1, w2, w3), g3);
 
-            unpack(up + base + j / 16, short(j % 16), sc, w0, w1, w2, w3);
-            if (slots.x < 8) u0 = fma(sc, sm_dot16(x + 0 * size_t(a.x) + 16 * j, w0, w1, w2, w3), u0);
-            if (slots.y < 8) u1 = fma(sc, sm_dot16(x + 1 * size_t(a.x) + 16 * j, w0, w1, w2, w3), u1);
-            if (slots.z < 8) u2 = fma(sc, sm_dot16(x + 2 * size_t(a.x) + 16 * j, w0, w1, w2, w3), u2);
-            if (slots.w < 8) u3 = fma(sc, sm_dot16(x + 3 * size_t(a.x) + 16 * j, w0, w1, w2, w3), u3);
+                unpack(up + base + j / 16, short(j % 16), sc, w0, w1, w2, w3);
+                if (slots.x < 8) u0 = fma(sc, sm_dot16(x + 0 * size_t(a.x) + 16 * j, w0, w1, w2, w3), u0);
+                if (slots.y < 8) u1 = fma(sc, sm_dot16(x + 1 * size_t(a.x) + 16 * j, w0, w1, w2, w3), u1);
+                if (slots.z < 8) u2 = fma(sc, sm_dot16(x + 2 * size_t(a.x) + 16 * j, w0, w1, w2, w3), u2);
+                if (slots.w < 8) u3 = fma(sc, sm_dot16(x + 3 * size_t(a.x) + 16 * j, w0, w1, w2, w3), u3);
+            }
+            if (slots.x < 8) { float gs = simd_sum(g0), us = simd_sum(u0); if (!lane) mid[(0 * a.z + slots.x) * a.y + row] = (gs / (1.f + exp(-gs))) * us; }
+            if (slots.y < 8) { float gs = simd_sum(g1), us = simd_sum(u1); if (!lane) mid[(1 * a.z + slots.y) * a.y + row] = (gs / (1.f + exp(-gs))) * us; }
+            if (slots.z < 8) { float gs = simd_sum(g2), us = simd_sum(u2); if (!lane) mid[(2 * a.z + slots.z) * a.y + row] = (gs / (1.f + exp(-gs))) * us; }
+            if (slots.w < 8) { float gs = simd_sum(g3), us = simd_sum(u3); if (!lane) mid[(3 * a.z + slots.w) * a.y + row] = (gs / (1.f + exp(-gs))) * us; }
         }
-        if (slots.x < 8) { float gs = simd_sum(g0), us = simd_sum(u0); if (!lane) mid[(0 * a.z + slots.x) * a.y + row] = (gs / (1.f + exp(-gs))) * us; }
-        if (slots.y < 8) { float gs = simd_sum(g1), us = simd_sum(u1); if (!lane) mid[(1 * a.z + slots.y) * a.y + row] = (gs / (1.f + exp(-gs))) * us; }
-        if (slots.z < 8) { float gs = simd_sum(g2), us = simd_sum(u2); if (!lane) mid[(2 * a.z + slots.z) * a.y + row] = (gs / (1.f + exp(-gs))) * us; }
-        if (slots.w < 8) { float gs = simd_sum(g3), us = simd_sum(u3); if (!lane) mid[(3 * a.z + slots.w) * a.y + row] = (gs / (1.f + exp(-gs))) * us; }
         return;
     }
     uint token = g.z, k = g.y;
@@ -236,7 +239,7 @@ inline void sm_down_row(device float *out, device const float *mid, device const
     uint row = g.x * 4 + sg;
     if (row >= a.y) return;
     uint blocks = a.x / 256;
-    if (a.w != 2) {
+    if (a.w != 2 && a.w != 3) {
         uint token = g.z, k = g.y;
         int id = ((device const int *)jobs)[token * a.z + k];
         if (id < 0) return;
@@ -253,41 +256,44 @@ inline void sm_down_row(device float *out, device const float *mid, device const
         if (!lane) out[(size_t(token) * a.z + k) * a.y + row] = ds;
         return;
     }
-    int2 job = jobs[g.y];
-    if (job.x < 0) return;
-    uchar4 slots = as_type<uchar4>(job.y);
-    size_t base = (size_t(job.x) * a.y + row) * blocks;
-    uint mask = (slots.x < 8 ? 1u : 0u) | (slots.y < 8 ? 2u : 0u) |
-                (slots.z < 8 ? 4u : 0u) | (slots.w < 8 ? 8u : 0u);
-    if (mask && (mask & (mask - 1u)) == 0u) {
-        uint tok = ctz(mask);
-        uint sl = tok == 0 ? slots.x : (tok == 1 ? slots.y : (tok == 2 ? slots.z : slots.w));
-        device const float *mt = mid + (size_t(tok) * a.z + sl) * a.x;
-        float ds = 0.f;
+    const uint step = (a.w == 3) ? 8u : 32u;
+    for (uint jy = g.y; jy < 32u; jy += step) {
+        int2 job = jobs[jy];
+        if (job.x < 0) break;
+        uchar4 slots = as_type<uchar4>(job.y);
+        size_t base = (size_t(job.x) * a.y + row) * blocks;
+        uint mask = (slots.x < 8 ? 1u : 0u) | (slots.y < 8 ? 2u : 0u) |
+                    (slots.z < 8 ? 4u : 0u) | (slots.w < 8 ? 8u : 0u);
+        if (mask && (mask & (mask - 1u)) == 0u) {
+            uint tok = ctz(mask);
+            uint sl = tok == 0 ? slots.x : (tok == 1 ? slots.y : (tok == 2 ? slots.z : slots.w));
+            device const float *mt = mid + (size_t(tok) * a.z + sl) * a.x;
+            float ds = 0.f;
+            for (uint j = lane; j < a.x / 16; j += 32) {
+                float sc;
+                float4 w0, w1, w2, w3;
+                unpack(down + base + j / 16, short(j % 16), sc, w0, w1, w2, w3);
+                ds = fma(sc, sm_dot16(mt + 16 * j, w0, w1, w2, w3), ds);
+            }
+            ds = simd_sum(ds);
+            if (!lane) out[(size_t(tok) * a.z + sl) * a.y + row] = ds;
+            continue;
+        }
+        float d0 = 0.f, d1 = 0.f, d2 = 0.f, d3 = 0.f;
         for (uint j = lane; j < a.x / 16; j += 32) {
             float sc;
             float4 w0, w1, w2, w3;
             unpack(down + base + j / 16, short(j % 16), sc, w0, w1, w2, w3);
-            ds = fma(sc, sm_dot16(mt + 16 * j, w0, w1, w2, w3), ds);
+            if (slots.x < 8) d0 = fma(sc, sm_dot16(mid + (0 * a.z + slots.x) * size_t(a.x) + 16 * j, w0, w1, w2, w3), d0);
+            if (slots.y < 8) d1 = fma(sc, sm_dot16(mid + (1 * a.z + slots.y) * size_t(a.x) + 16 * j, w0, w1, w2, w3), d1);
+            if (slots.z < 8) d2 = fma(sc, sm_dot16(mid + (2 * a.z + slots.z) * size_t(a.x) + 16 * j, w0, w1, w2, w3), d2);
+            if (slots.w < 8) d3 = fma(sc, sm_dot16(mid + (3 * a.z + slots.w) * size_t(a.x) + 16 * j, w0, w1, w2, w3), d3);
         }
-        ds = simd_sum(ds);
-        if (!lane) out[(size_t(tok) * a.z + sl) * a.y + row] = ds;
-        return;
+        if (slots.x < 8) { float ds = simd_sum(d0); if (!lane) out[(0 * a.z + slots.x) * a.y + row] = ds; }
+        if (slots.y < 8) { float ds = simd_sum(d1); if (!lane) out[(1 * a.z + slots.y) * a.y + row] = ds; }
+        if (slots.z < 8) { float ds = simd_sum(d2); if (!lane) out[(2 * a.z + slots.z) * a.y + row] = ds; }
+        if (slots.w < 8) { float ds = simd_sum(d3); if (!lane) out[(3 * a.z + slots.w) * a.y + row] = ds; }
     }
-    float d0 = 0.f, d1 = 0.f, d2 = 0.f, d3 = 0.f;
-    for (uint j = lane; j < a.x / 16; j += 32) {
-        float sc;
-        float4 w0, w1, w2, w3;
-        unpack(down + base + j / 16, short(j % 16), sc, w0, w1, w2, w3);
-        if (slots.x < 8) d0 = fma(sc, sm_dot16(mid + (0 * a.z + slots.x) * size_t(a.x) + 16 * j, w0, w1, w2, w3), d0);
-        if (slots.y < 8) d1 = fma(sc, sm_dot16(mid + (1 * a.z + slots.y) * size_t(a.x) + 16 * j, w0, w1, w2, w3), d1);
-        if (slots.z < 8) d2 = fma(sc, sm_dot16(mid + (2 * a.z + slots.z) * size_t(a.x) + 16 * j, w0, w1, w2, w3), d2);
-        if (slots.w < 8) d3 = fma(sc, sm_dot16(mid + (3 * a.z + slots.w) * size_t(a.x) + 16 * j, w0, w1, w2, w3), d3);
-    }
-    if (slots.x < 8) { float ds = simd_sum(d0); if (!lane) out[(0 * a.z + slots.x) * a.y + row] = ds; }
-    if (slots.y < 8) { float ds = simd_sum(d1); if (!lane) out[(1 * a.z + slots.y) * a.y + row] = ds; }
-    if (slots.z < 8) { float ds = simd_sum(d2); if (!lane) out[(2 * a.z + slots.z) * a.y + row] = ds; }
-    if (slots.w < 8) { float ds = simd_sum(d3); if (!lane) out[(3 * a.z + slots.w) * a.y + row] = ds; }
 }
 
 #define SM_GATE_ZERO_SPILL(type, fn) \
