@@ -6,6 +6,7 @@
 #include <charconv>
 #include <cstdio>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <map>
 #include <memory>
@@ -140,7 +141,7 @@ int gguf_command(int argc, char **argv) {
         std::string_view key(argv[i]);
         if (key == "--help") {
             std::cout
-                << "slave-cli generate --model MODEL.gguf --prompt TEXT [--chat]\n"
+                << "slave-cli generate --model MODEL.gguf (--prompt TEXT | --prompt-file FILE) [--chat]\n"
                    "  --draft FILE.gguf      matching DFlash or trained MTP weights\n"
                    "                         default: embedded MTP when present, otherwise history "
                    "lookup\n"
@@ -156,6 +157,9 @@ int gguf_command(int argc, char **argv) {
                    "  --expert-prefetch N    maximum predicted expert loads per layer (default: 8)\n"
                    "  --cpu-expert-cap N     maximum CPU misses per decode layer when slots suffice (default: 8)\n"
                    "  --expert-threads N     CPU expert workers including their coordinator (default: --threads)\n"
+                   "  --kv-ssd-dir DIR       archive QSA attention KV pages to SSD directory DIR\n"
+                   "  --kv-gpu-mb N          GPU QSA KV slot cache budget in MiB (-1: auto, 0: stage only)\n"
+                   "  --kv-host-mb N         host QSA KV page cache budget in MiB (-1: auto, 0: off)\n"
                    "  --cpu-kv               keep attention KV and its attention computation on CPU\n"
                    "  --threads N            CPU threads (default: 8)\n";
             return 0;
@@ -181,6 +185,13 @@ int gguf_command(int argc, char **argv) {
             o.draft = v;
         else if (key == "--prompt")
             o.prompt = v;
+        else if (key == "--prompt-file") {
+            std::ifstream in(std::filesystem::path(std::u8string_view(reinterpret_cast<const char8_t *>(v))),
+                             std::ios::binary);
+            if (!in)
+                throw std::runtime_error(std::string("Failed to open --prompt-file: ") + v);
+            o.prompt.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+        }
         else if (key == "--ubatch")
             o.prefill_rows = integer(v, 1, 2048);
         else if (key == "--mtp-vocab-tiles")
@@ -205,6 +216,12 @@ int gguf_command(int argc, char **argv) {
             o.cpu_expert_cap = integer(v, 0, 1024);
         else if (key == "--expert-threads")
             o.expert_threads = integer(v, 1, 1024);
+        else if (key == "--kv-ssd-dir")
+            o.kv_ssd_dir = v;
+        else if (key == "--kv-gpu-mb")
+            o.kv_gpu_mb = integer(v, -1, 65536);
+        else if (key == "--kv-host-mb")
+            o.kv_host_mb = integer(v, -1, 262144);
         else
             throw std::invalid_argument("Unknown option " + std::string(key));
     }

@@ -19,6 +19,13 @@
 #include <immintrin.h>
 #endif
 #endif
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <memoryapi.h>
+#endif
 
 namespace slave::native {
 Tensor *Plan::qwen4_pick(Tensor *x) {
@@ -213,7 +220,27 @@ static void hash_ple_rows(const Shape &s, int pos, std::span<const int> tokens,
         }
     }
 }
-static void read_ple_rows(Tensor *table, std::span<const int> rows, float *dst, bool packed = false) {
+static void prefetch_ple_pages(const char *base, size_t stride, std::span<const int> rows) {
+#ifdef _WIN32
+    if (rows.empty() || stride == 0) return;
+    constexpr size_t batch = 256;
+    WIN32_MEMORY_RANGE_ENTRY entries[batch];
+    for (size_t start = 0; start < rows.size(); start += batch) {
+        const size_t n = std::min<size_t>(batch, rows.size() - start);
+        for (size_t k = 0; k < n; ++k) {
+            entries[k].VirtualAddress = const_cast<char *>(base + size_t(rows[start + k]) * stride);
+            entries[k].NumberOfBytes = stride;
+        }
+        PrefetchVirtualMemory(GetCurrentProcess(), n, entries, 0);
+    }
+#else
+    (void)base;
+    (void)stride;
+    (void)rows;
+#endif
+}
+static void read_ple_rows(Tensor *table, std::span<const int> rows, float *dst, bool packed = false, bool warm = false) {
+    if (!warm) prefetch_ple_pages(static_cast<const char *>(table->data), table->nb[1], rows);
     const auto width = size_t(table->ne[0]);
     auto decode = ggml_get_type_traits(table->type)->to_float;
     for (size_t j = 0; j < rows.size(); ++j) {
@@ -244,7 +271,7 @@ void Plan::hash(int pos, std::span<const int> tokens) {
     }
     model.prefetch_rows(*ple_table, rows);
 #endif
-    read_ple_rows(ple_table, rows, dst, packed);
+    read_ple_rows(ple_table, rows, dst, packed, model.is_ple_warm());
     if (ple_staging) ggml_backend_tensor_set_async(devices.fast(), ple_input, dst, 0, bytes);
     else ggml_backend_tensor_set(ple_input, dst, 0, bytes);
 }
@@ -282,6 +309,7 @@ void Runner::advise_ple(int pos, std::span<const int> tokens) {
 #ifdef SLAVE_HAS_CUDA
 struct PleGraphLookup {
     const Shape &shape;
+    const Weights *owner = nullptr;
     Tensor *table;
     std::vector<int> &history;
     int tokens;
@@ -296,8 +324,8 @@ struct PleGraphLookup {
     static void check(cudaError_t status) {
         if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
     }
-    PleGraphLookup(const Shape &s, Tensor *weight, std::vector<int> &past, int count)
-        : shape(s), table(weight), history(past), tokens(count), rows(count * s.moduli.size()) {
+    PleGraphLookup(const Shape &s, const Weights *w, Tensor *weight, std::vector<int> &past, int count)
+        : shape(s), owner(w), table(weight), history(past), tokens(count), rows(count * s.moduli.size()) {
         if (count < 1 || count > 16)
             throw std::invalid_argument("Unsupported PLE mailbox token count");
         const size_t header_bytes = (sizeof(PleMailbox) + 127) & ~size_t(127);
@@ -316,6 +344,9 @@ struct PleGraphLookup {
         if (host_alloc) cudaFreeHost(host_alloc);
     }
 };
+bool ple_needs_async_service(const PleGraphLookup &p) {
+    return p.expected_seq < 4;
+}
 void service_ple_lookup(PleGraphLookup &p) {
     if (p.host_box->timed_out)
         throw std::runtime_error("PLE mailbox timed out");
@@ -336,6 +367,8 @@ void service_ple_lookup(PleGraphLookup &p) {
     hash_ple_rows(p.shape, pos, {p.host_box->tokens, size_t(count)}, p.history, p.rows);
     const auto *base = static_cast<const char *>(p.table->data);
     const size_t stride = p.table->nb[1];
+    if (!p.owner || !p.owner->is_ple_warm())
+        prefetch_ple_pages(base, stride, p.rows);
 #if defined(_M_X64) || defined(__x86_64__)
     for (size_t j = 0; j < p.rows.size(); ++j) {
         const char *src = base + size_t(p.rows[j]) * stride;
@@ -365,7 +398,7 @@ Tensor *Plan::ple_embedding(Tensor *dependency, Tensor *published) {
         table->buffer && ggml_backend_buffer_is_host(table->buffer) && ggml_is_contiguous(table)) {
         if (pass == Pass::Verify && draft_ids && control && !mem.host_buffer && n <= 16) {
             if (!published) {
-                ple_graph_lookup = std::make_shared<PleGraphLookup>(s, table, mem.token_history, n);
+                ple_graph_lookup = std::make_shared<PleGraphLookup>(s, &model, table, mem.token_history, n);
                 published = ple_mailbox_publish(c, ids, positions, ple_graph_lookup->dev_box);
                 ggml_backend_sched_set_tensor_backend(sched, published, devices.fast());
                 expand(published);
@@ -469,7 +502,15 @@ Tensor *Plan::ple(int i, Tensor *x, Tensor *emb) {
 }
 void Plan::qwen4() {
     if (!ids) ids = input(GGML_TYPE_I32, n);
-    mask = make_mask(0);
+    bool need_dense_mask = false;
+    for (int i = 0; i < s.layers; ++i) {
+        if (!s.recurrent[i] && (s.swa.empty() || !s.swa[i]) &&
+            !(mem.kv_ssd && mem.layers[i].pooled_index_keys) &&
+            !(mem.layers[i].index_keys && window > s.index_budget))
+            need_dense_mask = true;
+    }
+    if (need_dense_mask)
+        mask = make_mask(0);
     if (!s.swa.empty()) swa_mask = make_mask(s.window);
     auto *emb = token_rows(target.get("token_embd.weight"));
     auto *x = ggml_repeat_4d(c, ggml_reshape_3d(c, emb, s.hidden, 1, n), s.hidden, s.hc, n, 1);
@@ -480,7 +521,7 @@ void Plan::qwen4() {
         auto *table = model.get("per_layer_token_embd.weight");
         if (table->type == GGML_TYPE_IQ4_NL && table->buffer && ggml_backend_buffer_is_host(table->buffer) &&
             ggml_is_contiguous(table)) {
-            ple_graph_lookup = std::make_shared<PleGraphLookup>(s, table, mem.token_history, n);
+            ple_graph_lookup = std::make_shared<PleGraphLookup>(s, &model, table, mem.token_history, n);
             ple_pending = ple_mailbox_publish(c, ids, positions, ple_graph_lookup->dev_box);
             ggml_backend_sched_set_tensor_backend(sched, ple_pending, devices.fast());
             expand(ple_pending);
@@ -565,12 +606,321 @@ void select_blocks(Tensor *dst, int ith, int nth, void *data) {
         std::fill(out + complete * pool, out + visible, ggml_fp16_t(0));
     }
 }
+// CPU fallbacks for compact incremental QSA index pooling & cell selection.
+void update_index_keys_cpu(Tensor *dst, int ith, int, void *userdata) {
+    if (ith != 0) return;
+    auto *k_raw = dst->src[0];
+    auto *raw_ring = dst->src[1];
+    auto *pooled = dst->src[2];
+    auto *k_norm = dst->src[3];
+    auto *positions = dst->src[4];
+    const int d = int(k_raw->ne[0]), n_tokens = int(k_raw->ne[1]);
+    const int ring_cap = int(raw_ring->ne[1]), max_groups = int(pooled->ne[1]);
+    const int rot_dims = dst->op_params[6];
+    float eps = 1e-6f, theta_scale = 1.0f;
+    std::memcpy(&eps, dst->op_params + 7, sizeof(float));
+    std::memcpy(&theta_scale, dst->op_params + 14, sizeof(float));
+
+    const auto *pos = static_cast<const int32_t *>(positions->data);
+    const auto *norm_w = static_cast<const float *>(k_norm->data);
+    auto *ring_f16 = static_cast<ggml_fp16_t *>(raw_ring->data);
+    auto *pool_f16 = static_cast<ggml_fp16_t *>(pooled->data);
+
+    for (int r = 0; r < n_tokens; ++r) {
+        const auto *src = reinterpret_cast<const float *>(static_cast<const char *>(k_raw->data) + size_t(r) * k_raw->nb[1]);
+        int slot = pos[r] % ring_cap;
+        if (slot < 0) slot += ring_cap;
+        auto *ring_row = ring_f16 + size_t(slot) * d;
+        for (int j = 0; j < d; ++j) ring_row[j] = ggml_fp32_to_fp16(src[j]);
+    }
+    const int b_start = pos[0] / 4, b_end = (pos[0] + n_tokens) / 4;
+    std::vector<float> buf(static_cast<size_t>(d));
+    for (int b = b_start; b < b_end && b < max_groups; ++b) {
+        float sq = 0.0f;
+        for (int j = 0; j < d; ++j) {
+            float sum = 0.0f;
+            for (int m = 0; m < 4; ++m)
+                sum += ggml_fp16_to_fp32(ring_f16[size_t((4 * b + m) % ring_cap) * d + j]);
+            buf[j] = sum * 0.25f;
+            sq += buf[j] * buf[j];
+        }
+        const float inv = 1.0f / std::sqrt(sq / float(d) + eps);
+        for (int j = 0; j < d; ++j) buf[j] = buf[j] * inv * norm_w[j];
+        auto *out = pool_f16 + size_t(b) * d;
+        const int half_rot = rot_dims / 2;
+        for (int j = 0; j < half_rot; ++j) {
+            const float th = float(4 * b) * std::pow(theta_scale, float(j));
+            const float c = std::cos(th), sn = std::sin(th);
+            out[j] = ggml_fp32_to_fp16(buf[j] * c - buf[j + half_rot] * sn);
+            out[j + half_rot] = ggml_fp32_to_fp16(buf[j] * sn + buf[j + half_rot] * c);
+        }
+        for (int j = rot_dims; j < d; ++j) out[j] = ggml_fp32_to_fp16(buf[j]);
+    }
+    *static_cast<int32_t *>(dst->data) = 1;
+    (void)userdata;
+}
+
+void select_cells_cpu(Tensor *dst, int ith, int nth, void *data) {
+    auto *scores = dst->src[0];
+    const auto *p = static_cast<const int *>(dst->src[1]->data);
+    const int pool = int(intptr_t(data) & 0xffff), top = int(uintptr_t(data) >> 16);
+    const int n_sel = int(dst->ne[0]);
+    std::vector<int> order(static_cast<size_t>(scores->ne[0]));
+    for (int row = ith; row < dst->ne[1]; row += nth) {
+        const int visible = p[row] + 1, complete = visible / pool;
+        auto *out = reinterpret_cast<int32_t *>(static_cast<char *>(dst->data) + size_t(row) * dst->nb[1]);
+        std::fill_n(out, n_sel, -1);
+        if (complete <= top) {
+            for (int c = 0; c < std::min(visible, n_sel); ++c) out[c] = c;
+            continue;
+        }
+        const auto *probs = reinterpret_cast<const float *>(
+            static_cast<const char *>(scores->data) + size_t(row) * scores->nb[1]);
+        std::iota(order.begin(), order.begin() + complete, 0);
+        std::partial_sort(
+            order.begin(), order.begin() + top, order.begin() + complete,
+            [&](int a, int b) {
+                const float va = std::max(probs[a], 0.0f), vb = std::max(probs[b], 0.0f);
+                return va == vb ? a < b : va > vb;
+            });
+        std::sort(order.begin(), order.begin() + top);
+        for (int j = 0; j < top; ++j)
+            for (int m = 0; m < pool; ++m)
+                out[j * pool + m] = order[j] * pool + m;
+        for (int m = 0; m < pool - 1 && complete * pool + m < visible; ++m)
+            out[top * pool + m] = complete * pool + m;
+    }
+}
 } // namespace
+
 Tensor *Plan::store_index_keys(int i, Tensor *x) {
+    if (mem.layers[i].pooled_index_keys) {
+        const int r = s.ratios[i + s.first_layer];
+        auto *k_raw = project(i, "indexer.k_proj.weight", x);
+        auto *k_norm = weight(i, "indexer.k_norm.weight");
+#ifdef SLAVE_HAS_CUDA
+        if (devices.gpu && !mem.host_buffer && k_norm->type == GGML_TYPE_F32) {
+            auto *upd = qsa_cuda_update_index_keys(c, k_raw, mem.layers[i].index_keys,
+                                                   mem.layers[i].pooled_index_keys, k_norm,
+                                                   positions, r, s.rot, s.eps, s.base);
+            ggml_backend_sched_set_tensor_backend(sched, upd, devices.fast());
+            expand(upd);
+            return upd;
+        }
+#endif
+        Tensor *args[]{k_raw, mem.layers[i].index_keys, mem.layers[i].pooled_index_keys, k_norm, positions};
+        auto *upd = ggml_custom_4d(c, GGML_TYPE_I32, 1, 1, 1, 1, args, 5, update_index_keys_cpu, 1, nullptr);
+        const float theta_scale = std::pow(s.base, -2.0f / float(s.rot));
+        upd->op_params[6] = s.rot;
+        std::memcpy(upd->op_params + 7, &s.eps, sizeof(float));
+        std::memcpy(upd->op_params + 14, &theta_scale, sizeof(float));
+        ggml_backend_sched_set_tensor_backend(sched, upd, devices.cpu.get());
+        expand(upd);
+        return upd;
+    }
     auto *raw =
         ggml_set_rows(c, mem.layers[i].index_keys, project(i, "indexer.k_proj.weight", x), positions);
     expand(raw);
     return raw;
+}
+
+Tensor *Plan::qsa_select(int i, Tensor *x, Tensor *index_dep) {
+    const int r = s.ratios[i + s.first_layer], d = s.index_dim, heads = s.index_heads;
+    const int groups = (window + r - 1) / r;
+    auto *pooled = ggml_view_2d(c, mem.layers[i].pooled_index_keys, d, groups,
+                                mem.layers[i].pooled_index_keys->nb[1], 0);
+    auto *q = ggml_reshape_3d(c, project(i, "indexer.q_proj.weight", x), d, heads, n);
+    q = rope(norm(q, weight(i, "indexer.q_norm.weight")));
+    const int top = s.index_budget / r;
+    const int n_sel = top * r + (r - 1);
+
+    auto select_tile = [&](Tensor *q_flat, Tensor *pos_tile, int rows) -> Tensor * {
+        auto *scores = ggml_relu(c, mm(pooled, q_flat));
+        Tensor *total = nullptr;
+        for (int j = 0; j < heads; ++j) {
+            auto *v = ggml_view_2d(c, scores, groups, rows, heads * scores->nb[1], j * scores->nb[1]);
+            total = total ? ggml_add(c, total, v) : ggml_cont(c, v);
+        }
+#ifdef SLAVE_HAS_CUDA
+        if (devices.gpu && !mem.host_buffer && s.index_budget >= r) {
+            if (!ggml_is_contiguous(total))
+                total = ggml_cont(c, total);
+            auto *sel = qsa_cuda_select_cells(c, total, pos_tile, index_dep, r, top);
+            ggml_backend_sched_set_tensor_backend(sched, sel, devices.fast());
+            return sel;
+        }
+#endif
+        Tensor *args[]{total, pos_tile, index_dep};
+        auto packed = uintptr_t(top) << 16 | unsigned(r);
+        auto *sel = ggml_custom_4d(c, GGML_TYPE_I32, n_sel, rows, 1, 1, args, index_dep ? 3 : 2,
+                                   select_cells_cpu, GGML_N_TASKS_MAX, reinterpret_cast<void *>(packed));
+        ggml_backend_sched_set_tensor_backend(sched, sel, devices.cpu.get());
+        return sel;
+    };
+
+    const int rank_tile = groups > 16384 ? 32 : 64;
+    if (groups > 4096 && n > rank_tile) {
+        auto *q2 = ggml_reshape_2d(c, q, d, heads * n);
+        std::vector<Tensor *> parts;
+        parts.reserve((n + rank_tile - 1) / rank_tile);
+        for (int first = 0; first < n; first += rank_tile) {
+            const int rows = std::min(rank_tile, n - first);
+            auto *qt = ggml_view_2d(c, q2, d, heads * rows, q2->nb[1], size_t(first * heads) * q2->nb[1]);
+            auto *pt = ggml_view_1d(c, positions, rows, size_t(first) * sizeof(int32_t));
+            parts.push_back(select_tile(qt, pt, rows));
+        }
+        while (parts.size() > 1) {
+            std::vector<Tensor *> merged;
+            merged.reserve((parts.size() + 1) / 2);
+            for (size_t k = 0; k < parts.size(); k += 2) {
+                if (k + 1 < parts.size()) {
+                    auto *cat = ggml_concat(c, parts[k], parts[k + 1], 1);
+#ifdef SLAVE_HAS_CUDA
+                    if (devices.gpu && !mem.host_buffer && s.index_budget >= r)
+                        ggml_backend_sched_set_tensor_backend(sched, cat, devices.fast());
+#endif
+                    merged.push_back(cat);
+                } else {
+                    merged.push_back(parts[k]);
+                }
+            }
+            parts.swap(merged);
+        }
+        return parts[0];
+    }
+    return select_tile(ggml_reshape_2d(c, q, d, heads * n), positions, n);
+}
+
+Tensor *Plan::attention_qsa_ssd(int i, Tensor *x) {
+    const int global_layer = i + s.first_layer;
+    const int r = s.ratios[global_layer];
+    const bool gated = model.architecture.gated_query;
+    const bool cpu = mem.host_buffer && mem.layers[i].pooled_index_keys->buffer == mem.host_buffer.get();
+    bool packed_gate = false;
+#ifdef SLAVE_HAS_CUDA
+    if (s.hc > 1 && devices.gpu && pass == Pass::Verify && n <= 4)
+        packed_gate = gated && weight(i, "attn_output.weight")->type == GGML_TYPE_Q8_0;
+#endif
+
+    // Compute QSA index update + sparse selection first so decode mailbox overlaps host/SSD I/O with QKV math.
+    auto *idx_dep = store_index_keys(i, x);
+    Tensor *sel = window > s.index_budget ? qsa_select(i, x, idx_dep) : nullptr;
+
+    const bool use_mailbox = pass != Pass::Prefill && pass != Pass::WarmPrefill &&
+                             mem.kv_ssd->can_use_mailbox(devices, cpu, global_layer, n, s.index_budget, r);
+    Tensor *pub_node = nullptr;
+    if (use_mailbox) {
+        pub_node = mem.kv_ssd->mailbox_publish_gather(c, sched, devices, global_layer, window,
+                                                      s.index_budget, r, positions,
+                                                      sel ? sel : idx_dep, sel != nullptr);
+        expand(pub_node);
+    }
+
+    auto *full = project(i, "attn_q.weight", x, !packed_gate);
+    const size_t stride = s.head_dim * full->nb[0] * (gated ? 2 : 1);
+    auto *q = ggml_view_3d(c, full, s.head_dim, s.heads, n, stride, full->nb[1], 0);
+    q = rope(norm(q, weight(i, "attn_q_norm.weight")));
+    auto *k_cur = rope(norm(ggml_reshape_3d(c, project(i, "attn_k.weight", x), s.head_dim, s.kv_heads, n),
+                            weight(i, "attn_k_norm.weight")));
+    auto *v_cur = ggml_reshape_3d(c, project(i, "attn_v.weight", x), s.head_dim, s.kv_heads, n);
+
+    auto perm = [&](Tensor *t) { return ggml_permute(c, t, 0, 2, 1, 3); };
+    const float scale = 1.f / std::sqrt(float(s.head_dim));
+    Tensor *a = nullptr;
+
+    if (use_mailbox) {
+        auto tile = mem.kv_ssd->mailbox_finish_gather(c, sched, devices, global_layer, window,
+                                                      s.index_budget, r, pub_node, k_cur, v_cur);
+        auto *keys = perm(tile.k), *values = perm(tile.v);
+        auto attend = [&](Tensor *query, Tensor *visible) {
+            return ggml_flash_attn_ext(c, perm(query), keys, values, visible, scale, 0, 0);
+        };
+        if (pass == Pass::Verify && n > 1) {
+            for (int row = 0; row < n; ++row) {
+                auto *q_one = ggml_view_3d(c, q, q->ne[0], q->ne[1], 1, q->nb[1], q->nb[2], size_t(row) * q->nb[2]);
+                auto *m_one = ggml_view_2d(c, tile.mask, tile.cap, 1, tile.mask->nb[1], size_t(row) * tile.mask->nb[1]);
+                auto *one = attend(q_one, m_one);
+                a = a ? ggml_concat(c, a, one, 2) : one;
+            }
+        } else {
+            a = attend(q, tile.mask);
+        }
+    } else {
+        const int max_tile = mem.kv_ssd->max_prefill_tile_rows(window);
+        const int tile_rows = (sel && n > max_tile) ? max_tile : n;
+        Tensor *written_dep = nullptr;
+        if (tile_rows < n) {
+            written_dep = mem.kv_ssd->write_batch(c, sched, devices, global_layer, k_cur, v_cur, positions, sel);
+            expand(written_dep);
+        }
+
+        int next_prefill_layer = -1;
+        if (pass == Pass::Prefill && n >= 128 && window > s.index_budget) {
+            for (int j = i + 1; j < s.layers; ++j) {
+                if (!s.recurrent[j] && s.ratios[j + s.first_layer] > 0) {
+                    next_prefill_layer = j + s.first_layer;
+                    break;
+                }
+            }
+        }
+
+        for (int first = 0; first < n; first += tile_rows) {
+            const int rows = std::min(tile_rows, n - first);
+            auto *q_tile = rows == n
+                ? q
+                : ggml_view_3d(c, q, q->ne[0], q->ne[1], rows, q->nb[1], q->nb[2], size_t(first) * q->nb[2]);
+            auto *pos_tile = rows == n
+                ? positions
+                : ggml_view_1d(c, positions, rows, size_t(first) * sizeof(int32_t));
+            auto *sel_tile = (!sel || rows == n)
+                ? sel
+                : ggml_view_2d(c, sel, sel->ne[0], rows, sel->nb[1], size_t(first) * sel->nb[1]);
+
+            auto tile = mem.kv_ssd->gather_tile(c, sched, devices, global_layer, window, s.index_budget, r,
+                                                k_cur, v_cur, positions, written_dep, sel_tile, pos_tile,
+                                                first == 0 ? next_prefill_layer : -1, first + rows == n);
+            auto *keys = perm(tile.k), *values = perm(tile.v);
+            auto attend = [&](Tensor *query, Tensor *visible) {
+                auto *res = ggml_flash_attn_ext(c, perm(query), keys, values, visible, scale, 0, 0);
+                if (cpu || !devices.gpu)
+                    ggml_backend_sched_set_tensor_backend(sched, res, devices.cpu.get());
+                return res;
+            };
+
+            Tensor *part = nullptr;
+            if (pass == Pass::Verify && devices.gpu && !cpu && rows > 1) {
+                for (int row = 0; row < rows; ++row) {
+                    auto *q_one = ggml_view_3d(c, q_tile, q_tile->ne[0], q_tile->ne[1], 1,
+                                               q_tile->nb[1], q_tile->nb[2], size_t(row) * q_tile->nb[2]);
+                    auto *m_one = ggml_view_2d(c, tile.mask, tile.cap, 1,
+                                               tile.mask->nb[1], size_t(row) * tile.mask->nb[1]);
+                    auto *one = attend(q_one, m_one);
+                    part = part ? ggml_concat(c, part, one, 2) : one;
+                }
+            } else {
+                part = attend(q_tile, tile.mask);
+            }
+            a = a ? ggml_concat(c, a, part, 2) : part;
+        }
+    }
+
+    a = ggml_reshape_2d(c, a, s.head_dim * s.heads, n);
+#ifdef SLAVE_HAS_CUDA
+    if (packed_gate && ggml_is_contiguous(a) && a->ne[0] % 128 == 0 && full->nb[0] == sizeof(float)) {
+        auto *w = weight(i, "attn_output.weight");
+        auto *q8 = attention_gate_q8(c, a, full, s.head_dim);
+        const bool small_q8 = n >= 2 && n <= 4 && w->ne[0] <= 4096 && w->ne[1] <= 4096;
+        auto *out = small_q8 ? dense_q8_rows(c, w, q8) : round_q8_product(c, w, q8);
+        ggml_backend_sched_set_tensor_backend(sched, q8, devices.fast());
+        ggml_backend_sched_set_tensor_backend(sched, out, devices.fast());
+        return out;
+    }
+#endif
+    if (gated) {
+        auto *g = ggml_view_3d(c, full, s.head_dim, s.heads, n, stride, full->nb[1], stride / 2);
+        a = ggml_mul(c, a, ggml_sigmoid(c, ggml_cont_2d(c, g, s.head_dim * s.heads, n)));
+    }
+    return project(i, "attn_output.weight", a);
 }
 Tensor *Plan::qsa(int i, Tensor *x) {
     int r = s.ratios[i + s.first_layer], d = s.index_dim, heads = s.index_heads,
@@ -579,18 +929,25 @@ Tensor *Plan::qsa(int i, Tensor *x) {
     if (window <= s.index_budget)
         return mask;
     Tensor *pooled = nullptr;
-    auto *all = ggml_view_2d(c, raw, d, groups * r, raw->nb[1], 0);
-    auto *rows = ggml_cast(c, all, GGML_TYPE_F32);
-    for (int j = 0; j < r; ++j) {
-        auto *part = ggml_view_2d(c, rows, d, groups, r * rows->nb[1], j * rows->nb[1]);
-        pooled = pooled ? ggml_add(c, pooled, part) : ggml_cont(c, part);
+    Tensor *index_dep = nullptr;
+    if (mem.layers[i].pooled_index_keys) {
+        pooled = ggml_view_2d(c, mem.layers[i].pooled_index_keys, d, groups,
+                              mem.layers[i].pooled_index_keys->nb[1], 0);
+        index_dep = raw;
+    } else {
+        auto *all = ggml_view_2d(c, raw, d, groups * r, raw->nb[1], 0);
+        auto *rows = ggml_cast(c, all, GGML_TYPE_F32);
+        for (int j = 0; j < r; ++j) {
+            auto *part = ggml_view_2d(c, rows, d, groups, r * rows->nb[1], j * rows->nb[1]);
+            pooled = pooled ? ggml_add(c, pooled, part) : ggml_cont(c, part);
+        }
+        pooled = ggml_scale(c, pooled, 1.f / r);
+        pooled = norm(pooled, weight(i, "indexer.k_norm.weight"));
+        auto *pp = ggml_cast(c, ggml_arange(c, 0, float(groups * r), float(r)), GGML_TYPE_I32);
+        pooled = ggml_rope_ext(c, ggml_reshape_3d(c, pooled, d, 1, groups), pp, nullptr, s.rot,
+                               GGML_ROPE_TYPE_NEOX, 0, s.base, 1, 0, 1, 32, 1);
+        pooled = ggml_reshape_2d(c, ggml_cast(c, pooled, GGML_TYPE_F16), d, groups);
     }
-    pooled = ggml_scale(c, pooled, 1.f / r);
-    pooled = norm(pooled, weight(i, "indexer.k_norm.weight"));
-    auto *pp = ggml_cast(c, ggml_arange(c, 0, float(groups * r), float(r)), GGML_TYPE_I32);
-    pooled = ggml_rope_ext(c, ggml_reshape_3d(c, pooled, d, 1, groups), pp, nullptr, s.rot,
-                           GGML_ROPE_TYPE_NEOX, 0, s.base, 1, 0, 1, 32, 1);
-    pooled = ggml_reshape_2d(c, ggml_cast(c, pooled, GGML_TYPE_F16), d, groups);
     auto *q = ggml_reshape_3d(c, project(i, "indexer.q_proj.weight", x), d, heads, n);
     q = rope(norm(q, weight(i, "indexer.q_norm.weight")));
     auto *scores = ggml_relu(c, mm(pooled, ggml_reshape_2d(c, q, d, heads * n)));
@@ -607,8 +964,8 @@ Tensor *Plan::qsa(int i, Tensor *x) {
     }
 #endif
 #ifdef SLAVE_HAS_CUDA
-    if (devices.gpu && !mem.host_buffer && groups <= 1024 && s.index_budget >= r) {
-        auto *node = qsa_block_mask(c, total, positions, window, r, s.index_budget / r);
+    if (devices.gpu && !mem.host_buffer && groups > 0 && s.index_budget >= r) {
+        auto *node = qsa_block_mask(c, total, positions, window, r, s.index_budget / r, index_dep);
         ggml_backend_sched_set_tensor_backend(sched, node, devices.fast());
         return node;
     }

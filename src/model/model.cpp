@@ -12,17 +12,20 @@
 extern "C" { GGML_BACKEND_API void slave_cuda_prepare_prefill_blas(ggml_backend_t, int, int, int); }
 #endif
 #include <array>
+#include <atomic>
 #include <charconv>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <limits>
 #include <cstdio>
+#include <thread>
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <memoryapi.h>
 #else
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -789,7 +792,69 @@ void Weights::place_tensors(Devices &dev, int gpu_layers, bool cpu_experts, bool
     }
 #endif
 }
-Weights::~Weights() = default;
+class PleWarmer {
+    std::atomic<bool> stop{false};
+    std::atomic<bool> complete{false};
+    std::thread worker;
+  public:
+    PleWarmer(const void *base, size_t bytes) {
+        if (!base || bytes == 0) return;
+        worker = std::thread([this, base, bytes] {
+#ifdef _WIN32
+            SYSTEM_INFO si{};
+            GetSystemInfo(&si);
+            const uintptr_t page = si.dwPageSize ? si.dwPageSize : 4096;
+            const uintptr_t start = reinterpret_cast<uintptr_t>(base) & ~(page - 1);
+            const uintptr_t end = (reinterpret_cast<uintptr_t>(base) + bytes + page - 1) & ~(page - 1);
+            constexpr size_t chunk = 256ull << 20;
+            bool all_done = true;
+            for (uintptr_t cur = start; cur < end; cur += chunk) {
+                if (stop.load(std::memory_order_relaxed) || expert_pack_budget() < (3ull << 30)) {
+                    all_done = false;
+                    break;
+                }
+                const size_t len = std::min<size_t>(chunk, end - cur);
+                WIN32_MEMORY_RANGE_ENTRY entry{reinterpret_cast<void *>(cur), len};
+                PrefetchVirtualMemory(GetCurrentProcess(), 1, &entry, 0);
+            }
+            if (all_done) complete.store(true, std::memory_order_release);
+#elif defined(POSIX_MADV_WILLNEED)
+            const long ps = sysconf(_SC_PAGESIZE);
+            if (ps > 0) {
+                const uintptr_t page = uintptr_t(ps);
+                const uintptr_t start = reinterpret_cast<uintptr_t>(base) & ~(page - 1);
+                const uintptr_t end = (reinterpret_cast<uintptr_t>(base) + bytes + page - 1) & ~(page - 1);
+                posix_madvise(reinterpret_cast<void *>(start), end - start, POSIX_MADV_WILLNEED);
+            }
+#endif
+        });
+    }
+    bool done() const { return complete.load(std::memory_order_acquire); }
+    void wait() {
+        if (worker.joinable()) worker.join();
+    }
+    ~PleWarmer() {
+        stop.store(true, std::memory_order_relaxed);
+        if (worker.joinable()) worker.join();
+    }
+};
+void Weights::warm_host_ple() {
+    if (ple_warmer) return;
+    auto *ple = find("per_layer_token_embd.weight");
+    if (!ple || !ple->buffer || !ggml_backend_buffer_is_host(ple->buffer)) return;
+    const size_t bytes = ggml_nbytes(ple);
+    if (bytes < (128ull << 20) || expert_pack_budget() < (3ull << 30)) return;
+    ple_warmer = std::make_unique<PleWarmer>(ple->data, bytes);
+}
+void Weights::wait_host_ple() {
+    if (ple_warmer) ple_warmer->wait();
+}
+bool Weights::is_ple_warm() const {
+    return ple_warmer && ple_warmer->done();
+}
+Weights::~Weights() {
+    ple_warmer.reset();
+}
 size_t Weights::device_weight_bytes() const {
     // PLE gathers a handful of CPU-mapped rows per token, even with all layers on GPU.
     auto bytes = [](const Part &part) {

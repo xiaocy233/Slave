@@ -72,7 +72,7 @@ __global__ void wait_and_unpack_ple_iq4(PleMailbox *box, const block_iq4_nl *blo
         while (!box->timed_out && ple_system_read_u32(&box->completed) != seq) {
             uint64_t now;
             asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(now));
-            if (now - start > 500000000ull) {
+            if (now - start > 5000000000ull) {
                 box->timed_out = 1;
                 __threadfence_system();
                 break;
@@ -155,7 +155,7 @@ __global__ void fill_mask(const int *positions, unsigned short *mask, int width,
         return;
     const int pos = positions[row];
     const int end = bidirectional ? positions[gridDim.y - 1] : pos;
-    const int start = sliding ? pos + 1 - sliding : 0;
+    const int start = sliding > 0 ? pos + 1 - sliding : 0;
     mask[size_t(row) * width + col] = col >= start && col <= end ? 0 : 0xfc00;
 }
 
@@ -334,6 +334,80 @@ __global__ void select_qsa_groups(const float *scores, const int *positions, uns
         mask[col] = kept ? 0 : 0xfc00;
     }
 }
+__global__ void select_qsa_groups_large(const float *scores, const int *positions, unsigned short *mask,
+                                        int count, int window, int pool, int top) {
+    constexpr int threads = 256;
+    __shared__ int hist[256];
+    __shared__ int s_pos_total;
+    __shared__ unsigned long long cutoff;
+    const int row = blockIdx.x, visible = positions[row] + 1, complete = visible / pool;
+    scores += size_t(row) * count;
+    mask += size_t(row) * window;
+    if (complete > top) {
+        if (threadIdx.x == 0) s_pos_total = 0;
+        __syncthreads();
+        int local_pos = 0;
+        for (int id = threadIdx.x; id < complete; id += threads)
+            local_pos += (scores[id] > 0.f);
+        if (local_pos) atomicAdd(&s_pos_total, local_pos);
+        __syncthreads();
+        const bool positive_only = s_pos_total >= top;
+
+        unsigned long long prefix_val = 0, prefix_mask = 0;
+        int rank = top - 1;
+        for (int b = 7; b >= 0; --b) {
+            const int shift = b * 8;
+            hist[threadIdx.x] = 0;
+            __syncthreads();
+            for (int id = threadIdx.x; id < complete; id += threads) {
+                const float sc = scores[id];
+                if (positive_only && !(sc > 0.f)) continue;
+                const unsigned long long k = qsa_key(sc, id);
+                if ((k & prefix_mask) == prefix_val)
+                    atomicAdd(&hist[(k >> shift) & 0xffu], 1);
+            }
+            __syncthreads();
+            if (threadIdx.x == 0) {
+                int chosen = 0;
+                for (int bin = 255; bin >= 0; --bin) {
+                    const int c = hist[bin];
+                    if (rank < c) {
+                        chosen = bin;
+                        break;
+                    }
+                    rank -= c;
+                }
+                cutoff = prefix_val | (static_cast<unsigned long long>(chosen) << shift);
+            }
+            __syncthreads();
+            prefix_val = cutoff;
+            prefix_mask |= (0xffull << shift);
+        }
+    }
+    if (pool == 4 && (window & 3) == 0 && ((reinterpret_cast<uintptr_t>(mask) & 7u) == 0u)) {
+        const int n_groups = window >> 2;
+        auto *mask64 = reinterpret_cast<unsigned long long *>(mask);
+        for (int g = threadIdx.x; g < n_groups; g += threads) {
+            const int col = g << 2;
+            if (col >= visible) {
+                mask64[g] = 0xfc00fc00fc00fc00ull;
+            } else if (col + 4 <= visible) {
+                const bool kept = complete <= top || g >= complete || qsa_key(scores[g], g) >= cutoff;
+                mask64[g] = kept ? 0ull : 0xfc00fc00fc00fc00ull;
+            } else {
+                for (int j = 0; j < 4; ++j)
+                    mask[col + j] = (col + j < visible) ? 0 : 0xfc00;
+            }
+        }
+        return;
+    }
+    for (int col = threadIdx.x; col < window; col += threads) {
+        const int group = col / pool;
+        const bool kept = col < visible && (complete <= top || group >= complete ||
+                                            qsa_key(scores[group], group) >= cutoff);
+        mask[col] = kept ? 0 : 0xfc00;
+    }
+}
 void launch_qsa_mask(ggml_tensor *out, cudaStream_t stream, void *) {
     const int count = int(out->src[0]->ne[0]);
     auto run = [&]<int Items>() {
@@ -343,7 +417,10 @@ void launch_qsa_mask(ggml_tensor *out, cudaStream_t stream, void *) {
     };
     if (count <= 256) run.template operator()<2>();
     else if (count <= 512) run.template operator()<4>();
-    else run.template operator()<8>();
+    else if (count <= 1024) run.template operator()<8>();
+    else select_qsa_groups_large<<<out->ne[1],256,0,stream>>>(static_cast<const float *>(out->src[0]->data),
+        static_cast<const int *>(out->src[1]->data),static_cast<unsigned short *>(out->data),
+        count,int(out->ne[0]),out->op_params[6],out->op_params[7]);
 }
 __global__ void live_prefix(const float *scores, int *rows, int proposals) {
     int prefix = 0;
@@ -407,10 +484,10 @@ void launch_quant(ggml_tensor *out, cudaStream_t stream, void *) {
 void require_cuda(ggml_tensor *, int, int, void *) { GGML_ABORT("round_mask requires CUDA"); }
 } // namespace
 ggml_tensor *qsa_block_mask(ggml_context *c, ggml_tensor *scores, ggml_tensor *positions,
-                            int window, int pool, int top) {
-    GGML_ASSERT(scores->type == GGML_TYPE_F32 && ggml_is_contiguous(scores) && scores->ne[0] <= 1024 && top > 0);
-    ggml_tensor *args[]{scores,positions};
-    auto *node = ggml_custom_4d(c, GGML_TYPE_F16, window,scores->ne[1],1,1,args,2,require_cuda,1,nullptr);
+                            int window, int pool, int top, ggml_tensor *dep) {
+    GGML_ASSERT(scores->type == GGML_TYPE_F32 && ggml_is_contiguous(scores) && scores->ne[0] > 0 && top > 0);
+    ggml_tensor *args[]{scores,positions,dep};
+    auto *node = ggml_custom_4d(c, GGML_TYPE_F16, window,scores->ne[1],1,1,args,dep ? 3 : 2,require_cuda,1,nullptr);
     node->op_params[6] = pool;
     node->op_params[7] = top;
     slave_cuda_attach(node,launch_qsa_mask,nullptr);

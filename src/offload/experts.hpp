@@ -22,6 +22,9 @@ class Experts {
     }
     virtual void prepare() {}
     virtual void reserve_rows(int, bool = false) {}
+    virtual void begin_prefill(int) {}
+    virtual void begin_prefill_chunk(int, bool) {}
+    virtual void end_prefill() {}
     virtual void check() const = 0;
     virtual void stats(slave_result &) const = 0;
     virtual void place(const slave_callbacks &, int round) = 0;

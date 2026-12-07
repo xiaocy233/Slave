@@ -104,6 +104,7 @@ struct Session::State {
     Vocab vocab;
     std::unique_ptr<Weights> drafter;
     std::unique_ptr<Experts> split;
+    std::shared_ptr<QsaSsdStore> kv_ssd;
     std::unique_ptr<Runner> target, draft;
     std::vector<int> history;
     int width, mask = -1, position = 0, rollback = 0, deferred_rows = 0;
@@ -163,6 +164,7 @@ struct Session::State {
 
         if (!devices.gpu && o.resident > 0)
             throw std::runtime_error("--gpu-experts requires a visible GPU");
+        const bool use_kv_ssd = !o.kv_ssd_dir.empty() && model.architecture.graph == BlockGraph::HyperConnection;
 #ifdef SLAVE_HAS_CUDA
         bool compact_q4 = false;
         if (devices.gpu && mixed && model.architecture.graph == BlockGraph::HyperConnection && o.context > 512) {
@@ -170,19 +172,20 @@ struct Session::State {
             ggml_backend_dev_memory(ggml_backend_get_device(devices.fast()), &available, &total);
             compact_q4 = total > 0 && total <= (size_t(10) << 30);
         }
-        grow_q4_context = compact_q4 && !drafter && !o.cpu_kv && !cb.place && !cb.host_kv && !cb.keep;
+        grow_q4_context = !use_kv_ssd && compact_q4 && !drafter && !o.cpu_kv && !cb.place && !cb.host_kv && !cb.keep;
         if (devices.gpu && mixed && model.dimensions.used) {
             int count = model.dimensions.experts;
             int cap = o.resident >= 0 ? o.resident : std::min(count, 16);
             int work_rows = std::min(std::max(o.prefill_rows, width + 1), o.context);
             if (grow_q4_context) work_rows = std::min(work_rows, 128);
             expert_workspace_rows = work_rows;
-            if (grow_q4_context) trim_experts_above = 256;
+            if (grow_q4_context || (use_kv_ssd && compact_q4)) trim_experts_above = 256;
             split = make_experts(model,
                                  model.dimensions.target_blocks(),
                                  model.dimensions.used, cap, o.expert_threads ? o.expert_threads : o.threads,
                                  work_rows, o.pin_layers, o.prefetch, o.cpu_expert_cap);
         }
+        model.warm_host_ple();
 #endif
         if (o.mtp_vocab_tiles) {
 #if defined(SLAVE_HAS_CUDA) || defined(SLAVE_HAS_METAL)
@@ -214,13 +217,29 @@ struct Session::State {
         if (devices.gpu && mixed && o.pin_layers >= 0 && model.architecture.graph == BlockGraph::HyperConnection)
             model.minimum_graph_window = std::min(o.context, 512);
 #endif
+        if (use_kv_ssd) {
+            Shape target_shape(model);
+            int qsa_count = 0;
+            for (int i = 0; i < target_shape.layers; ++i)
+                if (!target_shape.recurrent[i] && !target_shape.ratios.empty() && target_shape.ratios[i] > 0)
+                    ++qsa_count;
+            if (mtp && draft_weights)
+                ++qsa_count;
+            kv_ssd = make_qsa_ssd_store(devices, o.kv_ssd_dir, o.context, qsa_count,
+                                        model.dimensions.blocks, o.kv_gpu_mb, o.kv_host_mb,
+                                        std::max(o.prefill_rows, width + 1));
+        }
         const int capacity = grow_q4_context ? std::min(o.context, 512) : o.context;
         allocated_prefill = grow_q4_context ? std::min(o.prefill_rows, 128) : o.prefill_rows;
         target = std::make_unique<Runner>(devices, model, model, capacity, width, o.cpu_kv, cb, taps,
-                                          nullptr, split.get(), mtp, allocated_prefill, grow_q4_context);
+                                          nullptr, split.get(), mtp, allocated_prefill, grow_q4_context, kv_ssd);
         if (draft_weights)
             draft = std::make_unique<Runner>(devices, *draft_weights, model, capacity, 0, o.cpu_kv, cb,
-                                             std::span<const int>{}, &target->memory, nullptr, false, allocated_prefill, grow_q4_context);
+                                             std::span<const int>{}, &target->memory, nullptr, false,
+                                             allocated_prefill, grow_q4_context, mtp ? kv_ssd : nullptr);
+#ifdef SLAVE_HAS_CUDA
+        model.wait_host_ple();
+#endif
     }
     void reserve_q4_context(int required, int prefill) {
         const int old = target->memory.capacity;
@@ -305,7 +324,7 @@ slave_result Session::State::append(const std::string &text, int limit) {
                               !cb.keep && !cb.place && !target->memory.host_buffer &&
                               !draft->memory.host_buffer;
     const bool choose_depth = auto_mtp && joined_round;
-    const bool split_proposal = joined_mtp && joined_round && q4_proposal && !q4_graph;
+    const bool split_proposal = joined_mtp && joined_round && q4_proposal && (!q4_graph || (kv_ssd && o.cpu_kv));
     int mtp_depth = choose_depth ? 2 : width;
     double hits = 3, trials = 4;
     auto tokens = vocab.tokenize(text, o.chat, started, o.thinking);
@@ -314,13 +333,13 @@ slave_result Session::State::append(const std::string &text, int limit) {
     faulted = true;
     const auto start = Clock::now();
 #ifdef SLAVE_HAS_CUDA
+    constexpr int kDualPrefillThreshold = 256;
+    const int total_new_rows = int(history.size() + tokens.size()) - position;
     int resume_draft_slots = 0;
-    if (grow_q4_context && mtp && split && model.mtp_cache) {
-        constexpr int pause_at = 960;
-        const int new_rows = int(history.size() + tokens.size()) - position;
-        if (new_rows >= pause_at) {
+    if ((grow_q4_context || kv_ssd) && mtp && split && model.mtp_cache) {
+        if (total_new_rows >= kDualPrefillThreshold) {
             // A prompt seeds keys and values for the draft layer but never
-            // invokes its routed FFN. Give this storage to the prefill graph.
+            // invokes its routed FFN. Give this storage to the prefill ring/graph.
             ggml_backend_synchronize(devices.fast());
             target->release_plans();
             draft->release_plans();
@@ -346,10 +365,45 @@ slave_result Session::State::append(const std::string &text, int limit) {
         split->place(cb, 0);
     }
     int next = -1;
-    const int serial_prefill = grow_q4_context && q4_graph && split && draft ? 512 : 0;
+    int serial_prefill = grow_q4_context && q4_graph && split && draft ? 512 : 0;
+#ifdef SLAVE_HAS_CUDA
+    if (!serial_prefill && kv_ssd && q4_graph && split && draft && devices.gpu) {
+        size_t free_b = 0, total_b = 0;
+        ggml_backend_dev_memory(ggml_backend_get_device(devices.fast()), &free_b, &total_b);
+        if (free_b < (768ull << 20))
+            serial_prefill = 512;
+    }
+    struct DualPrefillGuard {
+        Experts *ex = nullptr;
+        ggml_backend_t dev = nullptr;
+        ~DualPrefillGuard() { finish(); }
+        void finish() {
+            if (!ex) return;
+            auto *e = ex;
+            ex = nullptr;
+            if (dev) ggml_backend_synchronize(dev);
+            e->end_prefill();
+        }
+    } dual_guard;
+    if (split && devices.gpu && total_new_rows >= kDualPrefillThreshold) {
+        ggml_backend_synchronize(devices.fast());
+        split->begin_prefill(total_new_rows);
+        dual_guard.ex = split.get();
+        dual_guard.dev = devices.fast();
+    }
+#endif
     while (position < prompt) {
-        auto chunk = std::span<const int>(history).subspan(position, std::min(o.prefill_rows, prompt - position));
-        if (joined_round && !split && limit > 2 && position + int(chunk.size()) == prompt)
+        const int chunk_len = std::min(o.prefill_rows, prompt - position);
+        auto chunk = std::span<const int>(history).subspan(position, chunk_len);
+#ifdef SLAVE_HAS_CUDA
+        if (dual_guard.ex) {
+            const int rem_after = prompt - (position + chunk_len);
+            const bool seed_decode_cache =
+                chunk_len >= kDualPrefillThreshold && rem_after < kDualPrefillThreshold;
+            dual_guard.ex->begin_prefill_chunk(chunk_len, seed_decode_cache);
+        }
+#endif
+        if (joined_round && !split && !kv_ssd && limit > 2 && position + int(chunk.size()) == prompt)
             target->start_recording(prompt, std::min(mtp_depth + 1, o.context - prompt), *draft);
         const bool discard_stage = serial_prefill && int(chunk.size()) >= serial_prefill;
         if (position > 0 && int(chunk.size()) < o.prefill_rows) {
@@ -370,6 +424,9 @@ slave_result Session::State::append(const std::string &text, int limit) {
         position += int(chunk.size());
         rollback = 0;
     }
+#ifdef SLAVE_HAS_CUDA
+    dual_guard.finish();
+#endif
     if (devices.gpu) {
         target->release_prefill_plans();
         if (draft) draft->release_prefill_plans();
@@ -380,7 +437,7 @@ slave_result Session::State::append(const std::string &text, int limit) {
         if (draft) draft->release_plans();
         expert_workspace_rows = std::max(width + 1, std::min(128, trim_experts_above));
         split->reserve_rows(expert_workspace_rows, true);
-    } else if (q4_proposal && split && grow_q4_context) {
+    } else if (q4_proposal && split && (grow_q4_context || kv_ssd)) {
         target->release_prefill_plans();
         if (draft) draft->release_prefill_plans();
     }

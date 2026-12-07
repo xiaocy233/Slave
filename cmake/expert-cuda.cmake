@@ -25,6 +25,7 @@ target_include_directories(ggml-cuda PRIVATE "${PROJECT_SOURCE_DIR}/src" "${back
 target_sources(slave_inference PRIVATE
     src/backend/cpu/cpu_pool.cpp
     src/offload/experts.cu
+    src/offload/kv_ssd_cuda.cu
     src/backend/cpu/packed_experts.cpp
     src/backend/cuda/linear/dense.cu
     src/backend/cuda/gdn_conv.cu

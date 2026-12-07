@@ -65,6 +65,19 @@ slave::GenerationOptions options(const slave_options *p, const slave_runtime_opt
         o.prefill_rows = runtime->prefill_rows;
         o.mtp_vocab_tiles = runtime->mtp_vocab_tiles;
         o.thinking = runtime->thinking != 0;
+        if (runtime->struct_size >= offsetof(slave_runtime_options, kv_ssd_dir) + sizeof(runtime->kv_ssd_dir) &&
+            runtime->kv_ssd_dir && *runtime->kv_ssd_dir)
+            o.kv_ssd_dir = runtime->kv_ssd_dir;
+        if (runtime->struct_size >= offsetof(slave_runtime_options, kv_gpu_mb) + sizeof(runtime->kv_gpu_mb)) {
+            if (runtime->kv_gpu_mb < -1 || runtime->kv_gpu_mb > 65536)
+                throw std::invalid_argument("Invalid GPU KV cache budget");
+            o.kv_gpu_mb = runtime->kv_gpu_mb;
+        }
+        if (runtime->struct_size >= offsetof(slave_runtime_options, kv_host_mb) + sizeof(runtime->kv_host_mb)) {
+            if (runtime->kv_host_mb < -1 || runtime->kv_host_mb > 262144)
+                throw std::invalid_argument("Invalid host KV cache budget");
+            o.kv_host_mb = runtime->kv_host_mb;
+        }
     }
     return o;
 }
@@ -73,7 +86,7 @@ extern "C" slave_options slave_default_options(void) {
     return {nullptr, nullptr, nullptr, 32, 512, 8, -1, -1, -1, 0, 0, 0};
 }
 extern "C" slave_runtime_options slave_default_runtime_options(void) {
-    return {sizeof(slave_runtime_options), -1, 8, 8, 0, 128, 0, 0};
+    return {sizeof(slave_runtime_options), -1, 8, 8, 0, 128, 0, 0, nullptr, -1, -1};
 }
 extern "C" int slave_session_open(const slave_options *p, const slave_callbacks *cb,
                                   slave_session **handle, char *error, size_t capacity) {

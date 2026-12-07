@@ -24,6 +24,9 @@ typedef struct slave_runtime_options {
     int32_t expert_prefetch, cpu_expert_cap, expert_threads;
     int32_t prefill_rows, mtp_vocab_tiles;
     uint8_t thinking;
+    const char *kv_ssd_dir; /* optional directory for SSD-backed QSA KV archive */
+    int32_t kv_gpu_mb;      /* -1 automatic GPU QSA KV slot budget, 0 disables persistent slots */
+    int32_t kv_host_mb;     /* -1 automatic host QSA KV page cache budget, 0 disables host cache */
 } slave_runtime_options;
 
 typedef struct slave_callbacks {

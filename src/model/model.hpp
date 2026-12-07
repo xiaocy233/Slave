@@ -39,6 +39,7 @@ class MappedEmbedding;
 #ifdef __APPLE__
 class PleRowCache;
 #endif
+class PleWarmer;
 struct Part {
     std::unique_ptr<Mapping> file;
     Owner<gguf_context, gguf_free> header;
@@ -60,6 +61,7 @@ struct Weights : Part {
 #ifdef __APPLE__
     mutable std::unique_ptr<PleRowCache> ple_cache;
 #endif
+    std::unique_ptr<PleWarmer> ple_warmer;
     struct ProjectionSlice {
         Tensor *matrix;
         int64_t offset;
@@ -74,6 +76,9 @@ struct Weights : Part {
     explicit Weights(const std::string &path);
     Weights(const std::string &path, Devices &dev, int gpu_layers, bool cpu_experts, bool draft = false);
     void place_tensors(Devices &dev, int gpu_layers, bool cpu_experts, bool draft = false);
+    void warm_host_ple();
+    void wait_host_ple();
+    bool is_ple_warm() const;
     ~Weights();
     static std::string layer_name(int i, const char *tensor);
     Tensor *find(const std::string &name) const;

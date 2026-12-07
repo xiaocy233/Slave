@@ -33,6 +33,7 @@ add_library(slave_inference STATIC
     src/runtime/generate.cpp
     src/model/model.cpp
     src/model/architecture.cpp
+    src/offload/kv_ssd.cpp
     src/graph/graph.cpp
     src/graph/qwen4.cpp
     src/model/vocab.cpp)

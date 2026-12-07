@@ -1,5 +1,6 @@
 #include "experts.hpp"
 #include "expert_cache.cuh"
+#include "dual_prefill.cuh"
 #include "registered_weights.hpp"
 #include "backend/cuda/moe/iq_moe.h"
 #include "backend/cpu/packed_experts.hpp"
@@ -92,12 +93,6 @@ __global__ void pack_rows(const float *x, block_q8_1 *packed, int width, const i
     if (col % 32 == 0)
         b.ds = make_half2(scale, sum);
 }
-struct MatrixView {
-    const char *bytes;
-    ggml_type type;
-    int cols, rows;
-    size_t row_bytes, expert_bytes;
-};
 template <int QI, int VDR, auto Dot, int K = 256>
 __device__ float dot(const char *row, const block_q8_1 *x, int cols) {
     int lane = threadIdx.x % 32;
@@ -135,6 +130,11 @@ __device__ float row_dot(MatrixView m, int expert, int row, const block_q8_1 *x)
         return 0;
     }
 }
+struct RowDotOp {
+    __device__ __forceinline__ float operator()(MatrixView m, int expert, int row, const block_q8_1 *x) const {
+        return row_dot(m, expert, row, x);
+    }
+};
 __global__ void gpu_gate_up(MatrixView gate, MatrixView up, const block_q8_1 *input, const int *ids,
                             int top, const int *slots, float *mid) {
     const int job = blockIdx.y, expert = slots[ids[job]], row = blockIdx.x * 4 + threadIdx.x / 32;
@@ -362,7 +362,12 @@ struct Layer {
     Matrix gate, up, down;
     RawExpertOps raw;
     std::vector<int> contents, lookup;
+    std::vector<DmaSpan> dma_spans;
     Storage<int> map;
+    Storage<int> dual_map;
+    Storage<SeedCopy> seed_copies;
+    Storage<int> seed_count;
+    Storage<int> seed_votes;
     Storage<int> policy;
     Storage<RouteTrial> trial;
     Storage<ExpertTransfer> copies;
@@ -379,6 +384,7 @@ struct Work {
     int rows, index;
     enum Phase { Both, Gate, GateRows, Down } phase = Both;
     int tiles = 1;
+    bool used_dual = false;
 };
 enum PrefetchDependency { JoinAtConsumer = 1, WaitForProducer = 2 };
 struct CpuBranch {
@@ -441,6 +447,22 @@ struct Split final : Experts {
     std::atomic<bool> failed{false};
     std::atomic<int> live{INT_MAX};
     uint64_t cpu_jobs = 0, gpu_jobs = 0, captures = 0;
+
+    static constexpr int kDualMinPrefillRows = 256;
+    cudaStream_t prefill_dma_stream = nullptr;
+    cudaEvent_t ring_ready[3]{}, ring_free[3]{};
+    Storage<char> ring_buf[3];
+    Storage<int> dual_cursors, dual_sorted_jobs;
+    Storage<DualTile> dual_tiles;
+    int dual_max_jobs = 0, dual_max_tiles = 0;
+    int ring_expert_cap = 0;
+    bool ring_allocated = false;
+    bool mapped_zero_ring = false;
+    bool dual_chunk_active = false;
+    bool dual_seed_chunk = false;
+    bool dual_seeded_any = false;
+    bool dual_need_prime = false;
+    bool ring_has_consumer[3]{false, false, false};
 
     Split(const Weights &m, int n_layers, int k, int cap, int threads, int rows,
           int pin_layers, int prefetch, int cpu_max)
@@ -568,41 +590,63 @@ struct Split final : Experts {
             dispatcher = std::thread([this] { dispatch(); });
         }
     }
+    bool force_full_fallback = false;
+    bool all_layers_dual_mma() const {
+        if (force_full_fallback) return false;
+        if (!resident || total != 256 || (width % 256) != 0 || (inner % 256) != 0) return false;
+        for (const auto &lp : layers) {
+            const auto &l = *lp;
+            if (l.gate.t->type != l.up.t->type) return false;
+            if (classify_dual_quant(l.gate.t->type) == DualQuantKind::Unsupported) return false;
+            if (classify_dual_quant(l.down.t->type) == DualQuantKind::Unsupported) return false;
+        }
+        return true;
+    }
+    void ensure_full_fallback_workspace() {
+        if (force_full_fallback) return;
+        force_full_fallback = true;
+        const int target_rows = workspace_rows;
+        workspace_rows = 0;
+        reserve_rows(target_rows, true);
+    }
     void reserve_rows(int rows, bool trim = false) override {
         if (rows == workspace_rows || (!trim && rows < workspace_rows)) return;
-        size_t max_jobs = size_t(rows) * top;
-        input.replace(size_t(rows) * width);
-        ids.replace(max_jobs);
-        weights.replace(max_jobs);
+        const int fb_rows = all_layers_dual_mma() ? std::min(rows, kDualMinPrefillRows - 1) : rows;
+        const size_t max_jobs = size_t(rows) * top;
+        const size_t fb_jobs = size_t(fb_rows) * top;
+        input.replace(size_t(fb_rows) * width);
+        ids.replace(fb_jobs);
+        weights.replace(fb_jobs);
         if (resident) {
-            host_sum.replace(size_t(rows) * width);
-            device_sum.replace(size_t(rows) * width);
+            host_sum.replace(size_t(fb_rows) * width);
+            device_sum.replace(size_t(fb_rows) * width);
         } else {
-            mapped_parts.replace(max_jobs * width);
+            mapped_parts.replace(fb_jobs * width);
             if (!live_result.ptr) live_result.allocate(1);
         }
         if (resident) {
             gpu_x.replace(size_t(rows) * width / 32);
             if (IqExpertKernel::supports_weights(width, inner, top)) {
                 iq_scratch.replace(iq_expert_scratch_bytes(std::min(rows, IqExpertKernel::max_rows)));
-                resident_ids.replace(max_jobs);
+                resident_ids.replace(fb_jobs);
             }
-            mid.replace(max_jobs * inner);
+            mid.replace(fb_jobs * inner);
             gpu_mid.replace(max_jobs * inner / 32);
-            partial_rows = std::min(rows, 128);
+            partial_rows = std::min(fb_rows, 128);
             partial.replace(size_t(partial_rows) * top * width);
         }
-        cpu_mid.resize(max_jobs * inner);
-        cpu_gate.resize(max_jobs * inner);
+        cpu_mid.resize(fb_jobs * inner);
+        cpu_gate.resize(fb_jobs * inner);
         if (resident)
-            cpu_partial.resize(max_jobs * width);
-        cpu_x.resize(rows * x_stride);
-        cpu_qmid.resize(max_jobs * mid_stride);
-        jobs.reserve(max_jobs);
-        batches.reserve(max_jobs);
+            cpu_partial.resize(fb_jobs * width);
+        cpu_x.resize(fb_rows * x_stride);
+        cpu_qmid.resize(fb_jobs * mid_stride);
+        jobs.reserve(fb_jobs);
+        batches.reserve(fb_jobs);
         workspace_rows = rows;
     }
     ~Split() override {
+        destroy_prefill_dma();
         if (!dispatcher.joinable()) return;
         {
             std::lock_guard lock(dispatch_mutex);
@@ -611,6 +655,497 @@ struct Split final : Experts {
         }
         dispatch_cv.notify_one();
         dispatcher.join();
+    }
+    void destroy_prefill_dma() {
+        for (int m = 0; m < 3; ++m) {
+            ring_buf[m].replace(0);
+            if (ring_ready[m]) { cudaEventDestroy(ring_ready[m]); ring_ready[m] = nullptr; }
+            if (ring_free[m])  { cudaEventDestroy(ring_free[m]);  ring_free[m]  = nullptr; }
+            ring_has_consumer[m] = false;
+        }
+        if (prefill_dma_stream) {
+            cudaStreamDestroy(prefill_dma_stream);
+            prefill_dma_stream = nullptr;
+        }
+        ring_allocated = false;
+        dual_chunk_active = false;
+        dual_seed_chunk = false;
+    }
+    int next_dynamic_layer(int after) const {
+        for (int k = after + 1; k < int(layers.size()); ++k)
+            if (layers[k]->dynamic()) return k;
+        return -1;
+    }
+    void sync_host_cache_from_gpu() {
+        for (auto &lp : layers) {
+            auto &l = *lp;
+            if (!l.dynamic()) continue;
+            require_cuda(cudaMemcpy(l.lookup.data(), l.map.ptr, total * sizeof(int), cudaMemcpyDeviceToHost));
+            std::fill(l.contents.begin(), l.contents.end(), -1);
+            for (int e = 0; e < total; ++e)
+                if (l.lookup[e] >= 0) l.contents.at(l.lookup[e]) = e;
+        }
+    }
+    void refresh_dual_maps_and_spans(bool direct_host_index = false) {
+        std::vector<int> dual_host(total);
+        for (auto &lp : layers) {
+            auto &l = *lp;
+            l.dma_spans.clear();
+            const int cap_l = int(l.contents.size());
+            int rank = 0;
+            for (int e = 0; e < total; ++e) {
+                if (l.lookup[e] >= 0) {
+                    dual_host[e] = l.lookup[e];
+                } else if (direct_host_index) {
+                    dual_host[e] = cap_l + e;
+                } else {
+                    if (!l.dma_spans.empty() &&
+                        l.dma_spans.back().first_expert + l.dma_spans.back().count == e) {
+                        ++l.dma_spans.back().count;
+                    } else {
+                        l.dma_spans.push_back({e, rank, 1});
+                    }
+                    dual_host[e] = cap_l + rank;
+                    ++rank;
+                }
+            }
+            if (!l.dual_map.ptr) l.dual_map.allocate(total);
+            require_cuda(cudaMemcpy(l.dual_map.ptr, dual_host.data(), total * sizeof(int), cudaMemcpyHostToDevice));
+            if (l.dynamic() && !l.seed_copies.ptr) {
+                l.seed_copies.allocate(std::max(1, cap_l));
+                l.seed_count.allocate(1);
+                l.seed_votes.allocate(total);
+            }
+        }
+    }
+    struct RingSlice {
+        int layer;
+        int sub;
+        int rank_lo;
+        int rank_hi;
+    };
+    int layer_uncached_count(int layer_idx) const {
+        return total - int(layers[layer_idx]->contents.size());
+    }
+    RingSlice make_ring_slice(int layer_idx, int sub_idx) const {
+        if (layer_idx < 0) return {-1, -1, 0, 0};
+        const int u = layer_uncached_count(layer_idx);
+        const int lo = sub_idx * ring_expert_cap;
+        if (lo >= u) return {-1, -1, 0, 0};
+        return {layer_idx, sub_idx, lo, std::min(u, lo + ring_expert_cap)};
+    }
+    RingSlice next_ring_slice(int layer_idx, int sub_idx) const {
+        const int u = layer_uncached_count(layer_idx);
+        if ((sub_idx + 1) * ring_expert_cap < u) {
+            return make_ring_slice(layer_idx, sub_idx + 1);
+        }
+        const int nd = next_dynamic_layer(layer_idx);
+        return nd >= 0 ? make_ring_slice(nd, 0) : RingSlice{-1, -1, 0, 0};
+    }
+    void issue_ring_dma_slice(const RingSlice &sl, int m) {
+        if (sl.layer < 0 || sl.rank_lo >= sl.rank_hi) return;
+        auto &l = *layers[sl.layer];
+        const Matrix &mat = (m == 0) ? l.gate : (m == 1) ? l.up : l.down;
+        if (ring_has_consumer[m]) {
+            require_cuda(cudaStreamWaitEvent(prefill_dma_stream, ring_free[m], 0));
+        }
+        const size_t stride = mat.t->nb[2];
+        char *ring_base = ring_buf[m].ptr;
+        for (const auto &sp : l.dma_spans) {
+            const int lo = std::max(sp.first_rank, sl.rank_lo);
+            const int hi = std::min(sp.first_rank + sp.count, sl.rank_hi);
+            if (lo >= hi) continue;
+            const int first_expert = sp.first_expert + (lo - sp.first_rank);
+            const int cnt = hi - lo;
+            char *dst = ring_base + size_t(lo - sl.rank_lo) * stride;
+            const size_t bytes = size_t(cnt) * stride;
+            const auto rc = cudaMemcpyAsync(dst, mat.host_expert(first_expert), bytes,
+                                            cudaMemcpyHostToDevice, prefill_dma_stream);
+            if (rc != cudaSuccess) {
+                cudaGetLastError();
+                const auto bank = mat.bank();
+                const size_t vecs = size_t(cnt) * bank.stride;
+                stream_dma_span_h2d<<<16, 256, 0, prefill_dma_stream>>>(
+                    bank.host + size_t(first_expert) * bank.stride,
+                    reinterpret_cast<uint4 *>(dst), vecs);
+                require_cuda(cudaPeekAtLastError());
+            }
+        }
+        require_cuda(cudaEventRecord(ring_ready[m], prefill_dma_stream));
+    }
+    void begin_prefill(int total_new_rows) override {
+        dual_chunk_active = false;
+        dual_seed_chunk = false;
+        dual_seeded_any = false;
+        mapped_zero_ring = false;
+        ring_expert_cap = 0;
+        if (!resident || total != 256 || (width % 256) != 0 || (inner % 256) != 0 ||
+            total_new_rows < kDualMinPrefillRows) return;
+
+        const int first_dyn = next_dynamic_layer(-1);
+        sync_host_cache_from_gpu();
+
+        int max_uncached = 0;
+        size_t max_nb2[3]{0, 0, 0};
+        bool all_mapped_host = true;
+        if (first_dyn >= 0) {
+            for (const auto &lp : layers) {
+                if (!lp->dynamic()) continue;
+                max_uncached = std::max(max_uncached, total - int(lp->contents.size()));
+                max_nb2[0] = std::max(max_nb2[0], lp->gate.t->nb[2]);
+                max_nb2[1] = std::max(max_nb2[1], lp->up.t->nb[2]);
+                max_nb2[2] = std::max(max_nb2[2], lp->down.t->nb[2]);
+                all_mapped_host &= (lp->gate.bank().host != nullptr &&
+                                    lp->up.bank().host   != nullptr &&
+                                    lp->down.bank().host != nullptr);
+            }
+        }
+
+        const int max_rows = std::max(workspace_rows, std::min(total_new_rows, 2048));
+        const int max_jobs = max_rows * top;
+        const int max_tiles = (max_jobs + kDualSuperTokens - 1) / kDualSuperTokens + total;
+        const size_t meta_bytes = size_t(max_jobs) * sizeof(int) + size_t(max_tiles) * sizeof(DualTile);
+
+        size_t free_b = 0, total_b = 0;
+        if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
+            cudaGetLastError();
+            ensure_full_fallback_workspace();
+            return;
+        }
+
+        // Reserve GGML Pass::Prefill VMM arena (CU_MEM_ALLOCATION_TYPE_PINNED physical GDDR7)
+        // so cuMemSetAccess never runs short of physical pages at 16K/32K.
+        const size_t approx_win = size_t(std::min(34816, std::max(total_new_rows + 1280, 2048)));
+        const size_t mask_bytes = size_t(max_rows) * approx_win * sizeof(uint16_t);
+        const size_t graph_arena_headroom = (225ull << 20) + mask_bytes;
+        const bool sub_bank_ok = all_layers_dual_mma();
+        int chosen_cap = 0;
+        if (max_uncached == 0) {
+            if (free_b >= meta_bytes + graph_arena_headroom) chosen_cap = 1;
+        } else {
+            const int candidates[] = {max_uncached, 160, 128, 96, 64, 48, 32, 24, 16};
+            for (int cand : candidates) {
+                if (cand > max_uncached) continue;
+                if (!sub_bank_ok && cand < max_uncached) break;
+                const size_t rb = size_t(cand) * (max_nb2[0] + max_nb2[1] + max_nb2[2]);
+                if (free_b >= rb + meta_bytes + graph_arena_headroom) {
+                    chosen_cap = cand;
+                    break;
+                }
+            }
+        }
+
+        if (chosen_cap <= 0 && max_uncached > 0) {
+            // Ultra-tight VRAM (e.g. 32K context at 68 slots): zero-VRAM mapped-host dual-base MMA!
+            // Uses 0 MiB of ring VRAM (-50 MiB net vs baseline thanks to reserve_rows trim) while
+            // decoding uncached experts directly over PCIe Gen4 x8 with 32-token TensorCore MMA reuse.
+            if (sub_bank_ok && all_mapped_host) {
+                for (int m = 0; m < 3; ++m) {
+                    ring_buf[m].replace(0);
+                    ring_has_consumer[m] = false;
+                }
+                if (!dual_cursors.ptr) dual_cursors.allocate(total);
+                if (max_jobs > dual_max_jobs) {
+                    dual_sorted_jobs.replace(max_jobs);
+                    dual_max_jobs = max_jobs;
+                }
+                if (max_tiles > dual_max_tiles) {
+                    dual_tiles.replace(max_tiles);
+                    dual_max_tiles = max_tiles;
+                }
+                mapped_zero_ring = true;
+                ring_expert_cap = total;
+                refresh_dual_maps_and_spans(true);
+                ring_allocated = true;
+                return;
+            }
+            ensure_full_fallback_workspace();
+            return;
+        }
+
+        if (!prefill_dma_stream) {
+            require_cuda(cudaStreamCreateWithFlags(&prefill_dma_stream, cudaStreamNonBlocking));
+            for (int m = 0; m < 3; ++m) {
+                require_cuda(cudaEventCreateWithFlags(&ring_ready[m], cudaEventDisableTiming));
+                require_cuda(cudaEventCreateWithFlags(&ring_free[m],  cudaEventDisableTiming));
+            }
+        }
+        for (int m = 0; m < 3; ++m) {
+            ring_buf[m].replace(max_uncached > 0 ? size_t(chosen_cap) * max_nb2[m] : 0);
+            ring_has_consumer[m] = false;
+        }
+        ring_expert_cap = chosen_cap;
+        if (!dual_cursors.ptr) dual_cursors.allocate(total);
+        if (max_jobs > dual_max_jobs) {
+            dual_sorted_jobs.replace(max_jobs);
+            dual_max_jobs = max_jobs;
+        }
+        if (max_tiles > dual_max_tiles) {
+            dual_tiles.replace(max_tiles);
+            dual_max_tiles = max_tiles;
+        }
+        refresh_dual_maps_and_spans(false);
+        ring_allocated = true;
+    }
+    void begin_prefill_chunk(int chunk_rows, bool seed_decode_cache) override {
+        if (!ring_allocated || chunk_rows < kDualMinPrefillRows) {
+            if (dual_seeded_any) {
+                sync_host_cache_from_gpu();
+                dual_seeded_any = false;
+            }
+            dual_chunk_active = false;
+            dual_seed_chunk = false;
+            return;
+        }
+        if (dual_seeded_any) {
+            sync_host_cache_from_gpu();
+            refresh_dual_maps_and_spans(mapped_zero_ring);
+            dual_seeded_any = false;
+        }
+        dual_chunk_active = true;
+        dual_seed_chunk = seed_decode_cache;
+        dual_need_prime = !mapped_zero_ring;
+    }
+    void end_prefill() override {
+        if (!ring_allocated) {
+            dual_chunk_active = false;
+            dual_seed_chunk = false;
+            return;
+        }
+        if (prefill_dma_stream && !mapped_zero_ring) {
+            cudaStreamSynchronize(prefill_dma_stream);
+        }
+        if (dual_seeded_any) {
+            sync_host_cache_from_gpu();
+            dual_seeded_any = false;
+        }
+        for (int m = 0; m < 3; ++m) {
+            ring_buf[m].replace(0);
+            ring_has_consumer[m] = false;
+        }
+        mapped_zero_ring = false;
+        ring_expert_cap = 0;
+        ring_allocated = false;
+        dual_chunk_active = false;
+        dual_seed_chunk = false;
+    }
+    void launch_dual_gate_up(Layer &l, const char *gate_ring, const char *up_ring,
+                             int loc_lo, int loc_hi, int ring_loc_base,
+                             const block_q8_1 *x_q8, const int *ids_dev,
+                             int rows, int max_tiles, cudaStream_t stream) {
+        const int cap_l = int(l.contents.size());
+        const auto gk = classify_dual_quant(l.gate.t->type);
+        if (gk != DualQuantKind::Unsupported && l.gate.t->type == l.up.t->type && (inner % 32) == 0) {
+            const dim3 grid(inner / kDualRowTile, max_tiles);
+            const dim3 block(32, 4);
+            const size_t smem = sizeof(DualMmaSmem);
+            auto dispatch_kind = [&]<DualQuantKind Kind>() {
+                dual_gate_up_mma_q8<Kind><<<grid, block, smem, stream>>>(
+                    l.gate.gpu.ptr, gate_ring, l.up.gpu.ptr, up_ring,
+                    width, inner, l.gate.t->nb[1], l.gate.t->nb[2],
+                    cap_l, loc_lo, loc_hi, ring_loc_base,
+                    l.dual_map.ptr, x_q8, dual_tiles.ptr, dual_sorted_jobs.ptr,
+                    top, gpu_mid.ptr);
+            };
+            switch (gk) {
+            case DualQuantKind::Iq3Xxs: dispatch_kind.template operator()<DualQuantKind::Iq3Xxs>(); break;
+            case DualQuantKind::Iq3S:   dispatch_kind.template operator()<DualQuantKind::Iq3S>();   break;
+            case DualQuantKind::Iq4Xs:  dispatch_kind.template operator()<DualQuantKind::Iq4Xs>();  break;
+            case DualQuantKind::Q4K:    dispatch_kind.template operator()<DualQuantKind::Q4K>();    break;
+            default: break;
+            }
+        } else {
+            const int count = rows * top;
+            dual_fallback_gate_up<<<dim3((inner + 3) / 4, count), 128, 0, stream>>>(
+                l.gate.view(), gate_ring, l.up.view(), up_ring,
+                cap_l, l.dual_map.ptr, x_q8, ids_dev, top, mid.ptr, RowDotOp{});
+            pack_rows<<<dim3((inner + 127) / 128, count), 128, 0, stream>>>(
+                mid.ptr, gpu_mid.ptr, inner, nullptr, nullptr);
+        }
+        require_cuda(cudaPeekAtLastError());
+    }
+    void launch_dual_down(Layer &l, const char *down_ring,
+                          int loc_lo, int loc_hi, int ring_loc_base, bool zero_output,
+                          const int *ids_dev, const float *weights_dev, int rows, int max_tiles,
+                          float *output, cudaStream_t stream) {
+        const int cap_l = int(l.contents.size());
+        const auto dk = classify_dual_quant(l.down.t->type);
+        if (dk != DualQuantKind::Unsupported && (width % 32) == 0) {
+            if (zero_output) {
+                require_cuda(cudaMemsetAsync(output, 0, size_t(rows) * width * sizeof(float), stream));
+            }
+            const dim3 grid(width / kDualRowTile, max_tiles);
+            const dim3 block(32, 4);
+            const size_t smem = sizeof(DualMmaSmem);
+            auto dispatch_kind = [&]<DualQuantKind Kind>() {
+                dual_down_mma<Kind><<<grid, block, smem, stream>>>(
+                    l.down.gpu.ptr, down_ring,
+                    inner, width, l.down.t->nb[1], l.down.t->nb[2],
+                    cap_l, loc_lo, loc_hi, ring_loc_base,
+                    l.dual_map.ptr, gpu_mid.ptr, dual_tiles.ptr, dual_sorted_jobs.ptr,
+                    weights_dev, top, output);
+            };
+            switch (dk) {
+            case DualQuantKind::Iq3Xxs: dispatch_kind.template operator()<DualQuantKind::Iq3Xxs>(); break;
+            case DualQuantKind::Iq3S:   dispatch_kind.template operator()<DualQuantKind::Iq3S>();   break;
+            case DualQuantKind::Iq4Xs:  dispatch_kind.template operator()<DualQuantKind::Iq4Xs>();  break;
+            case DualQuantKind::Q4K:    dispatch_kind.template operator()<DualQuantKind::Q4K>();    break;
+            default: break;
+            }
+        } else {
+            for (int first = 0; first < rows; first += partial_rows) {
+                const int tile = std::min(partial_rows, rows - first);
+                const size_t job = size_t(first) * top;
+                dual_fallback_down<<<dim3((width + 3) / 4, tile * top), 128, 0, stream>>>(
+                    l.down.view(), down_ring, cap_l, l.dual_map.ptr,
+                    gpu_mid.ptr + job * (inner / 32), ids_dev + job, weights_dev + job,
+                    partial.ptr, RowDotOp{});
+                reduce_all_routed<<<dim3((width + 127) / 128, tile), 128, 0, stream>>>(
+                    partial.ptr, top, width, output + size_t(first) * width);
+            }
+        }
+        require_cuda(cudaPeekAtLastError());
+    }
+    void run_dual_prefill_layer(Work &w, const float *x, const int *ids_dev,
+                                const float *weights_dev, float *output,
+                                const block_q8_1 *ext_q8, cudaStream_t stream) {
+        auto &l = *w.layer;
+        const int rows = w.rows;
+        const int count = rows * top;
+        const int max_tiles = (count + kDualSuperTokens - 1) / kDualSuperTokens + total;
+        const int cap_l = int(l.contents.size());
+        const bool is_dyn = l.dynamic();
+        const bool seed_now = is_dyn && dual_seed_chunk;
+
+        if (dual_need_prime) {
+            dual_need_prime = false;
+            if (!mapped_zero_ring) {
+                const int first_dyn = next_dynamic_layer(-1);
+                if (first_dyn >= 0) {
+                    const auto sl = make_ring_slice(first_dyn, 0);
+                    issue_ring_dma_slice(sl, 0);
+                    issue_ring_dma_slice(sl, 1);
+                    issue_ring_dma_slice(sl, 2);
+                }
+            }
+        }
+
+        if (!ext_q8) {
+            pack_rows<<<dim3((width + 127) / 128, rows), 128, 0, stream>>>(
+                x, gpu_x.ptr, width, nullptr, nullptr);
+        }
+        const block_q8_1 *x_q8 = ext_q8 ? ext_q8 : gpu_x.ptr;
+
+        const bool use_mma =
+            (classify_dual_quant(l.gate.t->type) != DualQuantKind::Unsupported && l.gate.t->type == l.up.t->type) ||
+            (classify_dual_quant(l.down.t->type) != DualQuantKind::Unsupported);
+        if (use_mma) {
+            build_dual_buckets<<<1, 256, 0, stream>>>(ids_dev, count, max_tiles, dual_cursors.ptr, dual_tiles.ptr);
+            scatter_dual_jobs<<<(count + 255) / 256, 256, 0, stream>>>(ids_dev, count, dual_cursors.ptr, dual_sorted_jobs.ptr);
+        }
+        if (seed_now) {
+            plan_trailing_seed_gpu<<<1, 256, 0, stream>>>(
+                l.cache, l.dual_map.ptr, cap_l, ids_dev, rows, top,
+                l.seed_copies.ptr, l.seed_count.ptr, l.seed_votes.ptr);
+        }
+
+        if (!is_dyn) {
+            launch_dual_gate_up(l, nullptr, nullptr, 0, cap_l, cap_l,
+                                x_q8, ids_dev, rows, max_tiles, stream);
+            launch_dual_down(l, nullptr, 0, cap_l, cap_l, true,
+                             ids_dev, weights_dev, rows, max_tiles, output, stream);
+            gpu_jobs += size_t(count);
+            return;
+        }
+
+        if (mapped_zero_ring) {
+            const auto *g_host = l.gate.bank().host;
+            const auto *u_host = l.up.bank().host;
+            const auto *d_host = l.down.bank().host;
+            launch_dual_gate_up(l, reinterpret_cast<const char *>(g_host),
+                                reinterpret_cast<const char *>(u_host),
+                                0, cap_l + total, cap_l,
+                                x_q8, ids_dev, rows, max_tiles, stream);
+            if (seed_now) {
+                copy_seeded_pair_d2d<<<26, 256, 0, stream>>>(
+                    l.seed_copies.ptr, l.seed_count.ptr, 0, total,
+                    g_host, reinterpret_cast<uint4 *>(l.gate.gpu.ptr), l.gate.t->nb[2] / sizeof(uint4),
+                    u_host, reinterpret_cast<uint4 *>(l.up.gpu.ptr),   l.up.t->nb[2] / sizeof(uint4));
+            }
+            launch_dual_down(l, reinterpret_cast<const char *>(d_host),
+                             0, cap_l + total, cap_l, true,
+                             ids_dev, weights_dev, rows, max_tiles, output, stream);
+            if (seed_now) {
+                copy_seeded_single_d2d<<<26, 256, 0, stream>>>(
+                    l.seed_copies.ptr, l.seed_count.ptr, 0, total,
+                    d_host, reinterpret_cast<uint4 *>(l.down.gpu.ptr), l.down.t->nb[2] / sizeof(uint4));
+                commit_trailing_seed_gpu<<<1, 256, 0, stream>>>(
+                    l.cache, l.seed_copies.ptr, l.seed_count.ptr, l.seed_votes.ptr);
+                dual_seeded_any = true;
+            }
+            gpu_jobs += size_t(count);
+            return;
+        }
+
+        const int uncached_n = total - cap_l;
+        const int num_subs = std::max(1, (uncached_n + ring_expert_cap - 1) / ring_expert_cap);
+        for (int sub = 0; sub < num_subs; ++sub) {
+            const auto cur_sl = make_ring_slice(w.index, sub);
+            const auto nxt_sl = next_ring_slice(w.index, sub);
+            const int loc_lo = (sub == 0) ? 0 : (cap_l + cur_sl.rank_lo);
+            const int loc_hi = cap_l + cur_sl.rank_hi;
+            const int ring_loc_base = cap_l + cur_sl.rank_lo;
+
+            require_cuda(cudaStreamWaitEvent(stream, ring_ready[0], 0));
+            require_cuda(cudaStreamWaitEvent(stream, ring_ready[1], 0));
+
+            launch_dual_gate_up(l, ring_buf[0].ptr, ring_buf[1].ptr,
+                                loc_lo, loc_hi, ring_loc_base,
+                                x_q8, ids_dev, rows, max_tiles, stream);
+
+            if (seed_now) {
+                copy_seeded_pair_d2d<<<26, 256, 0, stream>>>(
+                    l.seed_copies.ptr, l.seed_count.ptr, cur_sl.rank_lo, cur_sl.rank_hi,
+                    reinterpret_cast<const uint4 *>(ring_buf[0].ptr),
+                    reinterpret_cast<uint4 *>(l.gate.gpu.ptr), l.gate.t->nb[2] / sizeof(uint4),
+                    reinterpret_cast<const uint4 *>(ring_buf[1].ptr),
+                    reinterpret_cast<uint4 *>(l.up.gpu.ptr),   l.up.t->nb[2] / sizeof(uint4));
+            }
+
+            require_cuda(cudaEventRecord(ring_free[0], stream));
+            require_cuda(cudaEventRecord(ring_free[1], stream));
+            ring_has_consumer[0] = true;
+            ring_has_consumer[1] = true;
+            if (nxt_sl.layer >= 0) {
+                issue_ring_dma_slice(nxt_sl, 0);
+                issue_ring_dma_slice(nxt_sl, 1);
+            }
+
+            require_cuda(cudaStreamWaitEvent(stream, ring_ready[2], 0));
+
+            launch_dual_down(l, ring_buf[2].ptr,
+                             loc_lo, loc_hi, ring_loc_base, sub == 0,
+                             ids_dev, weights_dev, rows, max_tiles, output, stream);
+
+            if (seed_now) {
+                copy_seeded_single_d2d<<<26, 256, 0, stream>>>(
+                    l.seed_copies.ptr, l.seed_count.ptr, cur_sl.rank_lo, cur_sl.rank_hi,
+                    reinterpret_cast<const uint4 *>(ring_buf[2].ptr),
+                    reinterpret_cast<uint4 *>(l.down.gpu.ptr), l.down.t->nb[2] / sizeof(uint4));
+                if (sub + 1 == num_subs) {
+                    commit_trailing_seed_gpu<<<1, 256, 0, stream>>>(
+                        l.cache, l.seed_copies.ptr, l.seed_count.ptr, l.seed_votes.ptr);
+                    dual_seeded_any = true;
+                }
+            }
+
+            require_cuda(cudaEventRecord(ring_free[2], stream));
+            ring_has_consumer[2] = true;
+            if (nxt_sl.layer >= 0) {
+                issue_ring_dma_slice(nxt_sl, 2);
+            }
+        }
+        gpu_jobs += size_t(count);
     }
     void prepare() override {
         if (signal.ptr) {
@@ -918,6 +1453,13 @@ struct Split final : Experts {
             require_cuda(cudaStreamIsCapturing(stream, &status));
             s.captures += status == cudaStreamCaptureStatusActive;
         }
+        if (s.dual_chunk_active && rows >= kDualMinPrefillRows) {
+            w.used_dual = true;
+            const auto *ext_q8 = t->src[5] ? static_cast<const block_q8_1 *>(t->src[5]->data) : nullptr;
+            s.run_dual_prefill_layer(w, x, ids, weights, output, ext_q8, stream);
+            return;
+        }
+        w.used_dual = false;
         if (t->op_params[7] & WaitForProducer)
             require_cuda(cudaStreamWaitEvent(stream, l.ready, 0));
         const bool staged = t->src[4] != nullptr;
@@ -1080,6 +1622,15 @@ struct Split final : Experts {
     static void finish_gpu(Tensor *t, cudaStream_t stream, void *opaque) {
         auto &s = *static_cast<Split *>(opaque);
         int n = int(ggml_nelements(t));
+        const auto *routed_work = static_cast<const Work *>(slave_cuda_op(t->src[0]).context);
+        if (routed_work && routed_work->used_dual) {
+            add_dual_shared<<<(n + 255) / 256, 256, 0, stream>>>(
+                static_cast<const float *>(t->src[0]->data),
+                static_cast<const float *>(t->src[1]->data),
+                static_cast<float *>(t->data), n);
+            require_cuda(cudaPeekAtLastError());
+            return;
+        }
         const bool signaled = s.signal.ptr && t->ne[1] <= 16;
         if (signaled)
             wait_for_cpu<<<1, 1, 0, stream>>>(s.signal.alias, s.needs_cpu.ptr);

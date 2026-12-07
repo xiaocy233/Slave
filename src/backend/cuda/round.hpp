@@ -27,7 +27,7 @@ ggml_tensor *hc_norm_q8(ggml_context *, ggml_tensor *x, ggml_tensor *scale, floa
 ggml_tensor *hc_activate(ggml_context *, ggml_tensor *projection, int branches,
                          ggml_tensor *&low, ggml_tensor *&injection, ggml_tensor **packed = nullptr);
 ggml_tensor *qsa_block_mask(ggml_context *, ggml_tensor *scores, ggml_tensor *positions,
-                            int window, int pool, int top);
+                            int window, int pool, int top, ggml_tensor *dep = nullptr);
 ggml_tensor *round_add_norm(ggml_context *, ggml_tensor *residual, ggml_tensor *branch, ggml_tensor *scale,
                             ggml_tensor *shared, ggml_tensor *shared_gate, float eps, ggml_tensor *&sum,
                             ggml_tensor *&normalized, ggml_tensor **q8 = nullptr);

@@ -20,16 +20,17 @@ extern "C" { GGML_BACKEND_API void slave_cuda_record_only(bool active); }
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <iostream>
 #include <limits>
 #include <optional>
 
 namespace slave::native {
 Memory::Memory(Devices &d, const Weights &w, const Shape &s, int cap, int width, bool host_kv,
                std::span<const int> taps, bool capture_final, const slave_callbacks &cb, bool is_draft,
-               int prefill_rows, bool growing)
-    : fast_arena(arena((5 * size_t(s.layers) + 8) * ggml_tensor_overhead())),
-      host_arena(arena((2 * size_t(s.layers) + 8) * ggml_tensor_overhead())), layers(s.layers), capacity(cap),
-      slots(width + 1) {
+               int prefill_rows, bool growing, std::shared_ptr<QsaSsdStore> ssd)
+    : fast_arena(arena((6 * size_t(s.layers) + 8) * ggml_tensor_overhead())),
+      host_arena(arena((3 * size_t(s.layers) + 8) * ggml_tensor_overhead())), kv_ssd(std::move(ssd)),
+      layers(s.layers), capacity(cap), slots(width + 1) {
     for (int i = 0; i < s.layers; ++i) {
         auto &l = layers[i];
         if (s.recurrent[i]) {
@@ -68,13 +69,31 @@ Memory::Memory(Devices &d, const Weights &w, const Shape &s, int cap, int width,
             bool on_cpu =
                 d.gpu && (host_kv || (cb.host_kv && cb.host_kv(cb.user, i + s.first_layer, is_draft)));
             auto *a = on_cpu ? host_arena.get() : fast_arena.get();
-            l.k = ggml_new_tensor_2d(a, GGML_TYPE_F16, s.kv_heads * s.head_dim, cap);
-            l.v = ggml_dup_tensor(a, l.k);
-            if (!s.ratios.empty() && (cap > s.index_budget || growing) &&
-                s.ratios[i + s.first_layer] > 0) {
-                int ratio = s.ratios[i + s.first_layer];
-                l.index_keys =
-                    ggml_new_tensor_2d(a, GGML_TYPE_F16, s.index_dim, (cap + ratio - 1) / ratio * ratio);
+            const int global_layer = i + s.first_layer;
+            const int ratio = !s.ratios.empty() ? s.ratios[global_layer] : 0;
+            if (kv_ssd && ratio > 0) {
+                kv_ssd->init_layer(global_layer, s.head_dim, s.kv_heads, s.index_budget);
+                const int ring_cap = ((std::max(prefill_rows, std::max(slots, 16)) + 32 + 63) / 64) * 64;
+                const int max_groups = (cap + ratio - 1) / ratio;
+                l.index_keys = ggml_new_tensor_2d(a, GGML_TYPE_F16, s.index_dim, ring_cap);
+                l.pooled_index_keys = ggml_new_tensor_2d(a, GGML_TYPE_F16, s.index_dim, max_groups);
+            } else {
+                l.k = ggml_new_tensor_2d(a, GGML_TYPE_F16, s.kv_heads * s.head_dim, cap);
+                l.v = ggml_dup_tensor(a, l.k);
+                if (!s.ratios.empty() && (cap > s.index_budget || growing) && ratio > 0) {
+#ifdef SLAVE_HAS_CUDA
+                    if (d.gpu && !on_cpu) {
+                        const int ring_cap = std::max(2112, ((std::max(prefill_rows, std::max(slots, 16)) + 32 + 63) / 64) * 64);
+                        const int max_groups = (cap + ratio - 1) / ratio;
+                        l.index_keys = ggml_new_tensor_2d(a, GGML_TYPE_F16, s.index_dim, ring_cap);
+                        l.pooled_index_keys = ggml_new_tensor_2d(a, GGML_TYPE_F16, s.index_dim, max_groups);
+                    } else
+#endif
+                    {
+                        l.index_keys =
+                            ggml_new_tensor_2d(a, GGML_TYPE_F16, s.index_dim, (cap + ratio - 1) / ratio * ratio);
+                    }
+                }
             }
         }
         if (i == s.ple_layer) {
@@ -139,7 +158,18 @@ void Memory::copy_to(Memory &dst, int live_positions) const {
         copy_prefix(old.v, next.v);
         copy(old.conv, next.conv);
         copy(old.ple, next.ple);
-        copy_prefix(old.index_keys, next.index_keys);
+        if (old.pooled_index_keys) {
+            copy(old.index_keys, next.index_keys);
+            const int live_groups = live_positions / 4;
+            if (live_groups > 0) {
+                Tensor prefix = *old.pooled_index_keys;
+                prefix.ne[1] = live_groups;
+                prefix.nb[3] = prefix.nb[2] = prefix.nb[1] * live_groups;
+                copy(&prefix, next.pooled_index_keys);
+            }
+        } else {
+            copy_prefix(old.index_keys, next.index_keys);
+        }
 #if defined(SLAVE_HAS_CUDA) || defined(SLAVE_HAS_METAL)
         if (old.updates) copy(old.updates, next.updates);
         else
@@ -162,7 +192,8 @@ static int graph_capacity(const Shape &shape, const DraftContext *draft, Pass pa
     const int draft_steps = draft && draft->shape.first_layer ? rows - 1 : 1;
     const int64_t layers = int64_t(shape.layers) * (pass == Pass::MtpChain ? rows : 1) +
                            (draft ? int64_t(draft->shape.layers) * draft_steps : 0);
-    const int per_layer = (shape.hc > 1 ? 240 : 160) + (pass == Pass::Verify ? 8 * rows : 0);
+    const int prefill_tiles = pass == Pass::Prefill && rows > 16 ? 36 * ((rows + 15) / 16) : 0;
+    const int per_layer = (shape.hc > 1 ? 240 : 160) + (pass == Pass::Verify ? 8 * rows : 0) + prefill_tiles;
     const int64_t nodes = 512 + layers * per_layer;
     if (nodes > std::numeric_limits<int>::max())
         throw std::runtime_error("Model graph exceeds the backend node limit");
@@ -194,8 +225,13 @@ Plan::Plan(Devices &d, const Weights &m, const Weights &t, const Shape &shape, M
         positions = ggml_view_1d(c, control, n, 0);
         ids = ggml_view_1d(c, control, n, n * sizeof(int));
         if (pack_records) record_control = ggml_view_1d(c, control, 3, (2 * n + 1) * sizeof(int));
-    } else
+    } else {
         positions = input(GGML_TYPE_I32, n);
+#ifdef SLAVE_HAS_CUDA
+        if (devices.gpu && !state.host_buffer && !state.kv_ssd)
+            ggml_backend_sched_set_tensor_backend(sched, positions, devices.fast());
+#endif
+    }
     if (p == Pass::MtpPropose && draft && draft->shape.first_layer) {
         draft_ids = mtp_tokens(*draft, n - 1);
         picks = draft_ids;
@@ -252,7 +288,7 @@ Plan::Plan(Devices &d, const Weights &m, const Weights &t, const Shape &shape, M
                           ((p == Pass::Propose || p == Pass::ProposeScored) && src && rows == src->slots);
     const bool decoded = p == Pass::MtpPropose || pass == Pass::Verify || p == Pass::Propose || p == Pass::ProposeScored;
     if (decoded && ((target.gpu_moe && !split) || (split && draft && draft->shape.first_layer)) &&
-        devices.gpu && !mem.host_buffer)
+        devices.gpu && !mem.host_buffer && (!draft || !draft->memory.host_buffer))
         ggml_set_name(ggml_graph_node(graph, -1), repeated ? "slave.capture.decode" : "slave.uid.decode");
 #endif
     if (!ggml_backend_sched_alloc_graph(sched, graph))
@@ -273,8 +309,11 @@ Plan::Plan(Devices &d, const Weights &m, const Weights &t, const Shape &shape, M
         indirect = {sm_plan_create(), sm_plan_free};
 #endif
     position_values.resize(control ? ggml_nelements(control) : n);
-    // A fully sparse plan has its mask generated inside the graph.
-    if (!control && ((mask && mask->buffer) || (swa_mask && swa_mask->buffer)))
+    // A fully sparse or GPU-masked plan has its mask generated inside the graph.
+    const auto host_mask = [](const Tensor *t) {
+        return t && t->buffer && (t->flags & GGML_TENSOR_FLAG_INPUT);
+    };
+    if (!control && (host_mask(mask) || host_mask(swa_mask)))
         mask_values.resize(size_t(window) * n);
 }
 #ifdef SLAVE_HAS_CUDA
@@ -332,7 +371,13 @@ void Plan::mtp_verify(const DraftContext &draft) {
 }
 
 Tensor *Plan::make_mask(int sliding) {
-#if defined(SLAVE_HAS_CUDA) || defined(SLAVE_HAS_METAL)
+#ifdef SLAVE_HAS_CUDA
+    if (control || (devices.gpu && !mem.host_buffer && !mem.kv_ssd)) {
+        auto *node = round_mask(c, positions, window, sliding, pass == Pass::Propose || pass == Pass::ProposeScored);
+        ggml_backend_sched_set_tensor_backend(sched, node, devices.fast());
+        return node;
+    }
+#elif defined(SLAVE_HAS_METAL)
     if (control) {
         auto *node = round_mask(c, positions, window, sliding, pass == Pass::Propose || pass == Pass::ProposeScored);
         ggml_backend_sched_set_tensor_backend(sched, node, devices.fast());
@@ -488,6 +533,8 @@ Tensor *Plan::cache(Tensor *store, Tensor *x) {
                         ggml_row_size(store->type, s.head_dim), store->nb[1], 0);
 }
 Tensor *Plan::attention(int i, Tensor *x) {
+    if (mem.kv_ssd && mem.layers[i].pooled_index_keys)
+        return attention_qsa_ssd(i, x);
     const bool gated = model.architecture.gated_query;
     bool packed_gate = false;
 #ifdef SLAVE_HAS_CUDA
@@ -507,10 +554,14 @@ Tensor *Plan::attention(int i, Tensor *x) {
     if (mem.layers[i].index_keys)
         allowed = qsa(i, x);
     const bool cpu = mem.host_buffer && mem.layers[i].k->buffer == mem.host_buffer.get();
+    const int qsa_ratio = !s.ratios.empty() ? s.ratios[i + s.first_layer] : 0;
+    const int32_t sparse_kv_max = (qsa_ratio > 0 && window > s.index_budget) ? (s.index_budget + qsa_ratio) : 0;
     auto *keys = perm(k), *values = perm(v);
     auto attend = [&](Tensor *query, Tensor *visible) {
         auto *result = ggml_flash_attn_ext(c, perm(query), keys, values, visible,
                                            1.f / std::sqrt(float(s.head_dim)), 0, 0);
+        if (sparse_kv_max > 0)
+            result->op_params[4] = sparse_kv_max;
         if (cpu)
             ggml_backend_sched_set_tensor_backend(sched, result, devices.cpu.get());
         return result;
@@ -519,9 +570,14 @@ Tensor *Plan::attention(int i, Tensor *x) {
 #ifdef SLAVE_HAS_CUDA
     if (independent_queries < 0 && pass == Pass::Verify && devices.gpu && model.gpu_moe)
         independent_queries = independent_query_group(window, s.head_dim, s.heads, s.kv_heads);
+    const int qsa_batch = (pass == Pass::Verify && devices.gpu && !cpu && mem.layers[i].index_keys &&
+                           window % 256 == 0 && s.heads % s.kv_heads == 0 && (s.heads / s.kv_heads) >= 2) ? n : 1;
+#else
+    const int qsa_batch = 1;
 #endif
-    if (pass == Pass::Verify && devices.gpu && !cpu && n > 1 && !mem.layers[i].index_keys &&
-        ggml_is_contiguous(allowed) && independent_queries > 1) {
+    const int batch_group = mem.layers[i].index_keys ? qsa_batch : independent_queries;
+    if (pass == Pass::Verify && devices.gpu && !cpu && n > 1 &&
+        ggml_is_contiguous(allowed) && batch_group > 1) {
         // Schedule independent single-query sequences together. Each sequence
         // reads the same persistent KV addresses and has its own causal mask.
         auto broadcast_cache = [&](Tensor *t, int count) {
@@ -530,14 +586,16 @@ Tensor *Plan::attention(int i, Tensor *x) {
             alias->nb[3] = 0;
             return alias;
         };
-        for (int start = 0; start < n; start += independent_queries) {
-            const int count = std::min(independent_queries, n - start);
+        for (int start = 0; start < n; start += batch_group) {
+            const int count = std::min(batch_group, n - start);
             auto *qs = ggml_view_4d(c, q, s.head_dim, 1, s.heads, count,
                                     q->nb[1], q->nb[1], q->nb[2], start * q->nb[2]);
             auto *visible = ggml_view_4d(c, allowed, window, 1, 1, count, allowed->nb[1], allowed->nb[1],
                                          allowed->nb[1], start * allowed->nb[1]);
             auto *part = ggml_flash_attn_ext(c, qs, broadcast_cache(keys, count), broadcast_cache(values, count),
                                              visible, 1.f / std::sqrt(float(s.head_dim)), 0, 0);
+            if (sparse_kv_max > 0)
+                part->op_params[4] = sparse_kv_max;
             a = a ? ggml_concat(c, a, part, 3) : part;
         }
     } else if (pass == Pass::Verify && devices.gpu && !cpu && n > 1
@@ -1089,21 +1147,37 @@ Tensor *Plan::mtp(Tensor *conditioning) {
     h = ggml_reshape_3d(c, h, s.hidden, s.hc, n);
     h = norm(h, ggml_reshape_2d(c, weight(0, "nextn.hnorm.weight"), s.hidden, s.hc));
     x = ggml_repeat_4d(c, ggml_reshape_3d(c, x, s.hidden, 1, n), s.hidden, s.hc, n, 1);
-    x = project(0, "nextn.eh_proj.weight", ggml_concat(c, x, h, 0));
+    auto *xh = ggml_concat(c, x, h, 0);
+    if (s.hc > 1 && n > 8) {
+        auto *flat = project(0, "nextn.eh_proj.weight", ggml_reshape_2d(c, xh, 2 * s.hidden, s.hc * n));
+        x = ggml_reshape_3d(c, flat, s.hidden, s.hc, n);
+    } else {
+        x = project(0, "nextn.eh_proj.weight", xh);
+    }
     if (s.hc == 1)
         x = ggml_reshape_2d(c, x, s.hidden, n);
     Tensor *injection = nullptr;
     auto *a = s.hc > 1 ? mix(x, 0, "hc_attn", &injection) : norm(x, weight(0, "attn_norm.weight"));
     if (pass == Pass::MtpSeed) {
-        auto *k = ggml_reshape_3d(c, project(0, "attn_k.weight", a), s.head_dim, s.kv_heads, n);
-        cache(mem.layers[0].k, rope(norm(k, weight(0, "attn_k_norm.weight"))));
-        cache(mem.layers[0].v, project(0, "attn_v.weight", a));
-        if (mem.layers[0].index_keys) store_index_keys(0, a);
+        auto *k = rope(norm(ggml_reshape_3d(c, project(0, "attn_k.weight", a), s.head_dim, s.kv_heads, n),
+                            weight(0, "attn_k_norm.weight")));
+        auto *v = ggml_reshape_3d(c, project(0, "attn_v.weight", a), s.head_dim, s.kv_heads, n);
+        if (mem.kv_ssd && mem.layers[0].pooled_index_keys) {
+            store_index_keys(0, a);
+            const bool allow_mb = !mem.host_buffer && n <= kQsaMaxDecodeRows;
+            expand(mem.kv_ssd->write_only(c, sched, devices, s.first_layer, k, v, positions, allow_mb));
+        } else {
+            cache(mem.layers[0].k, k);
+            cache(mem.layers[0].v, v);
+            if (mem.layers[0].index_keys) store_index_keys(0, a);
+        }
         auto *carry = ggml_view_1d(c, source->final_hidden, hidden, size_t(n - 1) * hidden * sizeof(float));
         expand(ggml_cpy(c, carry, mem.pending));
         return nullptr;
     }
-    mask = make_mask(0);
+    if (!(mem.kv_ssd && mem.layers[0].pooled_index_keys) &&
+        !(mem.layers[0].index_keys && window > s.index_budget))
+        mask = make_mask(0);
     if (s.hc > 1) {
         x = combine(x, attention(0, a), injection);
         auto *f = mix(x, 0, "hc_ffn", &injection);
@@ -1234,6 +1308,28 @@ void Plan::fill_round_control(int *dst, int pos, int back, std::span<const int> 
 std::vector<int> Plan::run(int pos, int back, std::span<const int> tokens, std::vector<float> *scores) {
     if (split)
         split->prepare();
+    struct QsaMailboxGuard {
+        QsaSsdStore *ssd = nullptr;
+        QsaMailboxGuard(QsaSsdStore *s) : ssd(s) {
+            if (ssd) ssd->prepare_mailbox();
+        }
+        void finish() {
+            if (ssd) {
+                auto *s = ssd;
+                ssd = nullptr;
+                s->finish_mailbox();
+            }
+        }
+        ~QsaMailboxGuard() {
+            if (ssd) {
+                try { ssd->finish_mailbox(); } catch (...) {}
+            }
+        }
+    };
+    const bool use_qsa_mb = mem.kv_ssd && !mem.host_buffer &&
+                            pass != Pass::Prefill && pass != Pass::WarmPrefill &&
+                            n <= kQsaMaxDecodeRows;
+    QsaMailboxGuard qsa_mb(use_qsa_mb ? mem.kv_ssd.get() : nullptr);
     if (hash_rows || ple_input) hash(pos, tokens);
     if (transfer_buffer) {
         const int control_count = int(ggml_nelements(control));
@@ -1241,18 +1337,29 @@ std::vector<int> Plan::run(int pos, int back, std::span<const int> tokens, std::
         fill_round_control(host, pos, back, tokens);
         auto gpu = devices.fast();
         ggml_backend_tensor_set_async(gpu, control, host, 0, control_count * sizeof(int));
-        if (ggml_backend_sched_graph_compute_async(sched, graph) != GGML_STATUS_SUCCESS)
+#ifdef SLAVE_HAS_CUDA
+        std::future<void> ple_async;
+        if (ple_graph_lookup && ple_needs_async_service(*ple_graph_lookup))
+            ple_async = std::async(std::launch::async, [this] { service_ple_lookup(*ple_graph_lookup); });
+#endif
+        if (ggml_backend_sched_graph_compute_async(sched, graph) != GGML_STATUS_SUCCESS) {
+#ifdef SLAVE_HAS_CUDA
+            if (ple_async.valid()) ple_async.wait();
+#endif
             throw std::runtime_error("Native graph execution failed");
+        }
         const size_t count = ggml_nelements(picks);
         int *result = host + control_count;
         ggml_backend_tensor_get_async(gpu, picks, result, 0, count * sizeof(int));
 #ifdef SLAVE_HAS_CUDA
-        if (ple_graph_lookup) service_ple_lookup(*ple_graph_lookup);
+        if (ple_async.valid()) ple_async.get();
+        else if (ple_graph_lookup) service_ple_lookup(*ple_graph_lookup);
 #endif
         ggml_backend_synchronize(gpu);
 #ifdef SLAVE_HAS_CUDA
         if (ple_graph_lookup) check_ple_lookup(*ple_graph_lookup);
 #endif
+        qsa_mb.finish();
         if (split) split->check();
         return {result, result + count};
     }
@@ -1268,7 +1375,7 @@ std::vector<int> Plan::run(int pos, int back, std::span<const int> tokens, std::
     if (snapshot && !control)
         ggml_backend_tensor_set(snapshot, &back, 0, sizeof(int));
     for (auto *dest : {mask, swa_mask}) {
-        if (control || !dest || !dest->buffer)
+        if (control || !dest || !dest->buffer || !(dest->flags & GGML_TENSOR_FLAG_INPUT))
             continue;
         for (int j = 0; j < n; ++j) {
             auto *row = mask_values.data() + size_t(j) * window;
@@ -1296,18 +1403,26 @@ std::vector<int> Plan::run(int pos, int back, std::span<const int> tokens, std::
 #endif
 #ifdef SLAVE_HAS_CUDA
     if (ple_graph_lookup) {
-        if (ggml_backend_sched_graph_compute_async(sched, graph) != GGML_STATUS_SUCCESS)
+        std::future<void> ple_async;
+        if (ple_needs_async_service(*ple_graph_lookup))
+            ple_async = std::async(std::launch::async, [this] { service_ple_lookup(*ple_graph_lookup); });
+        if (ggml_backend_sched_graph_compute_async(sched, graph) != GGML_STATUS_SUCCESS) {
+            if (ple_async.valid()) ple_async.wait();
             throw std::runtime_error("Native graph execution failed");
-        service_ple_lookup(*ple_graph_lookup);
+        }
+        if (ple_async.valid()) ple_async.get();
+        else service_ple_lookup(*ple_graph_lookup);
         ggml_backend_sched_synchronize(sched);
         check_ple_lookup(*ple_graph_lookup);
     } else
 #endif
-    const bool async_seed = pass == Pass::MtpSeed && n <= 8 && !picks && !confidence && !split && devices.gpu;
-    const auto status = async_seed ? ggml_backend_sched_graph_compute_async(sched, graph)
-                                   : ggml_backend_sched_graph_compute(sched, graph);
-    if (status != GGML_STATUS_SUCCESS)
-        throw std::runtime_error("Native graph execution failed");
+    {
+        const bool async_seed = pass == Pass::MtpSeed && n <= 8 && !picks && !confidence && !split && devices.gpu;
+        const auto status = async_seed ? ggml_backend_sched_graph_compute_async(sched, graph)
+                                       : ggml_backend_sched_graph_compute(sched, graph);
+        if (status != GGML_STATUS_SUCCESS)
+            throw std::runtime_error("Native graph execution failed");
+    }
 #ifdef SLAVE_HAS_METAL
     if (devices.gpu && sm_backend_failed(devices.fast()))
         throw std::runtime_error("Metal command buffer failed; check the device working set and backend log");
@@ -1317,6 +1432,7 @@ std::vector<int> Plan::run(int pos, int back, std::span<const int> tokens, std::
         if (mem.update_rows) mem.read_half ^= 1;
     }
 #endif
+    qsa_mb.finish();
     if (split)
         split->check();
     std::vector<int> result;
@@ -1341,9 +1457,10 @@ std::vector<int> Plan::run(int pos, int back, std::span<const int> tokens, std::
 }
 Runner::Runner(Devices &d, Weights &m, Weights &t, int cap, int width, bool host_kv,
                const slave_callbacks &cb, std::span<const int> taps, const Memory *src, Experts *ex,
-               bool capture_final, int prefill_rows, bool growing)
+               bool capture_final, int prefill_rows, bool growing, std::shared_ptr<QsaSsdStore> kv_ssd)
     : devices(d), model(m), target(t), source(src), split(ex), shape(m, src && !m.architecture.feature_draft()),
-      memory(d, m, shape, cap, width, host_kv, taps, capture_final, cb, src != nullptr, prefill_rows, growing) {}
+      memory(d, m, shape, cap, width, host_kv, taps, capture_final, cb, src != nullptr,
+             prefill_rows, growing, std::move(kv_ssd)) {}
 void Runner::finish_recording() {
     if (pending.plan.valid()) pending.plan.wait();
 }

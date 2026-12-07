@@ -1,6 +1,7 @@
 #pragma once
 #include "model/model.hpp"
 #include "offload/experts.hpp"
+#include "offload/kv_ssd.hpp"
 #include "execution_limits.hpp"
 #include <array>
 #include <map>
@@ -10,19 +11,21 @@
 namespace slave::native {
 struct LayerState {
     Tensor *k = nullptr, *v = nullptr, *conv = nullptr, *recurrent = nullptr, *feature = nullptr;
-    Tensor *ple = nullptr, *index_keys = nullptr;
+    Tensor *ple = nullptr, *index_keys = nullptr, *pooled_index_keys = nullptr;
 #if defined(SLAVE_HAS_METAL) || defined(SLAVE_HAS_CUDA)
     Tensor *updates = nullptr;
 #endif
 };
 struct PleGraphLookup;
 #ifdef SLAVE_HAS_CUDA
+bool ple_needs_async_service(const PleGraphLookup &);
 void service_ple_lookup(PleGraphLookup &);
 void check_ple_lookup(const PleGraphLookup &);
 #endif
 struct Memory {
     Arena fast_arena, host_arena;
     Buffer fast_buffer, host_buffer;
+    std::shared_ptr<QsaSsdStore> kv_ssd;
     std::vector<LayerState> layers;
     std::vector<int> token_history;
     Tensor *final_hidden = nullptr, *pending = nullptr, *chain = nullptr;
@@ -34,7 +37,8 @@ struct Memory {
 #endif
     Memory(Devices &, const Weights &, const Shape &, int capacity, int snapshots, bool host_kv,
            std::span<const int> capture, bool capture_final, const slave_callbacks &, bool is_draft,
-           int prefill_rows = prefill_chunk, bool growing = false);
+           int prefill_rows = prefill_chunk, bool growing = false,
+           std::shared_ptr<QsaSsdStore> ssd = nullptr);
     void copy_to(Memory &, int live_positions) const;
 };
 enum class Pass { Prefill, Verify, Propose, ProposeScored, Inject, MtpSeed, MtpFirst, MtpNext, DraftVerify, VerifyKnown, MtpPropose, MtpChain, WarmPrefill };
@@ -104,6 +108,8 @@ class Plan {
     void mtp_verify(const DraftContext &draft);
     void qwen4();
     Tensor *qsa(int, Tensor *);
+    Tensor *qsa_select(int, Tensor *, Tensor *);
+    Tensor *attention_qsa_ssd(int, Tensor *);
     Tensor *store_index_keys(int, Tensor *);
     Tensor *mix(Tensor *&, int, std::string, Tensor **, Tensor *pre_normalized = nullptr);
     Tensor *combine(Tensor *, Tensor *, Tensor *);
@@ -152,7 +158,8 @@ class Runner {
     void commit_mtp(Runner &draft, int accepted_rows);
     Runner(Devices &, Weights &, Weights &, int cap, int width, bool cpu_kv, const slave_callbacks &,
            std::span<const int> taps, const Memory *source = nullptr, Experts *split = nullptr,
-           bool capture_final = false, int prefill_rows = prefill_chunk, bool growing = false);
+           bool capture_final = false, int prefill_rows = prefill_chunk, bool growing = false,
+           std::shared_ptr<QsaSsdStore> kv_ssd = nullptr);
     std::vector<int> run(Pass, int pos, int rollback, std::span<const int>,
                          std::vector<float> *confidence = nullptr, Runner *draft = nullptr);
 };
