@@ -11,9 +11,38 @@
 #include <algorithm>
 #include <chrono>
 #include <climits>
+#include <iomanip>
+#include <ostream>
 
 namespace slave {
 namespace {
+GenerationOptions resolve_initial_options(GenerationOptions o, native::SavedTuneProfile *loaded_out,
+                                          bool *has_loaded_out) {
+    if (has_loaded_out) *has_loaded_out = false;
+    if (!o.tune_profile.empty()) {
+        native::SavedTuneProfile prof;
+        std::string err;
+        if (!native::load_tune_profile_json(o.tune_profile, prof, &err))
+            throw std::runtime_error(err.empty() ? "Failed to load --tune-profile" : err);
+        if (o.pin_layers < 0) o.pin_layers = prof.hardware.pin_layers;
+        if (o.resident < 0) o.resident = prof.hardware.gpu_experts;
+        if (!o.prefetch_explicit) o.prefetch = prof.selected.prefetch;
+        if (!o.cpu_cap_explicit) o.cpu_expert_cap = prof.selected.cpu_cap;
+        if (!o.threads_explicit && prof.hardware.threads > 0) o.threads = prof.hardware.threads;
+        if (!o.expert_threads_explicit && o.expert_threads == 0 && prof.hardware.expert_threads > 0)
+            o.expert_threads = prof.hardware.expert_threads;
+        if (!o.mtp_tiles_explicit && o.mtp_vocab_tiles < 0 && prof.hardware.mtp_vocab_tiles > 0)
+            o.mtp_vocab_tiles = prof.hardware.mtp_vocab_tiles;
+        if (o.width < 0 && prof.hardware.draft_tokens > 0)
+            o.width = prof.hardware.draft_tokens;
+        if (loaded_out) *loaded_out = std::move(prof);
+        if (has_loaded_out) *has_loaded_out = true;
+    } else if (o.offline_calibration_mode && !o.threads_explicit) {
+        // Reserve CPU cores for the parallel expert worker pool when backbone runs on GPU.
+        if (o.gpu_layers != 0) o.threads = 1;
+    }
+    return o;
+}
 #ifdef SLAVE_HAS_METAL
 constexpr int gpu_dflash_width = 2;
 #else
@@ -42,7 +71,7 @@ bool split_experts(const GenerationOptions &o, const native::Weights &model, con
     (void)model;
     (void)devices;
     (void)place;
-    return o.resident >= 0 || o.gpu_layers < 0;
+    return o.offline_calibration_mode || o.resident >= 0 || o.gpu_layers < 0 || o.pin_layers >= 0;
 #endif
 }
 native::Vocab load_target(native::Devices &devices, native::Weights &model, const GenerationOptions &o,
@@ -96,6 +125,8 @@ std::vector<int> lookup(std::span<const int> text, int width, int min_match = 1)
 } // namespace
 using namespace native;
 struct Session::State {
+    SavedTuneProfile loaded_profile{};
+    bool has_loaded_profile = false;
     GenerationOptions o;
     slave_callbacks cb;
     Devices devices;
@@ -113,8 +144,12 @@ struct Session::State {
     int allocated_prefill = 0, expert_workspace_rows = 0, trim_experts_above = 0;
     Budget<16> budget;
     int budget_window = 0;
+    HardwareOffloadPlan hw_plan{};
+    AutotuneController autotune{};
+    uint64_t last_decode_cpu_assignments = 0;
     State(const GenerationOptions &options, const slave_callbacks &callbacks)
-        : o(options), cb(callbacks), devices(o.threads, o.gpu_layers), model(o.model),
+        : o(resolve_initial_options(options, &loaded_profile, &has_loaded_profile)), cb(callbacks),
+          devices(o.threads, o.gpu_layers), model(o.model),
           mixed(split_experts(o, model, devices, cb.place != nullptr)),
           vocab(load_target(devices, model, o, cb, mixed)), width(o.width < 0 ? 3 : o.width) {
         if (model.architecture.feature_draft())
@@ -185,17 +220,52 @@ struct Session::State {
 #endif
 #ifdef SLAVE_HAS_CUDA
         if (devices.gpu && mixed && model.dimensions.used) {
+            hw_plan = plan_hardware_offload(model, drafter.get(), devices, o.context, o.prefill_rows, width,
+                                            o.pin_layers, o.resident,
+                                            o.threads_explicit ? o.threads : 0,
+                                            o.expert_threads_explicit ? o.expert_threads : o.expert_threads,
+                                            o.mtp_vocab_tiles, o.cpu_kv, use_kv_ssd, o.kv_gpu_mb);
+            if (o.offline_calibration_mode) {
+                if (o.pin_layers < 0) o.pin_layers = hw_plan.pin_layers;
+                if (o.resident < 0) o.resident = hw_plan.gpu_experts;
+                if (!o.expert_threads_explicit && o.expert_threads == 0)
+                    o.expert_threads = hw_plan.expert_threads;
+                if (!o.mtp_tiles_explicit && o.mtp_vocab_tiles < 0 && hw_plan.mtp_vocab_tiles > 0)
+                    o.mtp_vocab_tiles = hw_plan.mtp_vocab_tiles;
+            }
             int count = model.dimensions.experts;
-            int cap = o.resident >= 0 ? o.resident : std::min(count, 16);
+            int cap = o.resident >= 0 ? o.resident
+                    : (o.pin_layers >= 0 ? hw_plan.gpu_experts : std::min(count, 16));
+            hw_plan.gpu_experts = cap;
+            if (o.pin_layers >= 0) hw_plan.pin_layers = o.pin_layers;
+            const int eff_expert_threads = o.expert_threads ? o.expert_threads : o.threads;
+            const int eff_cpu_cap = o.cpu_expert_cap < 0 ? 8 : o.cpu_expert_cap;
+            hw_plan.expert_threads = eff_expert_threads;
+            hw_plan.threads = o.threads;
             int work_rows = std::min(std::max(o.prefill_rows, width + 1), o.context);
             if (grow_q4_context) work_rows = std::min(work_rows, 128);
             expert_workspace_rows = work_rows;
             if (grow_q4_context || (use_kv_ssd && compact_q4)) trim_experts_above = 256;
             split = make_experts(model,
                                  model.dimensions.target_blocks(),
-                                 model.dimensions.used, cap, o.expert_threads ? o.expert_threads : o.threads,
+                                 model.dimensions.used, cap, eff_expert_threads,
                                  work_rows, cb.place != nullptr, o.prefetch,
-                                 o.cpu_expert_cap < 0 ? 8 : o.cpu_expert_cap);
+                                 eff_cpu_cap, o.pin_layers);
+            if (split && split->supports_autotune()) {
+                const auto *init_costs = has_loaded_profile ? &loaded_profile.costs : nullptr;
+                if (o.offline_calibration_mode) {
+                    autotune.init(AutotuneController::Mode::OfflineCalibration, split.get(),
+                                  {o.prefetch, eff_cpu_cap}, model.dimensions.used,
+                                  eff_expert_threads, hw_plan.p_max, hw_plan.c_max, init_costs);
+                } else if (!o.no_online_tune && !cb.place) {
+                    autotune.init(AutotuneController::Mode::Online, split.get(),
+                                  {o.prefetch, eff_cpu_cap}, model.dimensions.used,
+                                  eff_expert_threads, hw_plan.p_max, hw_plan.c_max, init_costs);
+                } else {
+                    split->set_tuning_policy(o.prefetch, eff_cpu_cap,
+                                             /*fixed_policy=*/true, /*tunable_graph=*/false);
+                }
+            }
         }
         model.warm_host_ple();
 #endif
@@ -342,6 +412,31 @@ struct Session::State {
         budget = {};
         budget_window = 0;
     }
+    void reset_for_trial(int prefetch, int cpu_cap) {
+        target->finish_recording();
+        if (devices.gpu)
+            ggml_backend_synchronize(devices.fast());
+        if (kv_ssd) {
+            kv_ssd->drain();
+            kv_ssd->clear();
+        }
+        autotune = {};
+        if (target) target->reset();
+        if (draft) draft->reset();
+        if (split) {
+            split->reset_dynamic_cache();
+            split->prepare_tuning_round(0, false, false, -1);
+            split->set_tuning_policy(prefetch, cpu_cap, /*fixed_policy=*/true, /*tunable_graph=*/true);
+        }
+        history.clear();
+        position = 0;
+        rollback = 0;
+        deferred_rows = 0;
+        started = false;
+        faulted = false;
+        budget = {};
+        budget_window = 0;
+    }
     slave_result append(const std::string &text, int limit);
 };
 Session::Session(const GenerationOptions &o, const slave_callbacks &cb)
@@ -351,6 +446,18 @@ slave_result Session::append(const std::string &text, int max_tokens) {
     return state->append(text, max_tokens);
 }
 void Session::reset() { state->reset(); }
+bool Session::has_dynamic_tuning() const {
+    return state->split && state->split->supports_autotune();
+}
+native::PolicyPair Session::active_policy() const {
+    if (state->autotune.active()) return state->autotune.current_policy();
+    int p = state->o.prefetch, c = state->o.cpu_expert_cap < 0 ? 8 : state->o.cpu_expert_cap;
+    if (state->split) state->split->get_tuning_policy(p, c);
+    return {p, c};
+}
+const std::vector<native::AutotuneController::AdaptationEvent> &Session::adaptation_events() const {
+    return state->autotune.events();
+}
 slave_result Session::State::append(const std::string &text, int limit) {
     using Clock = std::chrono::steady_clock;
     if (faulted)
@@ -542,10 +649,14 @@ slave_result Session::State::append(const std::string &text, int limit) {
         return cb.token(cb.user, token, piece.data(), piece.size()) != 0;
     };
     bool active = emit(next);
+    autotune.begin_request();
+    slave_result after_prefill{};
+    if (split) split->stats(after_prefill);
     const auto first = Clock::now();
     int rounds = 0, proposed = 0, accepted = 0, rollbacks = 0;
     std::vector<float> confidence;
-    const bool score = devices.gpu && draft && !mtp && !cb.keep;
+    // Draft confidence truncation is intentionally disabled (tau = 0).
+    const bool score = false;
     const bool adapt = score && !cb.place;
     const bool fixed = split && score && model.architecture.accepts_feature_draft();
 #ifdef SLAVE_HAS_METAL
@@ -593,11 +704,13 @@ slave_result Session::State::append(const std::string &text, int limit) {
             live = mtp_rows(guesses);
             std::copy(guesses.begin(), guesses.end(), block.begin() + 1);
             split->live_rows(int(block.size()));
+            autotune.prepare_round(rounds, int(block.size()));
             picks = target->run(Pass::VerifyKnown, position, rollback, block, nullptr, draft.get());
             seeded_mtp = true;
-        } else if (joined_round && draft_width > 0 && (!mtp || k > 0)) {
+        } else if (joined_round && draft_width > 0 && (!mtp || k > 0 || joined_mtp)) {
             block.resize(draft_width + 1, mtp ? anchor : mask);
             if (split) split->live_rows(int(block.size()));
+            autotune.prepare_round(rounds, int(block.size()));
             picks = target->run(Pass::Verify, position, rollback, block, nullptr, draft.get());
             if (mtp) {
                 seeded_mtp = joined_mtp;
@@ -669,7 +782,10 @@ slave_result Session::State::append(const std::string &text, int limit) {
         if (split)
             split->live_rows(live);
         const int physical = int(block.size());
-        if (picks.empty()) picks = target->run(Pass::Verify, position, rollback, block);
+        if (picks.empty()) {
+            autotune.prepare_round(rounds, physical);
+            picks = target->run(Pass::Verify, position, rollback, block);
+        }
         auto verify_end = Clock::now();
         block.resize(live);
 
@@ -691,6 +807,8 @@ slave_result Session::State::append(const std::string &text, int limit) {
         // Only the emitted, materialized prefix survives. A bonus token stays
         // pending until the next verify or the next user turn's prefill.
         rollback = physical - keep;
+        const double round_us = std::chrono::duration<double, std::micro>(verify_end - round_start).count();
+        autotune.finish_round(rounds - 1, physical, keep, round_us);
         if (choose_depth && !reuse && active && live > 1) {
             // A rejection tests one prediction. Its unvisited suffix supplies
             // no evidence about the next draft. Hysteresis keeps both graphs hot.
@@ -711,11 +829,15 @@ slave_result Session::State::append(const std::string &text, int limit) {
         active = emit(picks.at(keep - 1));
     }
     auto end = Clock::now();
+    autotune.end_request();
     if (split) {
         split->stats(result);
+        last_decode_cpu_assignments = result.cpu_assignments - after_prefill.cpu_assignments;
         result.cpu_assignments -= before.cpu_assignments;
         result.gpu_assignments -= before.gpu_assignments;
         result.captured_passes -= before.captured_passes;
+    } else {
+        last_decode_cpu_assignments = 0;
     }
     result.mode = mtp ? "mtp" : draft ? "dflash" : width ? "lookup" : "target";
     result.prompt_tokens = prompt;
@@ -734,5 +856,210 @@ slave_result Session::State::append(const std::string &text, int limit) {
 }
 slave_result generate(const GenerationOptions &o, const slave_callbacks &cb) {
     return Session(o, cb).append(o.prompt, o.tokens);
+}
+
+native::SavedTuneProfile run_hardware_autotune(const AutotuneOptions &opts, std::ostream *log) {
+    using Clock = std::chrono::steady_clock;
+    const auto t_start = Clock::now();
+
+    GenerationOptions cal = opts.base;
+    if (cal.model.empty())
+        throw std::invalid_argument("--model is required for hardware-aware autotuning");
+    if (cal.prompt.empty()) {
+        // Default representative multi-step reasoning + algorithm design calibration prompt.
+        cal.prompt =
+            "Please design an in-place O(n log n) merge sort algorithm, prove its asymptotic "
+            "time and space bounds step by step, and provide a complete C++20 implementation "
+            "with detailed complexity analysis for cache locality on modern multi-core CPUs.";
+        cal.chat = true;
+    }
+    const int needed_tokens = std::max(opts.calibration_tokens, opts.confirm_tokens);
+    if (cal.context < needed_tokens + 256)
+        cal.context = std::max(2048, needed_tokens + 512);
+    cal.offline_calibration_mode = true;
+    cal.no_online_tune = false;
+
+    slave_callbacks silent_cb{};
+    Session session(cal, silent_cb);
+    auto &st = *session.state;
+
+    if (!st.split || !st.split->supports_autotune()) {
+        throw std::runtime_error(
+            "当前模型或设备未启用 CUDA 动态专家缓存（专家已全量驻留显存或无可用 CUDA GPU），无需运行卸载调优。");
+    }
+
+    if (log) {
+        const auto &hw = st.hw_plan;
+        *log << "========================================================================\n";
+        *log << "  Slave 硬件感知调优 (Hardware-Aware MoE Offload Autotuner, tau = 0)\n";
+        *log << "========================================================================\n";
+        *log << "[1/4] 硬件拓扑与显存容量感知\n";
+        *log << "  GPU 设备         : " << hw.gpu_name << " (SM " << hw.cc_major << "." << hw.cc_minor
+             << ", " << hw.sm_count << " SMs, 总显存 " << (hw.total_vram_bytes >> 20) << " MiB)\n";
+        *log << "  主机 CPU 逻辑核  : " << hw.logical_cpu_cores << " 核 -> 主干线程 --threads "
+             << st.o.threads << ", 专家并发线程 --expert-threads " << hw.expert_threads << "\n";
+        *log << "  显存预算拆解     : 主干+草稿 " << (hw.backbone_vram_bytes >> 20)
+             << " MiB | KV+状态(--ctx " << st.o.context << ") " << (hw.state_vram_bytes >> 20)
+             << " MiB | 工作区 " << (hw.workspace_vram_bytes >> 20)
+             << " MiB | 图与WDDM安全余量 " << (hw.headroom_vram_bytes >> 20) << " MiB\n";
+        *log << "  自动专家缓存布局 : --pin-expert-layers " << st.o.pin_layers << " ("
+             << (hw.pinned_expert_bytes >> 20) << " MiB) + --gpu-experts " << hw.gpu_experts << " / "
+             << hw.experts_per_layer << " 槽/层 (" << (hw.dynamic_expert_bytes >> 20) << " MiB)\n";
+        *log << "  投机解码配置     : 模式=" << (st.mtp ? "单图融合 MTP" : (st.draft ? "DFlash" : "Target"))
+             << ", --draft-tokens " << st.width << ", --mtp-vocab-tiles " << st.o.mtp_vocab_tiles
+             << ", 草稿截断=关闭 (tau=0)\n\n";
+        log->flush();
+    }
+
+    // Stage 2: Single calibration pass collecting hardware unit costs C_0 and untruncated route trace D.
+    if (log) {
+        *log << "[2/4] 采集无截断路由轨迹与硬件微探针耗时 (" << opts.calibration_tokens << " tokens)...\n";
+        log->flush();
+    }
+    const auto t_cal0 = Clock::now();
+    const auto cal_res = session.append(cal.prompt, opts.calibration_tokens);
+    const double cal_sec = std::chrono::duration<double>(Clock::now() - t_cal0).count();
+
+    auto costs = st.autotune.costs();
+    costs.gpu_name = st.hw_plan.gpu_name;
+    costs.signature = st.o.model + "|" + st.hw_plan.gpu_name + "|pin=" + std::to_string(st.o.pin_layers) +
+                      "|slots=" + std::to_string(st.hw_plan.gpu_experts) +
+                      "|ethreads=" + std::to_string(st.hw_plan.expert_threads) +
+                      "|width=" + std::to_string(st.width);
+
+    if (log) {
+        *log << "  采集完成: prompt=" << cal_res.prompt_tokens << " tokens, 输出=" << cal_res.generated
+             << " tokens (" << st.autotune.traced_rounds() << " 连续验证轮, "
+             << st.autotune.sampled_rounds() << " 硬件采样轮, 耗时 "
+             << std::fixed << std::setprecision(2) << cal_sec << " s)\n";
+        const int b = st.width + 1;
+        *log << "  非 MoE 验证残差 (B=" << b << "): " << std::fixed << std::setprecision(1)
+             << costs.get_residual_us(b) << " us/round\n";
+        for (const auto &[skey, sc] : costs.shapes) {
+            *log << "  量化组 [" << skey << "]: 按需DMA=" << std::fixed << std::setprecision(1)
+                 << sc.get_demand_us() << " us/exp, 后台预取DMA=" << sc.get_prefetch_us()
+                 << " us/exp, GPU计算=" << sc.get_gpu_us(b) << " us, CPU(1/4/8)="
+                 << sc.get_cpu_us(1, costs.cpu_threads) << "/"
+                 << sc.get_cpu_us(4, costs.cpu_threads) << "/"
+                 << sc.get_cpu_us(8, costs.cpu_threads) << " us\n";
+        }
+        *log << "\n";
+        log->flush();
+    }
+
+    // Stage 3: Stateful 2D (p, c) C++ cache replay search.
+    const auto t_rep0 = Clock::now();
+    auto ranking = st.autotune.rank_policies();
+    const double replay_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_rep0).count();
+    if (ranking.empty())
+        throw std::runtime_error("Insufficient decode rounds recorded for stateful cache replay; increase --tokens");
+
+    if (log) {
+        const int show = opts.top_display > 0 ? std::min<int>(opts.top_display, int(ranking.size()))
+                                              : int(ranking.size());
+        *log << "[3/4] 有状态 C++ 专家缓存重放完成 (评估 " << ranking.size() << " 组 (p, c) 策略, 耗时 "
+             << std::fixed << std::setprecision(2) << replay_ms << " ms)\n";
+        *log << "  排名  预取(p)  CPU上限(c)  预测TPOT(ms)  预测吞吐(tok/s)  暴露拷贝(ms/tok)  预取次数  按需未命中  CPU分流\n";
+        for (int i = 0; i < show; ++i) {
+            const auto &r = ranking[i];
+            *log << "  #" << std::setw(2) << (i + 1) << "   "
+                 << std::setw(5) << r.policy.prefetch << "    "
+                 << std::setw(8) << r.policy.cpu_cap << "    "
+                 << std::setw(10) << std::fixed << std::setprecision(3) << r.predicted_tpot_ms << "    "
+                 << std::setw(13) << std::fixed << std::setprecision(2) << r.predicted_tok_s << "    "
+                 << std::setw(14) << std::fixed << std::setprecision(3) << r.exposed_copy_ms << "    "
+                 << std::setw(6) << r.prefetch_copies << "    "
+                 << std::setw(8) << r.demand_misses << "    "
+                 << std::setw(6) << r.cpu_assignments << "\n";
+        }
+        *log << "\n";
+        log->flush();
+    }
+
+    // Stage 4: In-process uninstrumented device confirmation trials on Top-K finalists + (0,0) baseline.
+    SavedTuneProfile saved{};
+    saved.hardware = st.hw_plan;
+    saved.hardware.pin_layers = st.o.pin_layers >= 0 ? st.o.pin_layers : st.hw_plan.pin_layers;
+    saved.hardware.mtp_vocab_tiles = st.model.mtp_vocab_tiles;
+    saved.hardware.draft_tokens = st.width;
+    saved.costs = std::move(costs);
+    saved.replay_ranking = ranking;
+    saved.selected = ranking.front().policy;
+
+    if (!opts.skip_trials && opts.confirm_tokens >= 16) {
+        const PolicyPair init_pol{st.o.prefetch, st.o.cpu_expert_cap < 0 ? 8 : st.o.cpu_expert_cap};
+        const auto finalists = st.autotune.pick_trial_finalists(ranking, init_pol, opts.max_finalists);
+        if (log) {
+            *log << "[4/4] Top-" << opts.max_finalists << " 候选策略 + 基线同进程无插桩实机复验 ("
+                 << finalists.size() << " 组 x " << opts.confirm_tokens << " tokens)...\n";
+            log->flush();
+        }
+        for (size_t idx = 0; idx < finalists.size(); ++idx) {
+            const auto cand = finalists[idx];
+            st.reset_for_trial(cand.prefetch, cand.cpu_cap);
+            const auto res = session.append(cal.prompt, opts.confirm_tokens);
+            const int decode_toks = std::max(1, res.generated - 1);
+            const double tpot_ms = res.decode_ms / double(decode_toks);
+            const double tok_s = 1000.0 / std::max(1e-6, tpot_ms);
+
+            PolicyEvaluation ev{};
+            ev.policy = cand;
+            for (const auto &r : ranking) {
+                if (r.policy == cand) {
+                    ev = r;
+                    break;
+                }
+            }
+            ev.measured = true;
+            ev.measured_tpot_ms = tpot_ms;
+            ev.measured_tok_s = tok_s;
+            ev.cpu_assignments = st.last_decode_cpu_assignments;
+            saved.device_trials.push_back(ev);
+
+            if (log) {
+                *log << "  试验 " << (idx + 1) << "/" << finalists.size()
+                     << " (p=" << std::setw(2) << cand.prefetch << ", c=" << std::setw(2) << cand.cpu_cap << ")"
+                     << " -> 实测 Decode: " << std::setw(7) << std::fixed << std::setprecision(2) << tok_s
+                     << " tok/s (TPOT " << std::fixed << std::setprecision(3) << tpot_ms << " ms/tok"
+                     << ", 预测 " << std::setprecision(2) << ev.predicted_tok_s << " tok/s"
+                     << ", Decode CPU分流=" << st.last_decode_cpu_assignments << ")\n";
+                log->flush();
+            }
+        }
+        std::stable_sort(saved.device_trials.begin(), saved.device_trials.end(),
+                         [](const PolicyEvaluation &a, const PolicyEvaluation &b) {
+                             return a.measured_tpot_ms < b.measured_tpot_ms;
+                         });
+        if (!saved.device_trials.empty())
+            saved.selected = saved.device_trials.front().policy;
+    }
+
+    if (!opts.output_path.empty()) {
+        save_tune_profile_json(opts.output_path, saved);
+    }
+
+    if (log) {
+        const double total_sec = std::chrono::duration<double>(Clock::now() - t_start).count();
+        *log << "\n========================================================================\n";
+        *log << "  硬件感知调优完成 (总耗时 " << std::fixed << std::setprecision(2) << total_sec << " s)\n";
+        *log << "  最优策略: --pin-expert-layers " << saved.hardware.pin_layers
+             << " --gpu-experts " << saved.hardware.gpu_experts
+             << " --expert-prefetch " << saved.selected.prefetch
+             << " --cpu-expert-cap " << saved.selected.cpu_cap
+             << " --threads " << saved.hardware.threads
+             << " --expert-threads " << saved.hardware.expert_threads;
+        if (saved.hardware.mtp_vocab_tiles > 0)
+            *log << " --mtp-vocab-tiles " << saved.hardware.mtp_vocab_tiles;
+        *log << "\n";
+        if (!opts.output_path.empty()) {
+            *log << "  已导出配置文件: " << opts.output_path << "\n";
+            *log << "  直接加载运行  : slave-cli generate --model \"" << st.o.model
+                 << "\" --tune-profile \"" << opts.output_path << "\" --ctx " << st.o.context
+                 << " --prompt \"...\"\n";
+        }
+        *log << "========================================================================\n";
+        log->flush();
+    }
+    return saved;
 }
 } // namespace slave

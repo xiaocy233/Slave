@@ -7,6 +7,7 @@ Slave 是面向单用户、单序列的 Qwen GGUF 推理框架。C++20 执行器
 | 目录 | 职责 |
 |---|---|
 | [cli/](cli/) | 命令行入口、参数解析、GGUF 检查和流式输出 |
+| [tools/](tools/) | `slave-autotune`（`硬件感知调优`）独立工具入口与启动脚本 |
 | [include/slave/](include/slave/) | 面向调用方的 C 接口、配置与回调 |
 | [src/runtime/](src/runtime/) | C 接口实现、单用户会话、预填与生成循环、投机接受和回滚决策 |
 | [src/model/](src/model/) | GGUF 权重映射、架构与形状解析、分词和聊天模板 |
@@ -116,6 +117,26 @@ Qwen4-35B-A3B 的 `qwen4exp` 路径支持四路超连接、Gated DeltaNet、稀�
   --ctx 10240 --ubatch 2048 --tokens 512 --draft-tokens 3 `
   --threads 1 --expert-threads 6 `
   --gpu-experts 83 --expert-prefetch 6 --cpu-expert-cap 9
+```
+
+## 硬件感知调优与在线参数搜索
+
+动态专家缓存卸载模式下不开启草稿置信度截断（固定 $\tau = 0$），离线与在线控制面在保持单张 CUDA Graph 重放拓扑不变的前提下联合优化显存槽位布局与 $(p, c) = (\text{跨层预取数}, \text{CPU 冷未命中分流上限})$：
+
+1. **离线硬件感知调优（`slave-autotune` / `slave-cli autotune` / `tools/硬件感知调优.ps1`）**：加载一次模型后自动探测可用显存与 CPU 核心数，扣除指定 `--ctx` 的 KV/递归状态与计算图安全余量自动测算 `--pin-expert-layers` 和 `--gpu-experts`；随后通过单次轨迹与硬件微探针采样标定设备耗时模型，在毫秒级有状态 C++ 缓存模拟器上穷举二维 $(p, c)$ 网格，并对 Top-3 候选及 `(0, 0)` 基线同进程无插桩复验，导出调优配置 JSON。
+2. **默认开启的两级在线参数搜索**：启用 CUDA 动态专家缓存（`--pin-expert-layers >= 0` 或加载 `--tune-profile`）时默认开启在线搜索（可通过 `--no-online-tune` 关闭用于消融对比）。运行期在捕获的 CUDA Graph 内稀疏采样跨流硬件时钟更新成本模型（当 $c = 0$ 时周期性轻载探测 CPU 争用是否解除），在请求间及请求内吞吐下降 $\ge 30\%$ 时触发有状态重放并热更新设备端 $(p, c)$。
+
+```powershell
+cmake --build build\release --target slave-autotune slave-cli
+
+& .\tools\硬件感知调优.ps1 `
+  --model 'D:\models\Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf' `
+  --ctx 10240 --output 'build\release\hardware-tune.json'
+
+& .\build\release\slave-cli.exe generate `
+  --model 'D:\models\Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf' `
+  --tune-profile 'build\release\hardware-tune.json' --ctx 10240 `
+  --prompt 'Explain why the square root of two is irrational.' --chat --tokens 256
 ```
 
 ## C 接口

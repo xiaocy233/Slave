@@ -27,6 +27,8 @@ typedef struct slave_runtime_options {
     const char *kv_ssd_dir; /* optional directory for SSD-backed QSA KV archive */
     int32_t kv_gpu_mb;      /* -1 automatic GPU QSA KV slot budget, 0 disables persistent slots */
     int32_t kv_host_mb;     /* -1 automatic host QSA KV page cache budget, 0 disables host cache */
+    uint8_t no_online_tune; /* nonzero disables default online (p, c) search in dynamic cache mode */
+    const char *tune_profile; /* optional path to hardware-aware autotune JSON profile */
 } slave_runtime_options;
 
 typedef struct slave_callbacks {

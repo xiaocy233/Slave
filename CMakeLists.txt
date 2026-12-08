@@ -18,6 +18,9 @@ endif()
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
+if(MSVC)
+    add_compile_options($<$<COMPILE_LANGUAGE:CXX>:/utf-8>)
+endif()
 find_package(Threads REQUIRED)
 
 if(SLAVE_ENABLE_CUDA)
@@ -33,6 +36,7 @@ add_library(slave_inference STATIC
     src/runtime/generate.cpp
     src/model/model.cpp
     src/model/architecture.cpp
+    src/offload/autotune.cpp
     src/offload/kv_ssd.cpp
     src/graph/graph.cpp
     src/graph/qwen4.cpp
@@ -42,7 +46,10 @@ target_link_libraries(slave_inference PRIVATE Threads::Threads)
 
 add_executable(slave-cli cli/main.cpp cli/command.cpp)
 target_include_directories(slave-cli PRIVATE src)
+add_executable(slave-autotune tools/autotune_main.cpp cli/command.cpp)
+target_include_directories(slave-autotune PRIVATE src cli)
 if(MINGW)
     target_link_options(slave-cli PRIVATE -municode)
+    target_link_options(slave-autotune PRIVATE -municode)
 endif()
 include(cmake/gguf.cmake)

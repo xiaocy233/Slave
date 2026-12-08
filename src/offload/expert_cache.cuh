@@ -1,8 +1,15 @@
 #pragma once
+#include "tune_types.hpp"
 #include <cuda_runtime.h>
 #include <cstdint>
 
 namespace slave::native {
+__device__ __forceinline__ TuneLayerRecord *active_tune_record(const TuneControl *ctrl,
+                                                               TuneLayerRecord *ring, int layer) {
+    if (!ctrl || !ring || layer < 0 || layer >= ctrl->n_layers) return nullptr;
+    if (!ctrl->record_routes && !ctrl->sample_timings) return nullptr;
+    return ring + (size_t(ctrl->round_slot) * size_t(ctrl->n_layers) + size_t(layer));
+}
 struct ExpertTransfer {
     int expert, slot;
 };
@@ -32,6 +39,9 @@ struct CacheState {
     ExpertTransfer *copies;
     RouteLatency *latency = nullptr;
     RouteTrial *trial = nullptr;
+    const TuneControl *ctrl = nullptr;
+    TuneLayerRecord *ring = nullptr;
+    int layer_index = -1;
 };
 
 // Keep intra-warp exchanges in registers. Only the six cross-warp stages
@@ -75,6 +85,25 @@ __global__ void plan_expert_copies(CacheState cache, const int *ids, int rows, i
     extern __shared__ int data[];
     int *votes = data, *requests = data + experts, *victims = data + 2 * experts, *first = data + 3 * experts;
     const int e = threadIdx.x;
+    __shared__ TuneControl s_ctrl;
+    const bool has_ctrl = (cache.ctrl != nullptr && rows <= kTuneMaxRows);
+    if (has_ctrl) {
+        if (e == 0) s_ctrl = *cache.ctrl;
+        __syncthreads();
+    }
+    TuneLayerRecord *rec = nullptr;
+    if (has_ctrl) {
+        limit = s_ctrl.prefetch_budget;
+        const int active_c = (!predict && s_ctrl.probe_cpu_cap >= 0)
+                                 ? s_ctrl.probe_cpu_cap
+                                 : s_ctrl.cpu_cap;
+        cpu_cap = rows <= 8 ? active_c : 0;
+        if (s_ctrl.record_routes || s_ctrl.sample_timings) {
+            rec = active_tune_record(&s_ctrl, cache.ring, cache.layer_index);
+            if (rec && s_ctrl.sample_timings && !predict && e == 0)
+                rec->layer_start_ns = route_clock();
+        }
+    }
     __shared__ int selected[8 * 8];
     if (predicted_logits) {
         const int warp = e / 32, lane = e % 32;
@@ -101,6 +130,23 @@ __global__ void plan_expert_copies(CacheState cache, const int *ids, int rows, i
         __syncthreads();
         ids = selected;
     }
+    if (rec && has_ctrl && s_ctrl.record_routes) {
+        const int n_ids = min(rows * top, kTuneMaxRouteIds);
+        if (predict) {
+            for (int j = e; j < n_ids; j += experts) rec->predicted[j] = uint16_t(ids[j]);
+            if (e == 0) rec->n_predicted = int16_t(n_ids);
+        } else {
+            for (int j = e; j < n_ids; j += experts) rec->actual[j] = uint16_t(ids[j]);
+            if (e == 0) rec->n_actual = int16_t(n_ids);
+        }
+    }
+    if (predict && limit <= 0) {
+        if (e == 0) {
+            *cache.count = 0;
+            if (rec) rec->prefetch_loads = 0;
+        }
+        return;
+    }
     __shared__ int misses, available;
     __shared__ unsigned eligible[32];
     if (e == 0) {
@@ -125,7 +171,8 @@ __global__ void plan_expert_copies(CacheState cache, const int *ids, int rows, i
     __syncthreads();
     int rank_cpu = __popc(mask & ((1u << lane) - 1));
     for (int j = 0; candidate && j < warp; ++j) rank_cpu += __popc(eligible[j]);
-    if (!predict && cache.latency && rows <= 4) {
+    const bool use_bandit = !has_ctrl || !s_ctrl.fixed_policy;
+    if (!predict && use_bandit && cache.latency && rows <= 4) {
         const int cold = __syncthreads_count(slot < 0 && used > 0);
         const int available_cpu = min(cpu_cap, __syncthreads_count(candidate));
         __shared__ int chosen_cap;
@@ -157,7 +204,21 @@ __global__ void plan_expert_copies(CacheState cache, const int *ids, int rows, i
     if (!predict && *cache.epoch > 1 && ((*cache.epoch - 1) & 7) == 0) cache.frequency[e] >>= 1;
     __syncthreads();
     const int loads = min(available, predict ? min(misses, limit) : misses);
-    if (e == 0) *cache.count = loads;
+    if (e == 0) {
+        *cache.count = loads;
+        if (rec) {
+            if (predict) {
+                rec->prefetch_loads = int16_t(loads);
+            } else {
+                int total_cand = 0;
+                const int n_warps = (experts + 31) / 32;
+                for (int w = 0; w < n_warps; ++w) total_cand += __popc(eligible[w]);
+                rec->demand_loads = int16_t(loads);
+                rec->cpu_candidates = int16_t(total_cand);
+                rec->cpu_dispatched = int16_t(min(total_cand, cpu_cap));
+            }
+        }
+    }
     if (loads && experts == 256) {
         uint64_t key = UINT64_MAX;
         if (miss)
@@ -226,9 +287,24 @@ __device__ __forceinline__ void copy_expert_matrix(CacheMatrix m, ExpertTransfer
 // Issue a burst of adjacent PCIe cache lines before consuming the loads. Host
 // weights are immutable. The streaming hint leaves L2 space for GPU-resident experts.
 template<int Burst>
-__global__ void stream_expert_copies(CacheState cache, CacheMatrix gate, CacheMatrix up, CacheMatrix down) {
+__global__ void stream_expert_copies(CacheState cache, CacheMatrix gate, CacheMatrix up, CacheMatrix down,
+                                     bool predicted = false) {
     const int count = *cache.count;
     if (!count) return;
+    __shared__ TuneLayerRecord *s_rec;
+    if (threadIdx.x == 0) {
+        s_rec = (cache.ctrl && cache.ctrl->sample_timings)
+                    ? active_tune_record(cache.ctrl, cache.ring, cache.layer_index)
+                    : nullptr;
+        if (s_rec) {
+            const unsigned long long t0 = route_clock();
+            auto *dst = reinterpret_cast<unsigned long long *>(
+                predicted ? &s_rec->prefetch_start_ns : &s_rec->demand_start_ns);
+            atomicMin(dst, t0);
+        }
+    }
+    __syncthreads();
+    TuneLayerRecord *rec = s_rec;
     const int chunk = blockDim.x * Burst;
     const int ng = int((gate.stride + chunk - 1) / chunk);
     const int nu = int((up.stride + chunk - 1) / chunk);
@@ -258,15 +334,51 @@ __global__ void stream_expert_copies(CacheState cache, CacheMatrix gate, CacheMa
             if (pos < matrix->stride) __stcg(dst + pos, values[i]);
         }
     }
+    if (rec) {
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            __threadfence();
+            const unsigned long long t1 = route_clock();
+            auto *dst = reinterpret_cast<unsigned long long *>(
+                predicted ? &rec->prefetch_end_ns : &rec->demand_end_ns);
+            atomicMax(dst, t1);
+        }
+    }
 }
 
-__global__ void load_expert_copies(CacheState cache, CacheMatrix gate, CacheMatrix up, CacheMatrix down) {
+__global__ void load_expert_copies(CacheState cache, CacheMatrix gate, CacheMatrix up, CacheMatrix down,
+                                   bool predicted = false) {
     const int copies = *cache.count;
+    if (!copies) return;
+    __shared__ TuneLayerRecord *s_rec;
+    if (threadIdx.x == 0) {
+        s_rec = (cache.ctrl && cache.ctrl->sample_timings)
+                    ? active_tune_record(cache.ctrl, cache.ring, cache.layer_index)
+                    : nullptr;
+        if (s_rec) {
+            const unsigned long long t0 = route_clock();
+            auto *dst = reinterpret_cast<unsigned long long *>(
+                predicted ? &s_rec->prefetch_start_ns : &s_rec->demand_start_ns);
+            atomicMin(dst, t0);
+        }
+    }
+    __syncthreads();
+    TuneLayerRecord *rec = s_rec;
     for (int job = 0; job < copies; ++job) {
         const ExpertTransfer copy = cache.copies[job];
         copy_expert_matrix(gate, copy, blockIdx.x, gridDim.x);
         copy_expert_matrix(up, copy, blockIdx.x, gridDim.x);
         copy_expert_matrix(down, copy, blockIdx.x, gridDim.x);
+    }
+    if (rec) {
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            __threadfence();
+            const unsigned long long t1 = route_clock();
+            auto *dst = reinterpret_cast<unsigned long long *>(
+                predicted ? &rec->prefetch_end_ns : &rec->demand_end_ns);
+            atomicMax(dst, t1);
+        }
     }
 }
 } // namespace slave::native

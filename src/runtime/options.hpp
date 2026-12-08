@@ -1,28 +1,51 @@
 #pragma once
-#include <string>
+#include <iosfwd>
 #include <memory>
+#include <string>
+#include "offload/autotune.hpp"
 #include "slave/inference.h"
 
 namespace slave {
 struct GenerationOptions {
-    std::string model, draft, prompt, kv_ssd_dir;
+    std::string model, draft, prompt, kv_ssd_dir, tune_profile;
     int tokens = 32, context = 512, threads = 8, width = -1, gpu_layers = -1, resident = -1;
-    int prefetch = 8, cpu_expert_cap = -1;
+    int pin_layers = -1, prefetch = 8, cpu_expert_cap = -1;
     int prefill_rows = 128;
     int expert_threads = 0;
     int mtp_vocab_tiles = -1;
     int kv_gpu_mb = -1, kv_host_mb = -1;
     bool cpu_kv = false, chat = false, thinking = false;
+    bool no_online_tune = false;
+    bool threads_explicit = false;
+    bool expert_threads_explicit = false;
+    bool prefetch_explicit = false;
+    bool cpu_cap_explicit = false;
+    bool mtp_tiles_explicit = false;
+    bool offline_calibration_mode = false;
+};
+struct AutotuneOptions {
+    GenerationOptions base;
+    std::string output_path = "hardware-tune.json";
+    int calibration_tokens = 192;
+    int confirm_tokens = 160;
+    int max_finalists = 3;
+    int top_display = 10;
+    bool skip_trials = false;
 };
 class Session {
     struct State;
     std::unique_ptr<State> state;
+    friend native::SavedTuneProfile run_hardware_autotune(const AutotuneOptions &, std::ostream *);
 
   public:
     Session(const GenerationOptions &, const slave_callbacks &);
     ~Session();
     slave_result append(const std::string &text, int max_tokens);
     void reset();
+    bool has_dynamic_tuning() const;
+    native::PolicyPair active_policy() const;
+    const std::vector<native::AutotuneController::AdaptationEvent> &adaptation_events() const;
 };
 slave_result generate(const GenerationOptions &options, const slave_callbacks &callbacks);
+native::SavedTuneProfile run_hardware_autotune(const AutotuneOptions &options, std::ostream *log = nullptr);
 } // namespace slave

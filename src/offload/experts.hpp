@@ -1,7 +1,24 @@
 #pragma once
 #include "model/model.hpp"
+#include "offload/tune_types.hpp"
 #include "slave/inference.h"
+#include <vector>
 namespace slave::native {
+struct LayerCacheSnapshot {
+    int layer = 0;
+    int total_experts = 0;
+    int capacity = 0;
+    bool dynamic = false;
+    uint64_t expert_bytes = 0;
+    int gate_type = 0;
+    int up_type = 0;
+    int down_type = 0;
+    int epoch = 0;
+    std::vector<int> slots;
+    std::vector<int> frequency;
+    std::vector<int> last_use;
+    std::vector<int> last_routed;
+};
 class Experts {
   public:
     virtual ~Experts() = default;
@@ -38,6 +55,31 @@ class Experts {
     virtual void stats(slave_result &) const = 0;
     virtual void place(const slave_callbacks &, int round) = 0;
     virtual void live_rows(int count) = 0;
+    virtual bool supports_autotune() const { return false; }
+    virtual void set_tuning_policy(int prefetch, int cpu_cap, bool fixed_policy, bool tunable_graph) {
+        (void)prefetch;
+        (void)cpu_cap;
+        (void)fixed_policy;
+        (void)tunable_graph;
+    }
+    virtual void get_tuning_policy(int &prefetch, int &cpu_cap) const {
+        prefetch = 0;
+        cpu_cap = 0;
+    }
+    virtual void prepare_tuning_round(int round_slot, bool record_routes, bool sample_timings,
+                                      int probe_cpu_cap = -1) {
+        (void)round_slot;
+        (void)record_routes;
+        (void)sample_timings;
+        (void)probe_cpu_cap;
+    }
+    virtual const TuneLayerRecord *tuning_round_records(int round_slot, int &n_layers) const {
+        (void)round_slot;
+        n_layers = 0;
+        return nullptr;
+    }
+    virtual void capture_cache_snapshot(std::vector<LayerCacheSnapshot> &out) const { out.clear(); }
+    virtual void reset_dynamic_cache() {}
 };
 #ifdef SLAVE_HAS_METAL
 std::unique_ptr<Experts> make_metal_experts(const Weights &, ggml_backend_t, int capacity, int threads, int rows,
@@ -46,6 +88,7 @@ std::unique_ptr<Experts> make_metal_experts(const Weights &, ggml_backend_t, int
 #endif
 #ifdef SLAVE_HAS_CUDA
 std::unique_ptr<Experts> make_experts(const Weights &, int layers, int used, int resident, int threads,
-                                      int max_rows, bool movable, int prefetch, int cpu_cap);
+                                      int max_rows, bool movable, int prefetch, int cpu_cap,
+                                      int requested_pin_layers = -1);
 #endif
 } // namespace slave::native

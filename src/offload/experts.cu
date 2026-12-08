@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <atomic>
 #include <bit>
+#include <chrono>
 #include <climits>
 #include <cmath>
 #include <condition_variable>
@@ -247,10 +248,18 @@ __global__ void down_eight(MatrixView m, const block_q8_1 *input, const int *res
     }
 }
 __global__ void join_results(const float *resident, const float *cpu, const float *shared, float *dst,
-                             int count, const int *needs_cpu) {
+                             int count, const int *needs_cpu, const TuneControl *tune_ctrl = nullptr,
+                             TuneLayerRecord *tune_ring = nullptr, int layer_idx = -1) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < count)
         dst[i] = ((resident ? resident[i] : 0.f) + ((!needs_cpu || *needs_cpu) ? cpu[i] : 0.f)) + shared[i];
+    if (i == 0 && tune_ctrl && tune_ctrl->sample_timings) {
+        if (auto *rec = active_tune_record(tune_ctrl, tune_ring, layer_idx)) {
+            const uint64_t t1 = route_clock();
+            rec->gpu_end_ns = t1;
+            rec->layer_end_ns = t1;
+        }
+    }
 }
 __global__ void join_cpu(const float *parts, const float *shared, float *dst, const int *live, int top,
                          int width) {
@@ -266,10 +275,13 @@ __global__ void join_cpu(const float *parts, const float *shared, float *dst, co
 __global__ void join_mapped_parts(const float *resident, const float *parts, const float *shared,
                                   const int *slots, const int *needs_cpu, const CpuSignal *signal,
                                   int width, int top, float *out, const float *gate, int gate_stride,
-                                  RouteLatency *latency, const RouteTrial *trial) {
+                                  RouteLatency *latency, const RouteTrial *trial,
+                                  const TuneControl *tune_ctrl = nullptr,
+                                  TuneLayerRecord *tune_ring = nullptr, int layer_idx = -1) {
     const int col = blockIdx.x * blockDim.x + threadIdx.x, row = blockIdx.y;
     if (col >= width) return;
-    if (latency && row == 0 && col == 0) learn_route_latency(latency, trial);
+    if (row == 0 && col == 0 && latency && (!tune_ctrl || !tune_ctrl->fixed_policy))
+        learn_route_latency(latency, trial);
     float sum = 0.f;
     if (*needs_cpu && row < signal->live_rows) {
         for (int k = 0; k < top; ++k) {
@@ -281,6 +293,13 @@ __global__ void join_mapped_parts(const float *resident, const float *parts, con
     float shared_value = shared[index];
     if (gate) shared_value = __fmul_rn(shared_value, 1.f / (1.f + expf(-gate[row * gate_stride])));
     out[index] = (resident[index] + sum) + shared_value;
+    if (row == 0 && col == 0 && tune_ctrl && tune_ctrl->sample_timings) {
+        if (auto *rec = active_tune_record(tune_ctrl, tune_ring, layer_idx)) {
+            const uint64_t t1 = route_clock();
+            rec->gpu_end_ns = t1;
+            rec->layer_end_ns = t1;
+        }
+    }
 }
 struct Matrix {
     Tensor *t = nullptr;
@@ -429,6 +448,11 @@ struct Split final : Experts {
     Storage<CpuSignal, true> signal;
     Storage<int> needs_cpu;
     Storage<IqRouteGroups> route_groups;
+    Storage<TuneControl, true> tune_ctrl;
+    Storage<TuneLayerRecord, true> tune_ring;
+    TuneControl shadow_tune_ctrl{};
+    bool shadow_tune_valid = false;
+    bool tunable_graph = false;
     std::thread dispatcher;
     mutable std::mutex dispatch_mutex;
     mutable std::condition_variable dispatch_cv;
@@ -500,7 +524,7 @@ struct Split final : Experts {
         }
         if (pin_layers >= 0 && (!cap || total > 1024 || pin_layers > n_layers))
             throw std::runtime_error("Invalid CUDA dynamic expert cache geometry");
-        if (pin_layers >= 0 && prefetch) {
+        if (pin_layers >= 0) {
             transfer.init();
             if (early_demand || mixed_iq_cache) demand.init();
         }
@@ -520,10 +544,12 @@ struct Split final : Experts {
             pack_budget = pack_budget > pinned ? pack_budget - pinned : 0;
             if (mixed_iq_cache) registered.pin(tensors);
         }
+        bool has_dynamic = false;
         for (int i = 0; i < n_layers; ++i) {
             auto l = std::make_unique<Layer>();
             const int slots = i < pin_layers ? total : cap;
             const bool dynamic = pin_layers >= 0 && slots < total;
+            has_dynamic |= dynamic;
             const auto &names = *m.architecture.routed;
             auto bind = [&](Matrix &matrix, const char *name, int in, int out) {
                 auto *t = m.get(m.layer_name(i, name));
@@ -552,8 +578,7 @@ struct Split final : Experts {
                                         cudaMemcpyHostToDevice));
             }
             if (dynamic) {
-                if (prefetch)
-                    require_cuda(cudaEventCreateWithFlags(&l->ready, cudaEventDisableTiming));
+                require_cuda(cudaEventCreateWithFlags(&l->ready, cudaEventDisableTiming));
                 l->policy.allocate(3 * total + 2);
                 require_cuda(cudaMemset(l->policy.ptr, 0, (3 * total + 2) * sizeof(int)));
                 l->copies.allocate(slots);
@@ -575,6 +600,26 @@ struct Split final : Experts {
             x_stride = std::max(x_stride, ggml_row_size(l->gate.traits->vec_dot_type, width));
             mid_stride = std::max(mid_stride, ggml_row_size(l->down.traits->vec_dot_type, inner));
             layers.push_back(std::move(l));
+        }
+        if (pin_layers >= 0 && has_dynamic) {
+            tune_ctrl.allocate(1);
+            tune_ring.allocate(size_t(kTuneRingSlots) * size_t(n_layers));
+            std::memset(tune_ctrl.ptr, 0, sizeof(TuneControl));
+            std::memset(tune_ring.ptr, 0, size_t(kTuneRingSlots) * size_t(n_layers) * sizeof(TuneLayerRecord));
+            shadow_tune_ctrl = {};
+            shadow_tune_ctrl.prefetch_budget = prefetch;
+            shadow_tune_ctrl.cpu_cap = cpu_max;
+            shadow_tune_ctrl.probe_cpu_cap = -1;
+            shadow_tune_ctrl.n_layers = n_layers;
+            *tune_ctrl.ptr = shadow_tune_ctrl;
+            shadow_tune_valid = true;
+            for (int i = 0; i < n_layers; ++i) {
+                if (layers[i]->dynamic()) {
+                    layers[i]->cache.ctrl = tune_ctrl.alias;
+                    layers[i]->cache.ring = tune_ring.alias;
+                    layers[i]->cache.layer_index = i;
+                }
+            }
         }
         reserve_rows(rows);
         pending.resize(total);
@@ -1321,6 +1366,8 @@ struct Split final : Experts {
         auto &w = *static_cast<Work *>(data);
         auto &s = *w.owner;
         try {
+            const bool time_cpu = s.tune_ctrl.ptr && s.shadow_tune_ctrl.sample_timings && w.rows <= kTuneMaxRows;
+            const auto cpu_t0 = time_cpu ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             s.jobs.clear();
             s.batches.clear();
             std::fill(s.pending.begin(), s.pending.end(), -1);
@@ -1373,11 +1420,27 @@ struct Split final : Experts {
             } else {
                 s.pool.run(groups, one, &w);
             }
+            auto record_cpu_time = [&]() {
+                if (!time_cpu) return;
+                const auto cpu_t1 = std::chrono::steady_clock::now();
+                const int slot = s.shadow_tune_ctrl.round_slot;
+                const int nl = s.shadow_tune_ctrl.n_layers;
+                if (slot >= 0 && slot < kTuneRingSlots && w.index >= 0 && w.index < nl) {
+                    auto &rec = s.tune_ring.ptr[size_t(slot) * size_t(nl) + size_t(w.index)];
+                    rec.cpu_jobs_executed = int32_t(s.jobs.size());
+                    rec.cpu_exec_ns = uint64_t(
+                        std::chrono::duration_cast<std::chrono::nanoseconds>(cpu_t1 - cpu_t0).count());
+                }
+            };
             if (!s.resident) {
                 *s.live_result.ptr = rows;
+                record_cpu_time();
                 return;
             }
-            if (s.exports_parts(w)) return;
+            if (s.exports_parts(w)) {
+                record_cpu_time();
+                return;
+            }
             std::fill_n(s.host_sum.ptr, size_t(w.rows) * s.width, 0.f);
             for (int job : s.jobs) {
                 float *dst = s.host_sum.ptr + size_t(job / s.top) * s.width;
@@ -1385,6 +1448,7 @@ struct Split final : Experts {
                 for (int j = 0; j < s.width; ++j)
                     dst[j] += src[j];
             }
+            record_cpu_time();
         } catch (...) {
             s.failed.store(true);
         }
@@ -1399,9 +1463,9 @@ struct Split final : Experts {
     void load_cache(Layer &l, cudaStream_t stream, bool predicted = false) {
         const int copy_blocks = predicted ? prefetch_blocks : demand_blocks;
         if (mixed_iq_cache)
-            stream_expert_copies<8><<<copy_blocks, 128, 0, stream>>>(l.cache, l.gate.bank(), l.up.bank(), l.down.bank());
+            stream_expert_copies<8><<<copy_blocks, 128, 0, stream>>>(l.cache, l.gate.bank(), l.up.bank(), l.down.bank(), predicted);
         else
-            load_expert_copies<<<copy_blocks, 256, 0, stream>>>(l.cache, l.gate.bank(), l.up.bank(), l.down.bank());
+            load_expert_copies<<<copy_blocks, 256, 0, stream>>>(l.cache, l.gate.bank(), l.up.bank(), l.down.bank(), predicted);
     }
     bool has_iq2(const Work &w) const {
         const auto &l = *w.layer;
@@ -1422,7 +1486,8 @@ struct Split final : Experts {
         publish_cpu_routes<<<1, 256, 0, stream>>>(signal.alias, w.index, w.rows, width, top,
             x, routes, gates, l.map.ptr, l.dynamic(), input.alias, ids.alias, weights.alias,
             resident_ids.ptr, needs_cpu.ptr, w.rows <= 4 ? route_groups.ptr : nullptr,
-            resident_weights.ptr);
+            resident_weights.ptr, l.dynamic() ? tune_ctrl.alias : nullptr,
+            l.dynamic() ? tune_ring.alias : nullptr);
     }
     static void stage_gpu(Tensor *t, cudaStream_t stream, void *opaque) {
         auto &w = *static_cast<Work *>(opaque);
@@ -1660,15 +1725,22 @@ struct Split final : Experts {
                 s.signal.alias, s.width, s.top, static_cast<float *>(t->data),
                 t->src[2] ? static_cast<const float *>(t->src[2]->data) : nullptr,
                 t->src[2] ? int(t->src[2]->nb[1] / sizeof(float)) : 0,
-                work.rows <= 4 ? work.layer->cache.latency : nullptr, work.layer->cache.trial);
+                work.rows <= 4 ? work.layer->cache.latency : nullptr, work.layer->cache.trial,
+                (work.rows <= kTuneMaxRows && work.layer->dynamic()) ? s.tune_ctrl.alias : nullptr,
+                (work.rows <= kTuneMaxRows && work.layer->dynamic()) ? s.tune_ring.alias : nullptr,
+                work.index);
             require_cuda(cudaPeekAtLastError());
             return;
         }
+        const bool track_join = routed_work && routed_work->rows <= kTuneMaxRows && routed_work->layer->dynamic();
         join_results<<<(n + 255) / 256, 256, 0, stream>>>(
             s.resident ? static_cast<const float *>(t->src[0]->data) : nullptr,
             signaled ? s.host_sum.alias : s.device_sum.ptr,
             static_cast<const float *>(t->src[1]->data), static_cast<float *>(t->data), n,
-            signaled ? s.needs_cpu.ptr : nullptr);
+            signaled ? s.needs_cpu.ptr : nullptr,
+            track_join ? s.tune_ctrl.alias : nullptr,
+            track_join ? s.tune_ring.alias : nullptr,
+            track_join ? routed_work->index : -1);
         require_cuda(cudaPeekAtLastError());
     }
     static void misplaced(Tensor *, int, int, void *) {
@@ -1678,7 +1750,7 @@ struct Split final : Experts {
         return begin_predicted(c, i, x, expert, weight, nullptr, nullptr);
     }
     bool predicts(int i) const override {
-        return prefetch_budget > 0 && layers.at(i)->dynamic();
+        return (prefetch_budget > 0 || tunable_graph) && layers.at(i)->dynamic();
     }
     bool ranks_predictions(int rows) const override {
         return mixed_iq_cache && total == 256 && top == 8 && rows <= 8;
@@ -1777,6 +1849,141 @@ struct Split final : Experts {
         r.gpu_assignments = gpu_jobs + (signal.ptr ? signal.ptr->all_resident : 0);
         r.captured_passes = captures;
     }
+    void commit_shadow_ctrl(const TuneControl &next) {
+        if (!tune_ctrl.ptr) return;
+        if (!shadow_tune_valid || std::memcmp(&next, &shadow_tune_ctrl, sizeof(TuneControl)) != 0) {
+            shadow_tune_ctrl = next;
+            *tune_ctrl.ptr = next;
+            shadow_tune_valid = true;
+        }
+    }
+    bool supports_autotune() const override { return tune_ctrl.ptr != nullptr; }
+    void set_tuning_policy(int prefetch, int cpu_max, bool fixed_policy, bool tunable) override {
+        tunable_graph = tunable;
+        if (!tune_ctrl.ptr) return;
+        TuneControl next = shadow_tune_ctrl;
+        next.prefetch_budget = std::clamp(prefetch, 0, total);
+        next.cpu_cap = std::clamp(cpu_max, 0, total);
+        next.fixed_policy = fixed_policy ? 1 : 0;
+        next.probe_cpu_cap = -1;
+        commit_shadow_ctrl(next);
+    }
+    void get_tuning_policy(int &prefetch, int &cpu_max) const override {
+        if (tune_ctrl.ptr) {
+            prefetch = shadow_tune_ctrl.prefetch_budget;
+            cpu_max = shadow_tune_ctrl.cpu_cap;
+        } else {
+            prefetch = prefetch_budget;
+            cpu_max = cpu_cap;
+        }
+    }
+    void prepare_tuning_round(int round_slot, bool record_routes, bool sample_timings,
+                              int probe_cpu_cap = -1) override {
+        if (!tune_ctrl.ptr || !tune_ring.ptr) return;
+        const bool active_telemetry = record_routes || sample_timings;
+        const int slot = active_telemetry
+                             ? (((round_slot % kTuneRingSlots) + kTuneRingSlots) % kTuneRingSlots)
+                             : shadow_tune_ctrl.round_slot;
+        if (active_telemetry) {
+            const int nl = int(layers.size());
+            auto *base = tune_ring.ptr + size_t(slot) * size_t(nl);
+            std::memset(base, 0, size_t(nl) * sizeof(TuneLayerRecord));
+            if (sample_timings) {
+                for (int i = 0; i < nl; ++i) {
+                    base[i].prefetch_start_ns = UINT64_MAX;
+                    base[i].demand_start_ns = UINT64_MAX;
+                }
+            }
+        }
+        TuneControl next = shadow_tune_ctrl;
+        next.round_slot = slot;
+        next.probe_cpu_cap = probe_cpu_cap;
+        next.record_routes = record_routes ? 1 : 0;
+        next.sample_timings = sample_timings ? 1 : 0;
+        commit_shadow_ctrl(next);
+    }
+    const TuneLayerRecord *tuning_round_records(int round_slot, int &n_layers) const override {
+        if (!tune_ctrl.ptr || !tune_ring.ptr) {
+            n_layers = 0;
+            return nullptr;
+        }
+        const int slot = ((round_slot % kTuneRingSlots) + kTuneRingSlots) % kTuneRingSlots;
+        n_layers = int(layers.size());
+        return tune_ring.ptr + size_t(slot) * size_t(n_layers);
+    }
+    void capture_cache_snapshot(std::vector<LayerCacheSnapshot> &out) const override {
+        out.clear();
+        out.resize(layers.size());
+        std::vector<int> policy_buf(3 * size_t(total) + 2);
+        for (size_t i = 0; i < layers.size(); ++i) {
+            const auto &l = *layers[i];
+            auto &snap = out[i];
+            snap.layer = int(i);
+            snap.total_experts = total;
+            snap.capacity = int(l.contents.size());
+            snap.dynamic = l.dynamic();
+            snap.expert_bytes = l.gate.t->nb[2] + l.up.t->nb[2] + l.down.t->nb[2];
+            snap.gate_type = int(l.gate.t->type);
+            snap.up_type = int(l.up.t->type);
+            snap.down_type = int(l.down.t->type);
+            snap.slots.assign(total, -1);
+            snap.frequency.assign(total, 0);
+            snap.last_use.assign(total, 0);
+            snap.last_routed.assign(total, 0);
+            snap.epoch = 0;
+            if (l.map.ptr) {
+                require_cuda(cudaMemcpy(snap.slots.data(), l.map.ptr, total * sizeof(int),
+                                        cudaMemcpyDeviceToHost));
+            } else {
+                snap.slots = l.lookup;
+            }
+            if (l.dynamic() && l.policy.ptr) {
+                require_cuda(cudaMemcpy(policy_buf.data(), l.policy.ptr,
+                                        policy_buf.size() * sizeof(int), cudaMemcpyDeviceToHost));
+                std::copy_n(policy_buf.data(), total, snap.frequency.begin());
+                std::copy_n(policy_buf.data() + total, total, snap.last_use.begin());
+                std::copy_n(policy_buf.data() + 2 * total, total, snap.last_routed.begin());
+                snap.epoch = policy_buf[3 * total];
+            }
+        }
+    }
+    void reset_dynamic_cache() override {
+        std::vector<int> current_map(total, -1);
+        for (auto &lp : layers) {
+            auto &l = *lp;
+            if (!l.dynamic()) continue;
+            const int slots = int(l.contents.size());
+            require_cuda(cudaMemcpy(current_map.data(), l.map.ptr, total * sizeof(int),
+                                    cudaMemcpyDeviceToHost));
+            std::vector<int> current_occupant(slots, -1);
+            for (int e = 0; e < total; ++e)
+                if (current_map[e] >= 0 && current_map[e] < slots)
+                    current_occupant[current_map[e]] = e;
+            for (int s_idx = 0; s_idx < slots; ++s_idx) {
+                if (current_occupant[s_idx] == s_idx) continue;
+                for (auto *m : {&l.gate, &l.up, &l.down}) {
+                    const size_t stride = m->t->nb[2];
+                    require_cuda(cudaMemcpy(m->gpu.ptr + size_t(s_idx) * stride,
+                                            m->host_expert(s_idx), stride, cudaMemcpyHostToDevice));
+                }
+            }
+            l.lookup.assign(total, -1);
+            l.contents.resize(slots);
+            for (int j = 0; j < slots; ++j) {
+                l.contents[j] = j;
+                l.lookup[j] = j;
+            }
+            require_cuda(cudaMemcpy(l.map.ptr, l.lookup.data(), total * sizeof(int),
+                                    cudaMemcpyHostToDevice));
+            require_cuda(cudaMemset(l.policy.ptr, 0, (3 * total + 2) * sizeof(int)));
+        }
+        for (auto &[key, hist] : latency_by_type)
+            if (hist.ptr) require_cuda(cudaMemset(hist.ptr, 0, sizeof(RouteLatency)));
+        cpu_jobs = 0;
+        gpu_jobs = 0;
+        captures = 0;
+        if (signal.ptr) signal.ptr->all_resident = 0;
+    }
     void place(const slave_callbacks &cb, int round) override {
         if (!cb.place || !resident)
             return;
@@ -1841,8 +2048,12 @@ int choose_cuda_pin_layers(const Weights &m, int n_layers, int cap, bool movable
 }
 } // namespace
 std::unique_ptr<Experts> make_experts(const Weights &m, int layers, int top, int resident, int threads,
-                                      int rows, bool movable, int prefetch, int cpu_cap) {
-    const int pin_layers = choose_cuda_pin_layers(m, layers, resident, movable);
+                                      int rows, bool movable, int prefetch, int cpu_cap,
+                                      int requested_pin_layers) {
+    const int total = int(m.get(m.layer_name(0, m.architecture.routed->gate))->ne[2]);
+    const int pin_layers = (requested_pin_layers >= 0 && !movable && resident > 0 && resident < total && total <= 1024)
+                               ? std::min(requested_pin_layers, layers)
+                               : choose_cuda_pin_layers(m, layers, resident, movable);
     return std::make_unique<Split>(m, layers, top, resident, threads, rows, pin_layers, prefetch, cpu_cap);
 }
 } // namespace slave::native

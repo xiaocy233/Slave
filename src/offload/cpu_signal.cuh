@@ -1,4 +1,5 @@
 #pragma once
+#include "expert_cache.cuh"
 #include <cuda_runtime.h>
 #include <cstdint>
 
@@ -25,9 +26,14 @@ __global__ void publish_cpu_routes(CpuSignal *signal, int layer, int rows, int w
                                    const float *x, const int *ids, const float *weights, const int *slots,
                                    bool dynamic, float *host_x, int *host_ids, float *host_weights,
                                    int *resident_ids, int *needs_cpu, IqRouteGroups *groups,
-                                   float *resident_weights) {
+                                   float *resident_weights, const TuneControl *tune_ctrl = nullptr,
+                                   TuneLayerRecord *tune_ring = nullptr) {
     if (signal->timed_out) return;
     const int tid = threadIdx.x;
+    if (!tid && tune_ctrl && tune_ctrl->sample_timings && rows <= kTuneMaxRows) {
+        if (auto *rec = active_tune_record(tune_ctrl, tune_ring, layer))
+            rec->gpu_start_ns = route_clock();
+    }
     bool miss = false;
     for (int j = tid; j < rows * top; j += blockDim.x) {
         const int e = ids[j], slot = slots[e];

@@ -77,6 +77,13 @@ slave::GenerationOptions options(const slave_options *p, const slave_runtime_opt
                 throw std::invalid_argument("Invalid host KV cache budget");
             o.kv_host_mb = runtime->kv_host_mb;
         }
+        if (runtime->struct_size >= offsetof(slave_runtime_options, no_online_tune) + sizeof(runtime->no_online_tune)) {
+            o.no_online_tune = runtime->no_online_tune != 0;
+        }
+        if (runtime->struct_size >= offsetof(slave_runtime_options, tune_profile) + sizeof(runtime->tune_profile) &&
+            runtime->tune_profile && *runtime->tune_profile) {
+            o.tune_profile = runtime->tune_profile;
+        }
     }
     return o;
 }
@@ -85,7 +92,7 @@ extern "C" slave_options slave_default_options(void) {
     return {nullptr, nullptr, nullptr, 32, 512, 8, -1, -1, -1, 0, 0, 0};
 }
 extern "C" slave_runtime_options slave_default_runtime_options(void) {
-    return {sizeof(slave_runtime_options), 0, 8, 8, 0, 128, -1, 0, nullptr, -1, -1};
+    return {sizeof(slave_runtime_options), 0, 8, 8, 0, 128, -1, 0, nullptr, -1, -1, 0, nullptr};
 }
 extern "C" int slave_session_open(const slave_options *p, const slave_callbacks *cb,
                                   slave_session **handle, char *error, size_t capacity) {
