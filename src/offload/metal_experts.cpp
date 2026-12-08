@@ -2295,7 +2295,7 @@ class MetalExperts final : public Experts {
 } // namespace
 
 std::unique_ptr<Experts> make_metal_experts(const Weights &m, ggml_backend_t gpu, int cap, int threads,
-                                            int rows, bool movable, int pin_layers, int prefetch, int cpu_cap,
+                                            int rows, bool movable, int prefetch, int cpu_cap,
                                             int context_tokens) {
     const int n_layers = m.dimensions.target_blocks();
     const int total_experts = m.dimensions.experts;
@@ -2306,12 +2306,13 @@ std::unique_ptr<Experts> make_metal_experts(const Weights &m, ggml_backend_t gpu
     size_t mlen = sizeof(memsize);
     sysctlbyname("hw.memsize", &memsize, &mlen, nullptr, 0);
 
-    // Enable dynamic hot-expert caching + cross-layer prefetch automatically
-    // when Metal splits routed experts without a custom placement callback.
+    // Dynamic hot-expert caching + cross-layer prefetch is always active when
+    // Metal splits routed experts without a custom placement callback.
     // Pin Layer 0 when workspace allows so Layer 0 has zero SSD misses and
     // uncontended NVMe bandwidth for overlapped PLE + Layer 1 prefetch.
-    if (pin_layers < 0 && !movable && cap != 0)
-        pin_layers = (cap < 0 && n_layers >= 16 && free_ws > (size_t(4) << 30)) ? 1 : 0;
+    int pin_layers = (!movable && cap != 0)
+                         ? ((cap < 0 && n_layers >= 16 && free_ws > (size_t(4) << 30)) ? 1 : 0)
+                         : -1;
     if (pin_layers > n_layers)
         pin_layers = n_layers;
 
@@ -2357,7 +2358,7 @@ std::unique_ptr<Experts> make_metal_experts(const Weights &m, ggml_backend_t gpu
         }
     }
 
-    if ((cap == 0 && pin_layers == 0) || (cap == total_experts && !movable))
+    if (cap == 0 || cap == total_experts || movable)
         pin_layers = -1;
 
     ggml_log_callback logger;

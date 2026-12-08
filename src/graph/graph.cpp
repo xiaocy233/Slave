@@ -314,7 +314,7 @@ Plan::Plan(Devices &d, const Weights &m, const Weights &t, const Shape &shape, M
     }
 #endif
 #ifdef SLAVE_HAS_METAL
-    if (devices.gpu && !mem.host_buffer && p == Pass::Verify && s.hc == 1 &&
+    if (devices.gpu && !mem.host_buffer && !split && !mem.kv_ssd && p == Pass::Verify &&
         ggml_backend_sched_get_n_splits(sched) == 1 &&
         ggml_backend_sched_get_tensor_backend(sched, picks) == devices.fast())
         indirect = {sm_plan_create(), sm_plan_free};
@@ -1116,7 +1116,9 @@ void Plan::build() {
     select_proposal_tiles(logits);
 #endif
 #if defined(SLAVE_HAS_CUDA) || defined(SLAVE_HAS_METAL)
-    if (devices.gpu && (pass == Pass::Verify || pass == Pass::Propose || pass == Pass::ProposeScored) &&
+    if (devices.gpu &&
+        (pass == Pass::Verify || pass == Pass::Propose || pass == Pass::ProposeScored ||
+         (pass == Pass::Prefill && mem.proposal_tiles)) &&
         target.output_weight()->buffer && !ggml_backend_buffer_is_host(target.output_weight()->buffer)) {
         if (auto *result = draft_top(c, logits, pass == Pass::ProposeScored, picks, confidence)) {
 #ifdef SLAVE_HAS_METAL
@@ -1126,6 +1128,16 @@ void Plan::build() {
 #endif
             ggml_backend_sched_set_tensor_backend(sched, partial, devices.fast());
             ggml_backend_sched_set_tensor_backend(sched, result, devices.fast());
+#ifdef SLAVE_HAS_METAL
+            if (mem.proposal_tiles && (pass == Pass::Verify || pass == Pass::Prefill)) {
+                const int num_tiles = int((logits->ne[0] + 255) / 256);
+                if (auto *sel = metal_select_tiles(c, partial, num_tiles, int(logits->ne[1]),
+                                                   int(mem.proposal_tiles->ne[0]))) {
+                    ggml_backend_sched_set_tensor_backend(sched, sel, devices.fast());
+                    expand(ggml_cpy(c, sel, mem.proposal_tiles));
+                }
+            }
+#endif
             ggml_set_output(result);
             expand(result);
             expand(picks);
@@ -1259,7 +1271,7 @@ Tensor *Plan::mtp(Tensor *conditioning) {
         auto *head_h = mix(x, 0, "nextn.hc_head", nullptr, next_norm);
         picks = nullptr;
 #ifdef SLAVE_HAS_METAL
-        if (devices.gpu && n == 1) {
+        if (devices.gpu && n == 1 && !target.mtp_full_vocab) {
             auto *vec = ggml_reshape_1d(c, head_h, s.hidden);
             auto *sub = source ? source->proposal_tiles : nullptr;
             picks = sub ? metal_mtp_subset_pick(c, target.output_weight(), vec, sub)
@@ -1282,8 +1294,15 @@ Tensor *Plan::mtp(Tensor *conditioning) {
     if (!conditioning) expand(ggml_cpy(c, h, mem.chain));
     auto *head = lookup("shared_head_head.weight");
     if (!head) head = target.output_weight();
+    picks = nullptr;
 #ifdef SLAVE_HAS_METAL
-    if (devices.gpu && (picks = metal_mtp_pick(c, head, h))) {
+    if (devices.gpu && !target.mtp_full_vocab) {
+        auto *sub = (source && n == 1 && head == target.output_weight()) ? source->proposal_tiles : nullptr;
+        picks = sub ? metal_mtp_subset_pick(c, head, ggml_reshape_1d(c, h, s.hidden), sub) : nullptr;
+        if (!picks)
+            picks = metal_mtp_pick(c, head, h);
+    }
+    if (picks) {
         ggml_backend_sched_set_tensor_backend(sched, picks->src[0], devices.fast());
         ggml_backend_sched_set_tensor_backend(sched, picks, devices.fast());
     } else

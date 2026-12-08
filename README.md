@@ -90,7 +90,7 @@ build/slave-cli generate --model Qwen3.6-35B-A3B-UD-IQ3_S.gguf --draft Qwen3.6-3
 
 ## CUDA 专家卸载
 
-`--pin-expert-layers` 指定完整驻留显存的前几层，`--gpu-experts` 指定其余各层的专家缓存槽数。`--expert-prefetch` 限制每层预测搬运的专家数，`--cpu-expert-cap` 限制交给 CPU 的冷门专家数。`--expert-threads` 设置专家计算线程数。实际路由决定每个 token 参与计算的专家，预取只影响权重何时进入缓存。
+动态专家热点缓存与跨层预取在启用专家拆分时默认始终开启（显存充裕时会自动常驻第 0 层全部专家）。`--gpu-experts` 指定各动态层的专家缓存槽数，`--expert-prefetch` 限制每层预测搬运的专家数，`--cpu-expert-cap` 限制交给 CPU 的冷门专家数，`--expert-threads` 设置专家计算线程数。实际路由决定每个 token 参与计算的专家，预取只影响权重何时进入缓存。
 
 下面的 PowerShell 命令使用 RTX 5060 Laptop 论文实验的专家缓存和 MTP 参数运行一次 Qwen3.6。CLI 在标准错误中单独报告 prefill 和 Decode 耗时。
 
@@ -99,11 +99,11 @@ build/slave-cli generate --model Qwen3.6-35B-A3B-UD-IQ3_S.gguf --draft Qwen3.6-3
   --model 'D:\models\Qwen3.6-35B-A3B-MTP-UD-IQ3_S.gguf' `
   --prompt 'Explain why the square root of two is irrational.' --chat --thinking `
   --ctx 10240 --ubatch 2048 --tokens 512 --draft-tokens 3 `
-  --threads 1 --expert-threads 6 --pin-expert-layers 1 --gpu-experts 83 `
+  --threads 1 --expert-threads 6 --gpu-experts 83 `
   --expert-prefetch 6 --cpu-expert-cap 9
 ```
 
-默认 MTP 草稿使用完整词表。可选的 `--mtp-vocab-tiles 256` 根据上一轮目标模型的分数，为草稿选取 256 组连续词元。目标模型在两种模式下都验证完整词表。
+GPU MTP 草稿头词表 Tile 裁剪默认自动开启（CUDA 默认选取 256 个 128-token tile，Metal 默认选取 288 个 256-token tile），也可通过 `--mtp-vocab-tiles N` 自定义数量或传 `--mtp-vocab-tiles 0` 关闭（回退草稿头全词表计算）。目标模型在所有模式下都始终验证完整词表。
 
 ## Qwen4 分片与专家卸载
 
@@ -113,8 +113,8 @@ Qwen4-35B-A3B 的 `qwen4exp` 路径支持四路超连接、Gated DeltaNet、稀�
 & .\build\release\slave-cli.exe generate `
   --model 'D:\models\Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf' `
   --prompt 'Explain why the square root of two is irrational.' --chat --thinking `
-  --ctx 10240 --ubatch 2048 --tokens 512 --draft-tokens 3 --mtp-vocab-tiles 256 `
-  --threads 1 --expert-threads 6 --pin-expert-layers 1 `
+  --ctx 10240 --ubatch 2048 --tokens 512 --draft-tokens 3 `
+  --threads 1 --expert-threads 6 `
   --gpu-experts 83 --expert-prefetch 6 --cpu-expert-cap 9
 ```
 

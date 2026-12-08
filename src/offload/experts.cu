@@ -1816,9 +1816,33 @@ struct Split final : Experts {
         }
     }
 };
+int choose_cuda_pin_layers(const Weights &m, int n_layers, int cap, bool movable) {
+    const auto &names = *m.architecture.routed;
+    const int total = int(m.get(m.layer_name(0, names.gate))->ne[2]);
+    if (movable || cap <= 0 || cap >= total || total > 1024 || n_layers <= 0)
+        return -1;
+    if (n_layers < 16)
+        return 0;
+    require_cuda(cudaSetDevice(0));
+    size_t free_vram = 0, total_vram = 0;
+    if (cudaMemGetInfo(&free_vram, &total_vram) != cudaSuccess)
+        return 0;
+    size_t slot_bytes_total = 0, layer0_extra = 0;
+    for (int i = 0; i < n_layers; ++i) {
+        size_t sb = 0;
+        for (auto *name : {names.gate, names.up, names.down})
+            sb += m.get(m.layer_name(i, name))->nb[2];
+        slot_bytes_total += size_t(cap) * sb;
+        if (i == 0)
+            layer0_extra = size_t(total - cap) * sb;
+    }
+    constexpr size_t kv_and_scratch_reserve = size_t(1280) << 20;
+    return free_vram > slot_bytes_total + layer0_extra + kv_and_scratch_reserve ? 1 : 0;
+}
 } // namespace
 std::unique_ptr<Experts> make_experts(const Weights &m, int layers, int top, int resident, int threads,
-                                      int rows, int pin_layers, int prefetch, int cpu_cap) {
+                                      int rows, bool movable, int prefetch, int cpu_cap) {
+    const int pin_layers = choose_cuda_pin_layers(m, layers, resident, movable);
     return std::make_unique<Split>(m, layers, top, resident, threads, rows, pin_layers, prefetch, cpu_cap);
 }
 } // namespace slave::native

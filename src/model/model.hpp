@@ -51,7 +51,7 @@ struct Part {
 };
 struct Weights : Part {
     std::vector<std::unique_ptr<Part>> parts;
-    bool canonical_q6 = false, resident_backbone = false;
+    bool canonical_q6 = false, resident_backbone = false, mtp_full_vocab = false;
     int mtp_vocab_tiles = 0, mtp_tile_width = 128;
     int minimum_graph_window = 0;
     std::unique_ptr<GpuMoe> gpu_moe;

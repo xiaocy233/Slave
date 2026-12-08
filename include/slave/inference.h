@@ -20,9 +20,9 @@ typedef struct slave_options {
  * usable by callers that were compiled before expert offload was added. */
 typedef struct slave_runtime_options {
     uint32_t struct_size;
-    int32_t pin_expert_layers; /* -1 uses the original placement policy */
+    int32_t pin_expert_layers; /* deprecated/ignored: dynamic expert caching is always enabled */
     int32_t expert_prefetch, cpu_expert_cap, expert_threads;
-    int32_t prefill_rows, mtp_vocab_tiles;
+    int32_t prefill_rows, mtp_vocab_tiles; /* mtp_vocab_tiles: -1 auto default, 0 full vocabulary */
     uint8_t thinking;
     const char *kv_ssd_dir; /* optional directory for SSD-backed QSA KV archive */
     int32_t kv_gpu_mb;      /* -1 automatic GPU QSA KV slot budget, 0 disables persistent slots */

@@ -150,10 +150,9 @@ int gguf_command(int argc, char **argv) {
                    "  --ubatch N             prompt rows per physical batch (1..2048, default: 128)\n"
                    "  --thinking             enable reasoning in the chat template\n"
                    "  --mtp-vocab-tiles N    restrict GPU MTP proposals to N predicted vocabulary tiles\n"
-                   "                         target verification always scores the full vocabulary\n"
+                   "                         (default: auto, 0: score full vocabulary in draft head)\n"
                    "  --gpu-layers N         override automatic placement (0 forces CPU)\n"
                    "  --gpu-experts N        resident expert slots per layer (0: all routed experts on CPU)\n"
-                   "  --pin-expert-layers N  enable dynamic expert caching and keep the first N MoE layers resident\n"
                    "  --expert-prefetch N    maximum predicted expert loads per layer (default: 8)\n"
                    "  --cpu-expert-cap N     maximum CPU misses per decode layer when slots suffice (default: 8)\n"
                    "  --expert-threads N     CPU expert workers including their coordinator (default: --threads)\n"
@@ -208,8 +207,6 @@ int gguf_command(int argc, char **argv) {
             o.gpu_layers = integer(v, 0, 1000);
         else if (key == "--gpu-experts")
             o.resident = integer(v, 0, 1024);
-        else if (key == "--pin-expert-layers")
-            o.pin_layers = integer(v, 0, 1000);
         else if (key == "--expert-prefetch")
             o.prefetch = integer(v, 0, 1024);
         else if (key == "--cpu-expert-cap")

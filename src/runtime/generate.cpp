@@ -31,7 +31,7 @@ bool split_experts(const GenerationOptions &o, const native::Weights &model, con
 #ifdef SLAVE_HAS_METAL
     if (!devices.gpu || !model.dimensions.used)
         return false;
-    if (o.resident >= 0 || o.pin_layers >= 0 || place)
+    if (o.resident >= 0 || place)
         return true;
     if (o.gpu_layers >= 0)
         return false;
@@ -42,7 +42,7 @@ bool split_experts(const GenerationOptions &o, const native::Weights &model, con
     (void)model;
     (void)devices;
     (void)place;
-    return o.resident >= 0 || o.gpu_layers < 0 || o.pin_layers >= 0;
+    return o.resident >= 0 || o.gpu_layers < 0;
 #endif
 }
 native::Vocab load_target(native::Devices &devices, native::Weights &model, const GenerationOptions &o,
@@ -179,7 +179,7 @@ struct Session::State {
             if (grow_q4_context || (use_kv_ssd && compact_q4)) trim_experts_above = 256;
             split = make_metal_experts(model, devices.fast(), o.resident,
                                        o.expert_threads ? o.expert_threads : o.threads, work_rows,
-                                       cb.place != nullptr, o.pin_layers, o.prefetch,
+                                       cb.place != nullptr, o.prefetch,
                                        o.cpu_expert_cap < 0 ? 0 : o.cpu_expert_cap, o.context);
         }
 #endif
@@ -194,43 +194,51 @@ struct Session::State {
             split = make_experts(model,
                                  model.dimensions.target_blocks(),
                                  model.dimensions.used, cap, o.expert_threads ? o.expert_threads : o.threads,
-                                 work_rows, o.pin_layers, o.prefetch,
+                                 work_rows, cb.place != nullptr, o.prefetch,
                                  o.cpu_expert_cap < 0 ? 8 : o.cpu_expert_cap);
         }
         model.warm_host_ple();
 #endif
-        if (o.mtp_vocab_tiles) {
+#ifdef SLAVE_HAS_METAL
+        model.mtp_tile_width = 256;
+        const auto valid_mtp_head_dim = [](int64_t d) { return d > 0 && d % 1024 == 0; };
+#elif defined(SLAVE_HAS_CUDA)
+        const auto valid_mtp_head_dim = [](int64_t d) { return d == 2048; };
+#endif
+        model.mtp_full_vocab = (o.mtp_vocab_tiles == 0);
+        if (o.mtp_vocab_tiles > 0) {
 #if defined(SLAVE_HAS_CUDA) || defined(SLAVE_HAS_METAL)
             auto *v = model.output_weight();
-#ifdef SLAVE_HAS_METAL
-            model.mtp_tile_width = 256;
-#endif
             if (!devices.gpu || !mtp || width < 1 || model.architecture.graph == BlockGraph::FeatureDraft ||
-                v->type != GGML_TYPE_Q6_K || v->ne[0] != 2048 || v->ne[1] % model.mtp_tile_width ||
+                v->type != GGML_TYPE_Q6_K || !valid_mtp_head_dim(v->ne[0]) || v->ne[1] % model.mtp_tile_width ||
                 o.mtp_vocab_tiles > v->ne[1] / model.mtp_tile_width)
                 throw std::invalid_argument("Unsupported MTP vocabulary tile configuration");
             model.mtp_vocab_tiles = o.mtp_vocab_tiles;
 #else
             throw std::invalid_argument("MTP vocabulary tiles require GPU");
 #endif
-        }
-#ifdef SLAVE_HAS_METAL
-        if (!model.mtp_vocab_tiles && devices.gpu && mtp && width >= 1 &&
-            model.architecture.graph == BlockGraph::HyperConnection) {
+        } else if (o.mtp_vocab_tiles < 0 && devices.gpu && mtp && width >= 1 &&
+                   model.architecture.graph != BlockGraph::FeatureDraft) {
+#if defined(SLAVE_HAS_CUDA) || defined(SLAVE_HAS_METAL)
             auto *v = model.output_weight();
-            if (v->type == GGML_TYPE_Q6_K && v->ne[0] == 2048 && v->ne[1] >= 49152 && v->ne[1] % 256 == 0 &&
-                v->buffer && !ggml_backend_buffer_is_host(v->buffer)) {
-                model.mtp_tile_width = 256;
-                model.mtp_vocab_tiles = 288;
-            }
-        }
+            if (v->type == GGML_TYPE_Q6_K && valid_mtp_head_dim(v->ne[0]) && v->ne[1] >= 49152 &&
+                v->ne[1] % model.mtp_tile_width == 0 && v->buffer && !ggml_backend_buffer_is_host(v->buffer)) {
+#ifdef SLAVE_HAS_METAL
+                constexpr int default_tiles = 288;
+#else
+                constexpr int default_tiles = 256;
 #endif
+                model.mtp_vocab_tiles = std::min<int>(default_tiles, int(v->ne[1] / model.mtp_tile_width));
+            }
+#endif
+        }
 #ifdef SLAVE_HAS_METAL
         if (devices.gpu && model.resident_backbone && model.architecture.graph == BlockGraph::HyperConnection)
             model.minimum_graph_window = std::min(o.context, 1024);
 #endif
 #ifdef SLAVE_HAS_CUDA
-        if (devices.gpu && mixed && o.pin_layers >= 0 && model.architecture.graph == BlockGraph::HyperConnection)
+        if (devices.gpu && mixed && o.resident != 0 && !cb.place &&
+            model.architecture.graph == BlockGraph::HyperConnection)
             model.minimum_graph_window = std::min(o.context, 512);
 #endif
         if (use_kv_ssd) {
@@ -358,8 +366,12 @@ slave_result Session::State::append(const std::string &text, int limit) {
         q4_proposal = true;
     }
 #endif
-    const bool joined_mtp = mtp && split && o.pin_layers >= 0 &&
-                            (model.architecture.graph == BlockGraph::Hybrid || q4_proposal);
+    bool joined_mtp = false;
+#ifdef SLAVE_HAS_CUDA
+    joined_mtp = mtp && split && o.resident != 0 && !cb.place &&
+                 o.resident < model.dimensions.experts &&
+                 (model.architecture.graph == BlockGraph::Hybrid || q4_proposal);
+#endif
     const bool joined_round = devices.gpu && draft && width > 0 && width < 8 &&
                               ((!split && resident_round(model)) || joined_mtp) &&
                               !cb.keep && !cb.place && !target->memory.host_buffer &&

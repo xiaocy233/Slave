@@ -52,13 +52,12 @@ slave::GenerationOptions options(const slave_options *p, const slave_runtime_opt
     o.chat = p->chat;
     if (runtime) {
         if (runtime->struct_size < offsetof(slave_runtime_options, thinking) + sizeof(runtime->thinking) ||
-            runtime->pin_expert_layers < -1 || runtime->pin_expert_layers > 1000 ||
             runtime->expert_prefetch < 0 || runtime->expert_prefetch > 1024 ||
             runtime->cpu_expert_cap < 0 || runtime->cpu_expert_cap > 1024 ||
             runtime->expert_threads < 0 || runtime->expert_threads > 1024 ||
-            runtime->prefill_rows < 1 || runtime->prefill_rows > 262144 || runtime->mtp_vocab_tiles < 0)
+            runtime->prefill_rows < 1 || runtime->prefill_rows > 262144 ||
+            runtime->mtp_vocab_tiles < -1 || runtime->mtp_vocab_tiles > 2048)
             throw std::invalid_argument("Invalid extended runtime options");
-        o.pin_layers = runtime->pin_expert_layers;
         o.prefetch = runtime->expert_prefetch;
         o.cpu_expert_cap = runtime->cpu_expert_cap;
         o.expert_threads = runtime->expert_threads;
@@ -86,7 +85,7 @@ extern "C" slave_options slave_default_options(void) {
     return {nullptr, nullptr, nullptr, 32, 512, 8, -1, -1, -1, 0, 0, 0};
 }
 extern "C" slave_runtime_options slave_default_runtime_options(void) {
-    return {sizeof(slave_runtime_options), -1, 8, 8, 0, 128, 0, 0, nullptr, -1, -1};
+    return {sizeof(slave_runtime_options), 0, 8, 8, 0, 128, -1, 0, nullptr, -1, -1};
 }
 extern "C" int slave_session_open(const slave_options *p, const slave_callbacks *cb,
                                   slave_session **handle, char *error, size_t capacity) {
