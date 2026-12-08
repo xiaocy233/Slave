@@ -79,7 +79,7 @@ class Plan {
     Tensor *snapshot_index();
     Tensor *ids = nullptr, *positions = nullptr, *snapshot = nullptr, *mask = nullptr, *swa_mask = nullptr,
            *picks = nullptr, *confidence = nullptr, *seed_rows = nullptr;
-    Tensor *hash_rows = nullptr, *ple_input = nullptr, *ple_table = nullptr;
+    Tensor *hash_rows = nullptr, *ple_input = nullptr, *ple_table = nullptr, *prefill_scratch = nullptr;
     Buffer ple_staging;
     std::shared_ptr<PleGraphLookup> ple_graph_lookup;
     std::vector<int> ple_indices;

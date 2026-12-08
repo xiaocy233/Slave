@@ -148,6 +148,15 @@ int gguf_command(int argc, char **argv) {
         return 0;
     }
     GenerationOptions o;
+    bool json_stdout = false;
+    std::string output_json_path;
+    auto read_file_bytes = [](const char *path_str, const char *flag_name) {
+        std::ifstream in(std::filesystem::path(std::u8string_view(reinterpret_cast<const char8_t *>(path_str))),
+                         std::ios::binary);
+        if (!in)
+            throw std::runtime_error(std::string("Failed to open ") + flag_name + ": " + path_str);
+        return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    };
     for (int i = 2; i < argc; ++i) {
         std::string_view key(argv[i]);
         if (key == "--help") {
@@ -160,6 +169,11 @@ int gguf_command(int argc, char **argv) {
                    "  --tokens N --ctx N     generation limit and context capacity (defaults: 32, 512)\n"
                    "  --ubatch N             prompt rows per physical batch (1..2048, default: 128)\n"
                    "  --thinking             enable reasoning in the chat template\n"
+                   "  --reasoning-effort L   set chat reasoning effort: off, low, medium, high, xhigh\n"
+                   "  --tools JSON           inline JSON tool schema array or function object\n"
+                   "  --tools-file FILE      JSON file containing tool definitions\n"
+                   "  --json                 print structured JSON output (reasoning, content, tool_calls)\n"
+                   "  --output-json FILE     write structured JSON output to FILE\n"
                    "  --mtp-vocab-tiles N    restrict GPU MTP proposals to N predicted vocabulary tiles\n"
                    "                         (default: auto, 0: score full vocabulary in draft head)\n"
                    "  --gpu-layers N         override automatic placement (0 forces CPU)\n"
@@ -187,6 +201,10 @@ int gguf_command(int argc, char **argv) {
             o.thinking = o.chat = true;
             continue;
         }
+        if (key == "--json") {
+            json_stdout = true;
+            continue;
+        }
         if (key == "--cpu-kv") {
             o.cpu_kv = true;
             continue;
@@ -204,13 +222,25 @@ int gguf_command(int argc, char **argv) {
             o.draft = v;
         else if (key == "--prompt")
             o.prompt = v;
-        else if (key == "--prompt-file") {
-            std::ifstream in(std::filesystem::path(std::u8string_view(reinterpret_cast<const char8_t *>(v))),
-                             std::ios::binary);
-            if (!in)
-                throw std::runtime_error(std::string("Failed to open --prompt-file: ") + v);
-            o.prompt.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+        else if (key == "--prompt-file")
+            o.prompt = read_file_bytes(v, "--prompt-file");
+        else if (key == "--reasoning-effort") {
+            (void)parse_reasoning_effort(v);
+            o.reasoning_effort = v;
+            o.chat = true;
         }
+        else if (key == "--tools") {
+            (void)native::parse_tools_json(v);
+            o.tools_json = v;
+            o.chat = true;
+        }
+        else if (key == "--tools-file") {
+            o.tools_json = read_file_bytes(v, "--tools-file");
+            (void)native::parse_tools_json(o.tools_json);
+            o.chat = true;
+        }
+        else if (key == "--output-json")
+            output_json_path = v;
         else if (key == "--ubatch")
             o.prefill_rows = integer(v, 1, 2048);
         else if (key == "--mtp-vocab-tiles") {
@@ -264,23 +294,44 @@ int gguf_command(int argc, char **argv) {
         throw std::invalid_argument("--model and --prompt are required");
     if (!o.width && !o.draft.empty())
         throw std::invalid_argument("--draft requires a positive --draft-tokens");
+
     Output output;
     slave_callbacks cb{};
-    cb.user = &output;
-    cb.token = [](void *user, int32_t, const char *bytes, size_t n) {
-        static_cast<Output *>(user)->write(bytes, n);
-        return 1;
-    };
+    if (!json_stdout) {
+        cb.user = &output;
+        cb.token = [](void *user, int32_t, const char *bytes, size_t n) {
+            static_cast<Output *>(user)->write(bytes, n);
+            return 1;
+        };
+    }
     Session session(o, cb);
     auto r = session.append(o.prompt, o.tokens);
 #ifdef _WIN32
-    if (!output.pending.empty())
+    if (!json_stdout && !output.pending.empty())
         std::cout.write(output.pending.data(), output.pending.size()).flush();
 #endif
+    const auto &parsed = session.last_output();
+    if (json_stdout || !output_json_path.empty()) {
+        const std::string json_str = native::format_parsed_output_json(
+            parsed, r.prompt_tokens, r.generated, r.prefill_ms, r.decode_ms);
+        if (json_stdout)
+            std::cout << json_str << "\n";
+        if (!output_json_path.empty()) {
+            std::ofstream out(std::filesystem::path(
+                std::u8string_view(reinterpret_cast<const char8_t *>(output_json_path.c_str()))),
+                std::ios::binary | std::ios::trunc);
+            if (!out)
+                throw std::runtime_error("Failed to open --output-json: " + output_json_path);
+            out << json_str << "\n";
+        }
+    }
     const auto pol = session.active_policy();
     const auto &events = session.adaptation_events();
     std::cerr << "mode=" << r.mode << " backend=native prompt=" << r.prompt_tokens
-              << " generated=" << r.generated << " rounds=" << r.rounds << " proposed=" << r.proposed
+              << " generated=" << r.generated << " finish=" << parsed.finish_reason;
+    if (!parsed.tool_calls.empty())
+        std::cerr << " tool_calls=" << parsed.tool_calls.size();
+    std::cerr << " rounds=" << r.rounds << " proposed=" << r.proposed
               << " verified=" << r.verified << " accepted=" << r.accepted << " rollbacks=" << r.rollbacks
               << " target_plans=" << r.target_plans << " target_runs=" << r.target_runs
               << " cpu_assignments=" << r.cpu_assignments << " gpu_assignments=" << r.gpu_assignments

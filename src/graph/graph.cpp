@@ -321,6 +321,8 @@ Plan::Plan(Devices &d, const Weights &m, const Weights &t, const Shape &shape, M
         devices.gpu && !mem.host_buffer && (!draft || !draft->memory.host_buffer))
         ggml_set_name(ggml_graph_node(graph, -1), repeated ? "slave.capture.decode" : "slave.uid.decode");
 #endif
+    if (prefill_scratch)
+        ggml_backend_sched_set_tensor_backend(sched, prefill_scratch, devices.fast());
     if (measure_bytes) {
         std::vector<size_t> sizes(devices.order.size());
         slave_measure_placed_graph(sched, graph, sizes.data());
@@ -454,6 +456,12 @@ Tensor *Plan::mm(Tensor *w, Tensor *x) {
 #ifdef SLAVE_HAS_METAL
     if (auto it = model.router_words.find(w); it != model.router_words.end())
         w = it->second;
+    if (devices.gpu && (pass == Pass::Prefill || pass == Pass::WarmPrefill)) {
+        if (auto *out = metal_dense_gemm(c, w, x, prefill_scratch)) {
+            ggml_backend_sched_set_tensor_backend(sched, out, devices.fast());
+            return out;
+        }
+    }
 #endif
 #ifdef SLAVE_HAS_CUDA
     if (auto it = model.router_words.find(w); it != model.router_words.end()) {
@@ -986,10 +994,12 @@ Tensor *Plan::ffn(int i, Tensor *x, Tensor **shared, Tensor **shared_gate) {
             shared = &s_down;
             shared_gate = &s_gate;
             shared_expert(true);
-            output = split->finish_gated(c, routed, s_down, s_gate, shared_x_q8);
+            output = split->finish_gated(c, routed, s_down, s_gate, shared_x_q8, &prefill_scratch);
         } else {
-            output = split->finish_gated(c, routed, shared_expert(), nullptr, shared_x_q8);
+            output = split->finish_gated(c, routed, shared_expert(), nullptr, shared_x_q8, &prefill_scratch);
         }
+        if (output->src[0] && slave_metal_handles(output->src[0]))
+            ggml_backend_sched_set_tensor_backend(sched, output->src[0], devices.fast());
         ggml_backend_sched_set_tensor_backend(sched, output, devices.fast());
         return output;
     }
@@ -1035,6 +1045,22 @@ Tensor *Plan::ffn(int i, Tensor *x, Tensor **shared, Tensor **shared_gate) {
 #endif
 #ifdef SLAVE_HAS_METAL
     if (devices.gpu && (pass == Pass::Verify || s.hc > 1) && gpu_quant(gate_w) && gpu_quant(up_w) && gpu_quant(down_w)) {
+        if ((pass == Pass::Prefill || pass == Pass::WarmPrefill) && n >= 256 && !active_rows && !(shared && shared_gate)) {
+            Tensor *s_down = nullptr, *s_gate = nullptr;
+            shared = &s_down;
+            shared_gate = &s_gate;
+            shared_expert(true);
+            if (!ggml_is_contiguous(s_down))
+                s_down = ggml_cont(c, s_down);
+            if (auto *mpp_moe = metal_moe_prefill(c, prefill_scratch, x, expert, weights,
+                                                  gate_w, up_w, down_w, s_down, s_gate)) {
+                ggml_backend_sched_set_tensor_backend(sched, mpp_moe->src[0], devices.fast());
+                ggml_backend_sched_set_tensor_backend(sched, mpp_moe, devices.fast());
+                return mpp_moe;
+            }
+            shared = nullptr;
+            shared_gate = nullptr;
+        }
         if (active_rows)
             expert = metal_live_ids(c, expert, active_rows);
         auto *mid = (pass == Pass::Verify || q4_mtp)

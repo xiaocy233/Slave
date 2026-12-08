@@ -41,7 +41,10 @@ enum slave_metal_op {
     SM_GATE_UP,
     SM_DOWN_EXPS,
     SM_EXPERT_READY,
-    SM_EXPERT_DONE
+    SM_EXPERT_DONE,
+    SM_MOE_GU_PREFILL,
+    SM_MOE_DN_PREFILL,
+    SM_DENSE_GEMM
 };
 #define SLAVE_METAL_TAG 0x534d544c
 static inline bool slave_metal_handles(const struct ggml_tensor *t) {
@@ -54,6 +57,57 @@ struct ggml_metal_encoder;
 struct ggml_metal_buffer_id;
 void slave_metal_encode(struct ggml_metal_encoder *, const struct ggml_tensor *,
                         const struct ggml_metal_buffer_id *);
+bool sm_device_has_mpp(void);
+bool sm_device_has_mpp_k4(void);
 #ifdef __cplusplus
 }
+
+struct SmMoePrefillOffsets {
+    uint32_t rows, top, n_expert, hidden, inner;
+    uint32_t n_ent, n_blocks, max_tiles, max_rows;
+    size_t off_hs, off_pos, off_sw, off_tiles, off_meta, off_eloc, plan_hs_bytes;
+    size_t off_xs, off_stok, off_bcnt, off_boff, off_eoff, gu_scratch_bytes;
+    size_t off_ye, dn_scratch_bytes, max_scratch_bytes;
+
+    static inline size_t align256(size_t x) { return (x + 255) & ~size_t(255); }
+
+    inline void init(uint32_t r, uint32_t t, uint32_t ne, uint32_t h, uint32_t in) {
+        rows = r; top = t; n_expert = ne; hidden = h; inner = in;
+        n_ent = r * t;
+        n_blocks = (n_ent + 255u) / 256u;
+        max_tiles = (n_ent + 15u) / 16u + ne;
+        max_rows = max_tiles * 16u;
+
+        size_t cur = 0;
+        off_hs    = cur; cur += align256(size_t(max_rows) * inner * sizeof(uint16_t));
+        off_pos   = cur; cur += align256(size_t(n_ent) * sizeof(int32_t));
+        off_sw    = cur; cur += align256(size_t(max_rows) * sizeof(float));
+        off_tiles = cur; cur += align256(size_t(max_tiles) * 2 * sizeof(int32_t));
+        off_meta  = cur; cur += 256;
+        off_eloc  = cur; cur += align256(size_t(ne) * sizeof(int32_t));
+        plan_hs_bytes = cur;
+
+        size_t sc = 0;
+        off_xs    = sc; sc += align256(size_t(max_rows) * hidden * sizeof(uint16_t));
+        off_stok  = sc; sc += align256(size_t(max_rows) * sizeof(int32_t));
+        off_bcnt  = sc; sc += align256(size_t(n_blocks) * ne * sizeof(uint32_t));
+        off_boff  = sc; sc += align256(size_t(n_blocks) * ne * sizeof(uint32_t));
+        off_eoff  = sc; sc += align256(size_t(ne) * sizeof(uint32_t));
+        gu_scratch_bytes = sc;
+
+        off_ye = 0;
+        dn_scratch_bytes = align256(size_t(max_rows) * hidden * sizeof(uint16_t));
+        max_scratch_bytes = gu_scratch_bytes > dn_scratch_bytes ? gu_scratch_bytes : dn_scratch_bytes;
+    }
+};
+
+struct SmDenseGemmOffsets {
+    size_t off_xh, off_wh, scratch_bytes;
+    static inline size_t align256(size_t x) { return (x + 255) & ~size_t(255); }
+    inline void init(uint32_t M, uint32_t N, uint32_t K) {
+        off_xh = 0;
+        off_wh = align256(size_t(M) * K * sizeof(uint16_t));
+        scratch_bytes = off_wh + align256(size_t(N) * K * sizeof(uint16_t));
+    }
+};
 #endif

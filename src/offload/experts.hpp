@@ -41,7 +41,8 @@ class Experts {
         return nullptr;
     }
     virtual Tensor *finish(ggml_context *, Tensor *routed, Tensor *shared) = 0;
-    virtual Tensor *finish_gated(ggml_context *c, Tensor *routed, Tensor *shared, Tensor *gate, Tensor * = nullptr) {
+    virtual Tensor *finish_gated(ggml_context *c, Tensor *routed, Tensor *shared, Tensor *gate,
+                                 Tensor * = nullptr, Tensor ** /*prefill_scratch*/ = nullptr) {
         return finish(c, routed, gate ? ggml_mul(c, shared, ggml_sigmoid(c, gate)) : shared);
     }
     virtual void prepare() {}

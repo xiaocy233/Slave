@@ -50,4 +50,12 @@ ggml_tensor *metal_conv4(ggml_context *, ggml_tensor *qkv, ggml_tensor *kernel, 
                          ggml_tensor *back, int slots = -1);
 ggml_tensor *metal_gate_norm(ggml_context *, ggml_tensor *attention, ggml_tensor *gate, ggml_tensor *scale,
                              float eps, bool sigmoid);
+ggml_tensor *metal_dense_gemm(ggml_context *, ggml_tensor *w, ggml_tensor *x, ggml_tensor *&scratch_slot);
+ggml_tensor *metal_moe_prefill(ggml_context *, ggml_tensor *&scratch_slot,
+                               ggml_tensor *x, ggml_tensor *ids, ggml_tensor *weights,
+                               ggml_tensor *res_gate, ggml_tensor *res_up, ggml_tensor *res_down,
+                               ggml_tensor *shared_down, ggml_tensor *shared_gate,
+                               ggml_tensor *done_routed = nullptr,
+                               ggml_tensor *stg_gate = nullptr, ggml_tensor *stg_up = nullptr,
+                               ggml_tensor *stg_down = nullptr, int loc_mode = 0);
 } // namespace slave::native

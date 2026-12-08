@@ -60,6 +60,10 @@ Vocab::Vocab(const Weights &m) : expression(bpe_expression(m)), chat_format(m.ar
     endtext = special(chat_format ? chat_format->end_text : nullptr);
     think_start = special(chat_format ? chat_format->think_start : nullptr);
     think_end = special(chat_format ? chat_format->think_end : nullptr);
+    tool_call_start = special(chat_format ? chat_format->tool_call_start : nullptr);
+    tool_call_end = special(chat_format ? chat_format->tool_call_end : nullptr);
+    tool_response_start = special(chat_format ? chat_format->tool_response_start : nullptr);
+    tool_response_end = special(chat_format ? chat_format->tool_response_end : nullptr);
 }
 void Vocab::append(const std::string &text, std::vector<int> &out) const {
     struct Symbol {
@@ -114,53 +118,124 @@ void Vocab::append(const std::string &text, std::vector<int> &out) const {
     }
 }
 std::vector<int> Vocab::tokenize(const std::string &s, bool chat, bool following, bool thinking) const {
+    return tokenize(s, chat, following, thinking, ReasoningEffort::Auto, nullptr, "user");
+}
+std::vector<int> Vocab::tokenize(const std::string &s, bool chat, bool following, bool thinking,
+                                 ReasoningEffort effort, const ToolRegistry *tools,
+                                 std::string_view role) const {
     std::vector<int> out;
     if (chat && (!chat_format || start < 0 || end < 0 ||
                  (chat_format->think_start && (think_start < 0 || think_end < 0))))
         throw std::runtime_error("Chat format or required chat markers unavailable for this vocabulary");
+    const bool think_on = chat ? resolve_thinking_enabled(effort, thinking) : thinking;
+    auto push_or_append = [&](int special_id, const char *literal) {
+        if (special_id >= 0)
+            out.push_back(special_id);
+        else if (literal)
+            append(literal, out);
+    };
     if (chat && following) {
         out.push_back(end);
         append("\n", out);
     }
-    if (chat) {
-        if (chat_format->reasoning_effort && !following) {
+    if (chat && !following) {
+        const bool has_tools = tools && !tools->empty();
+        if (chat_format->reasoning_effort) {
+            const char *eff_word = resolve_qwen4_effort_word(effort, thinking);
             out.push_back(start);
-            append(thinking ? "system\nReasoning effort is set to high." : "system\nReasoning effort is set to off.", out);
+            std::string sys_head = std::string("system\nReasoning effort is set to ") + eff_word + ".";
+            if (has_tools) {
+                sys_head += "\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"
+                            "You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n";
+                for (const auto &t : tools->tools) {
+                    sys_head += t.rendered_json;
+                    sys_head.push_back('\n');
+                }
+                sys_head += "</tools>\n\nIf you choose to call a function, use exactly this format:\n";
+                append(sys_head, out);
+                push_or_append(tool_call_start, chat_format->tool_call_start);
+                append("\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n",
+                       out);
+                push_or_append(tool_call_end, chat_format->tool_call_end);
+            } else {
+                append(sys_head, out);
+            }
+            out.push_back(end);
+            append("\n", out);
+        } else if (has_tools) {
+            out.push_back(start);
+            std::string sys_head = "system\n# Tools\n\nYou have access to the following functions:\n\n<tools>";
+            for (const auto &t : tools->tools) {
+                sys_head.push_back('\n');
+                sys_head += t.rendered_json;
+            }
+            sys_head += "\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n";
+            append(sys_head, out);
+            push_or_append(tool_call_start, chat_format->tool_call_start);
+            append("\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n"
+                   "<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\n"
+                   "multiple lines\n</parameter>\n</function>\n",
+                   out);
+            push_or_append(tool_call_end, chat_format->tool_call_end);
+            append("\n\n<IMPORTANT>\nReminder:\n"
+                   "- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n"
+                   "- Required parameters MUST be specified\n"
+                   "- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n"
+                   "- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n"
+                   "</IMPORTANT>",
+                   out);
             out.push_back(end);
             append("\n", out);
         }
-        out.push_back(start);
-        append(chat_format->user_prefix, out);
     }
-    if (chat && !chat_format->reasoning_effort) {
-        size_t first = s.size(), last = 0;
-        for (size_t i = 0; i < s.size();) {
-            const size_t start_byte = i;
-            if (!unicode_cpt_flags_from_cpt(unicode_cpt_from_utf8(s, i)).is_whitespace) {
-                first = std::min(first, start_byte);
-                last = i;
-            }
-        }
-        if (last) append(s.substr(first, last - first), out);
-    } else {
+    if (!chat) {
         append(s, out);
+        return out;
     }
-    if (chat) {
-        out.push_back(end);
-        append("\n", out);
+    if (role == "tool") {
         out.push_back(start);
-        append(chat_format->assistant_prefix, out);
-        if (chat_format->think_start) {
-            out.push_back(think_start);
-            if (chat_format->reasoning_effort) {
-                if (!thinking) out.push_back(think_end);
-            } else if (thinking) {
-                append("\n", out);
-            } else {
-                append("\n\n", out);
-                out.push_back(think_end);
-                append("\n\n", out);
+        if (chat_format->reasoning_effort) {
+            append("tool\n" + s + "\n", out);
+        } else {
+            append("user\n", out);
+            push_or_append(tool_response_start, chat_format->tool_response_start);
+            append("\n" + s + "\n", out);
+            push_or_append(tool_response_end, chat_format->tool_response_end);
+        }
+    } else {
+        out.push_back(start);
+        std::string body;
+        if (!chat_format->reasoning_effort) {
+            size_t first = s.size(), last = 0;
+            for (size_t i = 0; i < s.size();) {
+                const size_t start_byte = i;
+                if (!unicode_cpt_flags_from_cpt(unicode_cpt_from_utf8(s, i)).is_whitespace) {
+                    first = std::min(first, start_byte);
+                    last = i;
+                }
             }
+            if (last)
+                body = s.substr(first, last - first);
+        } else {
+            body = s;
+        }
+        append(std::string(chat_format->user_prefix) + body, out);
+    }
+    out.push_back(end);
+    append("\n", out);
+    out.push_back(start);
+    append(chat_format->assistant_prefix, out);
+    if (chat_format->think_start) {
+        out.push_back(think_start);
+        if (chat_format->reasoning_effort) {
+            if (!think_on)
+                out.push_back(think_end);
+        } else if (think_on) {
+            append("\n", out);
+        } else {
+            append("\n\n", out);
+            out.push_back(think_end);
+            append("\n\n", out);
         }
     }
     return out;

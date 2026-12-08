@@ -369,4 +369,147 @@ ggml_tensor *metal_features(ggml_context *c, ggml_tensor **features, size_t coun
     t->op_params[14] = SLAVE_METAL_TAG;
     return t;
 }
+
+static bool sm_moe_mpp_type(ggml_type t) {
+    switch (t) {
+    case GGML_TYPE_Q8_0:
+    case GGML_TYPE_Q4_K:
+    case GGML_TYPE_Q5_K:
+    case GGML_TYPE_Q6_K:
+    case GGML_TYPE_IQ3_XXS:
+    case GGML_TYPE_IQ4_NL:
+    case GGML_TYPE_IQ3_S:
+    case GGML_TYPE_IQ2_S:
+    case GGML_TYPE_IQ4_XS:
+        return true;
+    default:
+        return false;
+    }
+}
+
+static ggml_tensor *ensure_prefill_scratch(ggml_context *c, ggml_tensor *&slot, size_t min_bytes) {
+    const int64_t need = int64_t((min_bytes + 255) & ~size_t(255));
+    if (!slot) {
+        slot = ggml_new_tensor_1d(c, GGML_TYPE_I8, need);
+    } else if (slot->ne[0] < need) {
+        slot->ne[0] = need;
+        slot->nb[1] = slot->nb[2] = slot->nb[3] = size_t(need);
+    }
+    return slot;
+}
+
+ggml_tensor *metal_dense_gemm(ggml_context *c, ggml_tensor *w, ggml_tensor *x, ggml_tensor *&scratch_slot) {
+    if (!sm_device_has_mpp() || !w || !x || !ggml_is_matrix(w) || !ggml_is_matrix(x) ||
+        w->ne[0] != x->ne[0] || !w->buffer || ggml_backend_buffer_is_host(w->buffer) ||
+        !ggml_is_contiguous(w) || x->type != GGML_TYPE_F32 || x->nb[0] != sizeof(float) ||
+        (x->nb[1] % (4 * sizeof(float))) != 0)
+        return nullptr;
+    const int64_t K = w->ne[0], N = w->ne[1], M = x->ne[1];
+    if (M < 256 || K < 256 || N < 32)
+        return nullptr;
+    switch (w->type) {
+    case GGML_TYPE_Q8_0:
+        if (K % 32 != 0) return nullptr;
+        break;
+    case GGML_TYPE_Q4_K:
+    case GGML_TYPE_Q5_K:
+    case GGML_TYPE_Q6_K:
+        if (K % 256 != 0) return nullptr;
+        break;
+    default:
+        return nullptr;
+    }
+    SmDenseGemmOffsets lay;
+    lay.init(uint32_t(M), uint32_t(N), uint32_t(K));
+    auto *scratch = ensure_prefill_scratch(c, scratch_slot, lay.scratch_bytes);
+    auto *out = op(c, SM_DENSE_GEMM, GGML_TYPE_F32, N, M, 1, {w, x, scratch});
+    out->op_params[7] = int(M);
+    out->op_params[8] = int(N);
+    out->op_params[9] = int(K);
+    return out;
+}
+
+ggml_tensor *metal_moe_prefill(ggml_context *c, ggml_tensor *&scratch_slot,
+                               ggml_tensor *x, ggml_tensor *ids, ggml_tensor *weights,
+                               ggml_tensor *res_gate, ggml_tensor *res_up, ggml_tensor *res_down,
+                               ggml_tensor *shared_down, ggml_tensor *shared_gate,
+                               ggml_tensor *done_routed,
+                               ggml_tensor *stg_gate, ggml_tensor *stg_up,
+                               ggml_tensor *stg_down, int loc_mode) {
+    if (!sm_device_has_mpp_k4() || !x || !ids || !weights || !shared_down)
+        return nullptr;
+    ggml_tensor *eff_rg = res_gate ? res_gate : stg_gate;
+    ggml_tensor *eff_ru = res_up   ? res_up   : stg_up;
+    ggml_tensor *eff_rd = res_down ? res_down : stg_down;
+    ggml_tensor *eff_sg = stg_gate ? stg_gate : eff_rg;
+    ggml_tensor *eff_su = stg_up   ? stg_up   : eff_ru;
+    ggml_tensor *eff_sd = stg_down ? stg_down : eff_rd;
+    if (!eff_rg || !eff_ru || !eff_rd || eff_rg->type != eff_ru->type ||
+        !sm_moe_mpp_type(eff_rg->type) || !sm_moe_mpp_type(eff_rd->type))
+        return nullptr;
+    if ((loc_mode == 1 || loc_mode == 2) && !done_routed)
+        return nullptr;
+    if (loc_mode == 2 && (!stg_gate || !stg_up || !stg_down ||
+                          stg_gate->type != eff_rg->type || stg_up->type != eff_ru->type ||
+                          stg_down->type != eff_rd->type))
+        return nullptr;
+
+    const int64_t hidden = x->ne[0], rows = x->ne[1], top = ids->ne[0], inner = eff_rg->ne[1];
+    if (rows < 256 || top != 8 || ids->ne[1] != rows || weights->ne[0] != top || weights->ne[1] != rows ||
+        hidden % 256 != 0 || inner % 64 != 0 || inner % 32 != 0 ||
+        eff_rg->ne[0] != hidden || eff_rd->ne[0] != inner || eff_rd->ne[1] != hidden ||
+        x->type != GGML_TYPE_F32 || x->nb[0] != sizeof(float) || (x->nb[1] % (4 * sizeof(float))) != 0 ||
+        shared_down->type != GGML_TYPE_F32 || shared_down->ne[0] != hidden || shared_down->ne[1] != rows ||
+        shared_down->nb[0] != sizeof(float) || (shared_down->nb[1] % sizeof(float)) != 0)
+        return nullptr;
+    if (!ggml_is_contiguous(eff_rg) || !ggml_is_contiguous(eff_ru) || !ggml_is_contiguous(eff_rd) ||
+        !ggml_is_contiguous(eff_sg) || !ggml_is_contiguous(eff_su) || !ggml_is_contiguous(eff_sd))
+        return nullptr;
+
+    if (!ggml_is_contiguous(ids))
+        ids = ggml_cont(c, ids);
+    if (!ggml_is_contiguous(weights))
+        weights = ggml_cont(c, weights);
+    if (shared_gate && (shared_gate->type != GGML_TYPE_F32 || shared_gate->ne[0] != 1 ||
+                        shared_gate->ne[1] != rows || shared_gate->nb[0] != sizeof(float) ||
+                        (shared_gate->nb[1] % sizeof(float)) != 0)) {
+        shared_down = ggml_mul(c, shared_down, ggml_sigmoid(c, ggml_is_contiguous(shared_gate)
+                                                                   ? shared_gate
+                                                                   : ggml_cont(c, shared_gate)));
+        shared_gate = nullptr;
+    }
+
+    constexpr uint32_t n_expert = 256;
+    SmMoePrefillOffsets lay;
+    lay.init(uint32_t(rows), uint32_t(top), n_expert, uint32_t(hidden), uint32_t(inner));
+    auto *scratch = ensure_prefill_scratch(c, scratch_slot, lay.max_scratch_bytes);
+
+    ggml_tensor *plan_hs = nullptr;
+    if (loc_mode == 0) {
+        plan_hs = op(c, SM_MOE_GU_PREFILL, GGML_TYPE_F32, int64_t(lay.plan_hs_bytes / sizeof(float)), 1, 1,
+                     {x, ids, weights, scratch, eff_rg, eff_ru, eff_sg, eff_su});
+    } else {
+        plan_hs = op(c, SM_MOE_GU_PREFILL, GGML_TYPE_F32, int64_t(lay.plan_hs_bytes / sizeof(float)), 1, 1,
+                     {x, ids, weights, scratch, eff_rg, eff_ru, eff_sg, eff_su, done_routed});
+    }
+    plan_hs->op_params[7]  = int(rows);
+    plan_hs->op_params[8]  = int(top);
+    plan_hs->op_params[9]  = int(hidden);
+    plan_hs->op_params[10] = int(inner);
+    plan_hs->op_params[11] = loc_mode;
+
+    const bool has_gate = shared_gate != nullptr;
+    ggml_tensor *out = has_gate
+        ? op(c, SM_MOE_DN_PREFILL, GGML_TYPE_F32, hidden, rows, 1,
+             {plan_hs, scratch, eff_rd, eff_sd, shared_down, shared_gate})
+        : op(c, SM_MOE_DN_PREFILL, GGML_TYPE_F32, hidden, rows, 1,
+             {plan_hs, scratch, eff_rd, eff_sd, shared_down});
+    out->op_params[7]  = int(rows);
+    out->op_params[8]  = int(top);
+    out->op_params[9]  = int(hidden);
+    out->op_params[10] = int(inner);
+    out->op_params[11] = has_gate ? 1 : 0;
+
+    return out;
+}
 } // namespace slave::native

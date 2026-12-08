@@ -84,6 +84,14 @@ slave::GenerationOptions options(const slave_options *p, const slave_runtime_opt
             runtime->tune_profile && *runtime->tune_profile) {
             o.tune_profile = runtime->tune_profile;
         }
+        if (runtime->struct_size >= offsetof(slave_runtime_options, reasoning_effort) + sizeof(runtime->reasoning_effort) &&
+            runtime->reasoning_effort && *runtime->reasoning_effort) {
+            o.reasoning_effort = runtime->reasoning_effort;
+        }
+        if (runtime->struct_size >= offsetof(slave_runtime_options, tools_json) + sizeof(runtime->tools_json) &&
+            runtime->tools_json && *runtime->tools_json) {
+            o.tools_json = runtime->tools_json;
+        }
     }
     return o;
 }
@@ -92,7 +100,7 @@ extern "C" slave_options slave_default_options(void) {
     return {nullptr, nullptr, nullptr, 32, 512, 8, -1, -1, -1, 0, 0, 0};
 }
 extern "C" slave_runtime_options slave_default_runtime_options(void) {
-    return {sizeof(slave_runtime_options), 0, 8, 8, 0, 128, -1, 0, nullptr, -1, -1, 0, nullptr};
+    return {sizeof(slave_runtime_options), 0, 8, 8, 0, 128, -1, 0, nullptr, -1, -1, 0, nullptr, nullptr, nullptr};
 }
 extern "C" int slave_session_open(const slave_options *p, const slave_callbacks *cb,
                                   slave_session **handle, char *error, size_t capacity) {

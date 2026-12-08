@@ -85,6 +85,9 @@ foreach(name IN ITEMS ggml-metal-common.cpp ggml-metal-device.m ggml-metal-conte
         case SM_QSA_WRITE_RING:
         case SM_QSA_POOL_KEYS:    return i == 1;
         case SM_QSA_UPDATE_INDEX: return i == 1 || i == 2;
+        case SM_DENSE_GEMM:       return i == 2;
+        case SM_MOE_GU_PREFILL:   return i == 3;
+        case SM_MOE_DN_PREFILL:   return i == 1;
         default:              return false;
     }
 }
@@ -171,6 +174,12 @@ endforeach()
 # A negative routed ID is a CPU assignment. MM-ID already filters by
 # equality with a resident slot. Give its one-column MV-ID sibling the same rule.
 include("${CMAKE_CURRENT_LIST_DIR}/metal-masked-mv.cmake")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${metal_ext}/prefill_mpp.metal")
+file(READ "${metal_ext}/prefill_mpp.metal" mpp_source)
+set(mpp_shader "${headers}\n${mpp_source}")
+string(REGEX REPLACE "#(pragma once|include \"(common|dequantize)[.]h\")" "" mpp_shader "${mpp_shader}")
+file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/slave-metal-mpp-shader.h"
+     CONTENT "static const char slave_mpp_shader[] = R\"MSL(${mpp_shader})MSL\";" @ONLY)
 set_property(TARGET ggml-metal PROPERTY SOURCES "${metal_sources}")
 target_sources(ggml-metal PRIVATE "${metal_ext}/encode.mm" "${metal_ext}/replay.mm")
 target_include_directories(ggml-metal PRIVATE "${metal_dir}" "${metal_ext}" "${CMAKE_CURRENT_BINARY_DIR}")

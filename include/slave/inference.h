@@ -29,6 +29,8 @@ typedef struct slave_runtime_options {
     int32_t kv_host_mb;     /* -1 automatic host QSA KV page cache budget, 0 disables host cache */
     uint8_t no_online_tune; /* nonzero disables default online (p, c) search in dynamic cache mode */
     const char *tune_profile; /* optional path to hardware-aware autotune JSON profile */
+    const char *reasoning_effort; /* optional: "off", "low", "medium", "high", "xhigh" */
+    const char *tools_json;       /* optional JSON array/object of function tool definitions */
 } slave_runtime_options;
 
 typedef struct slave_callbacks {

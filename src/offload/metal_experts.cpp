@@ -2236,7 +2236,7 @@ class MetalExperts final : public Experts {
             size_t decode_ceiling = saved_budget.limit;
             if (startup_proven_limit) {
                 if (saved_budget.physical <= (size_t{18} << 30)) {
-                    constexpr size_t small_mac_cushion = size_t{256} << 20;
+                    constexpr size_t small_mac_cushion = size_t{384} << 20;
                     decode_ceiling = startup_proven_limit > small_mac_cushion
                                          ? (startup_proven_limit - small_mac_cushion)
                                          : startup_proven_limit;
@@ -2245,8 +2245,9 @@ class MetalExperts final : public Experts {
                 }
             }
             const size_t proven_rem = decode_ceiling > committed_non_pool ? (decode_ceiling - committed_non_pool) : 0;
-            const size_t live_host_rem = add_bytes(metal_available(saved_gpu, page), cur_pool_bytes);
-            avail = std::min(limit_rem, std::max(proven_rem, live_host_rem));
+            avail = std::min(limit_rem, startup_proven_limit
+                                            ? proven_rem
+                                            : add_bytes(metal_available(saved_gpu, page), cur_pool_bytes));
         }
 
         // Reserve decode plans + future KV growth + 128 MiB allocator alignment cushion
@@ -2762,7 +2763,7 @@ class MetalExperts final : public Experts {
     }
 
     Tensor *finish_gated(ggml_context *c, Tensor *routed, Tensor *shared_down, Tensor *shared_gate,
-                         Tensor *) override {
+                         Tensor *, Tensor **prefill_scratch) override {
         sm_expert_job *job;
         std::memcpy(&job, routed->op_params + 10, sizeof(job));
         auto &l = *static_cast<Layer *>(job->layer);
@@ -2780,6 +2781,33 @@ class MetalExperts final : public Experts {
             shared_down = ggml_cont(c, shared_down);
 
         const bool gpu_cold = (routed->op_params[9] & 32) != 0 && l.staging_gate != nullptr;
+        const bool full_pinned = !gpu_cold && l.slots_count == total;
+        if (prefill_scratch && rows >= 256 && top == 8 && l.supports_zero_spill &&
+            (gpu_cold || full_pinned) && sm_device_has_mpp_k4()) {
+            auto *done_routed = ggml_custom_inplace(c, routed, nullptr, 0, require_gpu, 1, nullptr);
+            done_routed->src[0] = routed;
+            done_routed->src[1] = shared_down;
+            done_routed->src[2] = shared_gate;
+            done_routed->op_params[6] = SM_EXPERT_DONE;
+            done_routed->op_params[7] = hidden;
+            done_routed->op_params[8] = top;
+            auto *job_ptr = &l.job;
+            std::memcpy(done_routed->op_params + 10, &job_ptr, sizeof(job_ptr));
+            done_routed->op_params[14] = SLAVE_METAL_TAG;
+
+            if (auto *mpp_out = metal_moe_prefill(
+                    c, *prefill_scratch, x, routed->src[1], routed->src[2],
+                    l.slots_count ? l.gate.resident : nullptr,
+                    l.slots_count ? l.up.resident   : nullptr,
+                    l.slots_count ? l.down.resident : nullptr,
+                    shared_down, shared_gate, done_routed,
+                    gpu_cold ? l.staging_gate : nullptr,
+                    gpu_cold ? l.staging_up   : nullptr,
+                    gpu_cold ? l.staging_down : nullptr,
+                    gpu_cold ? 2 : 1)) {
+                return mpp_out;
+            }
+        }
         auto make_cold_ready = [&](Tensor *dep0, Tensor *dep1) {
             auto *cold_view = ggml_view_2d(c, routed, top, rows, top * sizeof(int),
                                            size_t(rows) * top * sizeof(int));
@@ -2862,7 +2890,7 @@ class MetalExperts final : public Experts {
     }
 
     Tensor *finish(ggml_context *c, Tensor *routed, Tensor *shared) override {
-        return finish_gated(c, routed, shared, nullptr, nullptr);
+        return finish_gated(c, routed, shared, nullptr, nullptr, nullptr);
     }
 
     int resident_slots() const override { return cap; }

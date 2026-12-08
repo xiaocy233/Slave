@@ -50,6 +50,6 @@ endif()
 target_link_libraries(slave_inference PRIVATE ggml ggml-base ggml-cpu)
 target_link_libraries(slave-cli PRIVATE slave_inference ggml-base)
 target_link_libraries(slave-autotune PRIVATE slave_inference ggml-base)
-target_include_directories(slave_inference PRIVATE "${slave_kernels_SOURCE_DIR}/src")
+target_include_directories(slave_inference PRIVATE "${slave_kernels_SOURCE_DIR}/src" "${slave_kernels_SOURCE_DIR}/vendor")
 target_sources(slave_inference PRIVATE
     "${slave_kernels_SOURCE_DIR}/src/unicode.cpp" "${slave_kernels_SOURCE_DIR}/src/unicode-data.cpp")

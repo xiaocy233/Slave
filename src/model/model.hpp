@@ -1,5 +1,6 @@
 #pragma once
 #include "architecture.hpp"
+#include "chat_tools.hpp"
 #include "ggml.h"
 #include "gguf.h"
 #include "ggml-backend.h"
@@ -110,13 +111,21 @@ class Vocab {
     const ChatFormat *chat_format;
     bool ignore_merges;
     int eos, eot, eom, endtext, start, end, think_start, think_end;
+    int tool_call_start = -1, tool_call_end = -1, tool_response_start = -1, tool_response_end = -1;
     void append(const std::string &text, std::vector<int> &out) const;
 
   public:
     explicit Vocab(const Weights &m);
     std::vector<int> tokenize(const std::string &text, bool chat, bool following = false, bool thinking = false) const;
+    std::vector<int> tokenize(const std::string &text, bool chat, bool following, bool thinking,
+                              ReasoningEffort effort, const ToolRegistry *tools,
+                              std::string_view role = "user") const;
     std::string piece(int id) const;
     bool stop(int id) const { return id == eos || id == eot || id == eom || id == endtext || id == end; }
     int size() const { return int(words.size()); }
+    int think_start_id() const { return think_start; }
+    int think_end_id() const { return think_end; }
+    int tool_call_start_id() const { return tool_call_start; }
+    int tool_call_end_id() const { return tool_call_end; }
 };
 } // namespace slave::native

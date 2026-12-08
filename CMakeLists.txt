@@ -40,6 +40,7 @@ add_library(slave_inference STATIC
     src/offload/kv_ssd.cpp
     src/graph/graph.cpp
     src/graph/qwen4.cpp
+    src/model/chat_tools.cpp
     src/model/vocab.cpp)
 target_include_directories(slave_inference PUBLIC include PRIVATE src)
 target_link_libraries(slave_inference PRIVATE Threads::Threads)

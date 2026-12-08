@@ -18,6 +18,10 @@ struct ChatFormat {
     const char *user_prefix, *assistant_prefix;
     const char *think_start, *think_end;
     bool reasoning_effort = false;
+    const char *tool_call_start = "<tool_call>";
+    const char *tool_call_end = "</tool_call>";
+    const char *tool_response_start = "<tool_response>";
+    const char *tool_response_end = "</tool_response>";
 };
 
 struct Architecture {

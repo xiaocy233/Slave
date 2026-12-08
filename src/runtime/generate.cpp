@@ -43,6 +43,13 @@ GenerationOptions resolve_initial_options(GenerationOptions o, native::SavedTune
         // Reserve CPU cores for the parallel expert worker pool when backbone runs on GPU.
         if (o.gpu_layers != 0) o.threads = 1;
     }
+    const auto eff = parse_reasoning_effort(o.reasoning_effort);
+    if (!o.tools_json.empty())
+        (void)native::parse_tools_json(o.tools_json);
+    if (!o.reasoning_effort.empty() || !o.tools_json.empty())
+        o.chat = true;
+    if (o.chat)
+        o.thinking = resolve_thinking_enabled(eff, o.thinking);
     return o;
 }
 #ifdef SLAVE_HAS_METAL
@@ -204,12 +211,17 @@ struct Session::State {
     HardwareOffloadPlan hw_plan{};
     AutotuneController autotune{};
     uint64_t last_decode_cpu_assignments = 0;
+    ReasoningEffort default_effort = ReasoningEffort::Auto;
+    native::ToolRegistry default_tools{};
+    ParsedOutput last_parsed{};
     State(const GenerationOptions &options, const slave_callbacks &callbacks)
         : o(resolve_initial_options(options, &loaded_profile, &has_loaded_profile)), cb(callbacks),
           devices(o.threads, o.gpu_layers), model(o.model),
           expert_budget(initial_expert_budget(o, model, devices)),
           mixed(split_experts(o, model, devices, cb.place != nullptr, expert_budget)),
-          vocab(load_target(devices, model, o, cb, mixed)), width(o.width < 0 ? 3 : o.width) {
+          vocab(load_target(devices, model, o, cb, mixed)), width(o.width < 0 ? 3 : o.width),
+          default_effort(parse_reasoning_effort(o.reasoning_effort)),
+          default_tools(native::parse_tools_json(o.tools_json)) {
         if (model.architecture.feature_draft())
             throw std::runtime_error("Expected a Qwen target checkpoint");
         // Fix target placement before loading an optional drafter. A change
@@ -658,6 +670,7 @@ struct Session::State {
         faulted = false;
         budget = {};
         budget_window = 0;
+        last_parsed = {};
     }
     void reset_for_trial(int prefetch, int cpu_cap) {
         target->finish_recording();
@@ -684,7 +697,8 @@ struct Session::State {
         budget = {};
         budget_window = 0;
     }
-    slave_result append(const std::string &text, int limit);
+    slave_result append(const std::string &text, int limit, std::string_view tools_override = {},
+                        std::string_view effort_override = {}, std::string_view role = "user");
 };
 Session::Session(const GenerationOptions &o, const slave_callbacks &cb)
     : state(std::make_unique<State>(o, cb)) {}
@@ -692,7 +706,12 @@ Session::~Session() = default;
 slave_result Session::append(const std::string &text, int max_tokens) {
     return state->append(text, max_tokens);
 }
+slave_result Session::append(const std::string &text, int max_tokens, std::string_view tools_json_override,
+                             std::string_view reasoning_effort_override, std::string_view role) {
+    return state->append(text, max_tokens, tools_json_override, reasoning_effort_override, role);
+}
 void Session::reset() { state->reset(); }
+const ParsedOutput &Session::last_output() const { return state->last_parsed; }
 bool Session::has_dynamic_tuning() const {
     return state->split && state->split->supports_autotune();
 }
@@ -705,7 +724,8 @@ native::PolicyPair Session::active_policy() const {
 const std::vector<native::AutotuneController::AdaptationEvent> &Session::adaptation_events() const {
     return state->autotune.events();
 }
-slave_result Session::State::append(const std::string &text, int limit) {
+slave_result Session::State::append(const std::string &text, int limit, std::string_view tools_override,
+                                    std::string_view effort_override, std::string_view role) {
     using Clock = std::chrono::steady_clock;
     if (faulted)
         throw std::runtime_error("Session cannot resume after a failed inference");
@@ -715,7 +735,17 @@ slave_result Session::State::append(const std::string &text, int limit) {
     const bool choose_depth = auto_mtp && joined_round;
     int mtp_depth = choose_depth ? 2 : width;
     double hits = 3, trials = 4;
-    auto tokens = vocab.tokenize(text, o.chat, started, o.thinking);
+    ReasoningEffort eff = effort_override.empty() ? default_effort : parse_reasoning_effort(effort_override);
+    native::ToolRegistry override_tools;
+    const native::ToolRegistry *active_tools = &default_tools;
+    if (!tools_override.empty()) {
+        override_tools = native::parse_tools_json(tools_override);
+        active_tools = &override_tools;
+    }
+    const bool chat_on = o.chat || !effort_override.empty() || !tools_override.empty();
+    const bool think_flag = (!effort_override.empty() && eff == ReasoningEffort::Off) ? false : o.thinking;
+    const bool think_on = chat_on ? resolve_thinking_enabled(eff, think_flag) : think_flag;
+    auto tokens = vocab.tokenize(text, chat_on, started, think_flag, eff, active_tools, role);
     if (tokens.empty() || history.size() + tokens.size() > size_t(o.context - limit))
         throw std::runtime_error("Prompt and requested output exceed --ctx");
     faulted = true;
@@ -854,13 +884,23 @@ slave_result Session::State::append(const std::string &text, int limit) {
 #if defined(SLAVE_HAS_CUDA) || defined(SLAVE_HAS_METAL)
     dual_guard.finish();
 #endif
+    std::string raw_emitted;
+    bool stopped_at_eos = false;
+    native::AssistantDeltaTracker delta_tracker(
+        chat_on && think_on, vocab.think_start_id(), vocab.think_end_id(),
+        vocab.tool_call_start_id(), vocab.tool_call_end_id());
     auto emit = [&](int token) {
-        if (vocab.stop(token))
+        if (vocab.stop(token)) {
+            stopped_at_eos = true;
             return false;
+        }
         history.push_back(token);
+        auto piece = vocab.piece(token);
+        raw_emitted.append(piece);
+        const double elapsed_ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+        delta_tracker.observe(token, piece, elapsed_ms);
         if (!cb.token)
             return true;
-        auto piece = vocab.piece(token);
         return cb.token(cb.user, token, piece.data(), piece.size()) != 0;
     };
     bool active = emit(next);
@@ -1042,6 +1082,7 @@ slave_result Session::State::append(const std::string &text, int limit) {
         while (keep < int(block.size()) && block[keep] == picks[keep - 1]) {
             ++accepted;
             if (vocab.stop(block[keep])) {
+                stopped_at_eos = true;
                 active = false;
                 break;
             }
@@ -1099,6 +1140,12 @@ slave_result Session::State::append(const std::string &text, int limit) {
     result.target_runs = target->runs - runs_before;
     result.prefill_ms = std::chrono::duration<double, std::milli>(first - start).count();
     result.decode_ms = std::chrono::duration<double, std::milli>(end - first).count();
+    const bool hit_length_cap = !stopped_at_eos && result.generated >= limit;
+    last_parsed = native::parse_assistant_output(raw_emitted, chat_on && think_on, active_tools, hit_length_cap);
+    last_parsed.ttft_ms = delta_tracker.ttft_ms() > 0.0 ? delta_tracker.ttft_ms() : result.prefill_ms;
+    last_parsed.first_answer_ms = delta_tracker.first_answer_ms();
+    last_parsed.first_delta_kind = delta_tracker.first_delta_kind();
+    last_parsed.total_ms = std::chrono::duration<double, std::milli>(end - start).count();
     faulted = false;
     return result;
 }

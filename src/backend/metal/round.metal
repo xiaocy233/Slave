@@ -314,6 +314,28 @@ kernel void sm_conv4(device float *out,device const float *qkv,device const floa
         }
     }
 }
+kernel void sm_conv4_prefill(device float *out, device const float *qkv, device const float4 *filter,
+                             device const float *bank, device const int *back,
+                             constant uint4 &a, uint2 p [[thread_position_in_grid]]) {
+    uint ch = p.x, r = p.y, channels = a.x, rows = a.y, qstride = a.z;
+    if (ch >= channels || r >= rows) return;
+    size_t bbase = size_t(*back) * 3 * channels + 3 * ch;
+    float x0 = (r >= 3) ? qkv[size_t(r - 3) * qstride + ch] : bank[bbase + r];
+    float x1 = (r >= 2) ? qkv[size_t(r - 2) * qstride + ch] : bank[bbase + r + 1];
+    float x2 = (r >= 1) ? qkv[size_t(r - 1) * qstride + ch] : bank[bbase + r + 2];
+    float x3 = qkv[size_t(r) * qstride + ch];
+    float y = dot(float4(x0, x1, x2, x3), filter[ch]);
+    out[size_t(r) * channels + ch] = y / (1.0f + exp(-y));
+}
+kernel void sm_conv4_save(device float *bank, device const float *qkv, constant uint4 &a,
+                          uint ch [[thread_position_in_grid]]) {
+    uint channels = a.x, rows = a.y, qstride = a.z;
+    if (ch >= channels || rows < 3) return;
+    size_t slot = size_t(ch) * 3;
+    bank[slot + 0] = qkv[size_t(rows - 3) * qstride + ch];
+    bank[slot + 1] = qkv[size_t(rows - 2) * qstride + ch];
+    bank[slot + 2] = qkv[size_t(rows - 1) * qstride + ch];
+}
 
 // The anchor is always committed. Later recurrent states differ by one rank-one
 // update per head and token. Reapply only the updates selected by rollback.
@@ -1836,6 +1858,8 @@ kernel void sm_qsa_sparse_attn_reduce(device float *out, device const float *par
     dst2[tid] = acc * sh_inv_l;
 }
 
+// Pure-register FP32 state GDN prefill scan (4 x hv threadgroups, 8.25 KB threadgroup memory, 1 barrier/token).
+// Each lane (0..31) owns one v-row (rg * 32 + lane); each simdgroup (0..3) owns 8 float4 k-columns (sg * 8 .. sg * 8 + 7).
 kernel void sm_gdn_chunk128(device float *out, device const float4 *q, device const float4 *k,
                             device const float *v, device const float *alpha, device const float *beta,
                             device const float *bias, device const float *rate, device float4 *bank,
@@ -1843,309 +1867,86 @@ kernel void sm_gdn_chunk128(device float *out, device const float4 *q, device co
                             uint2 group [[threadgroup_position_in_grid]],
                             uint lane [[thread_index_in_simdgroup]],
                             uint sg [[simdgroup_index_in_threadgroup]]) {
+    constexpr uint TB = 16;
     uint rg = group.x;
     uint head = group.y;
     uint hk = a[0], hv = a[1], total_tokens = a[2];
-    if (rg >= 8 || head >= hv) return;
+    if (rg >= 4 || head >= hv) return;
     uint h = head % hk;
-    uint tid = sg * 32 + lane;
-    uint v_row_base = rg * 16;
-    uint k_col_base = sg * 32;
-    uint slot_stride = hv * 128 * 32; // in float4 units (128 * 128 floats per head)
+    uint row = rg * 32 + lane;
+    uint vec_base = sg * 8;
+    uint slot_stride = hv * 128 * 32;
     device float *updates = (device float *)(bank + slot_stride);
 
-    threadgroup half  sh_K[32 * 128];       // 8,192 B
-    threadgroup half  sh_Q[32 * 128];       // 8,192 B
-    threadgroup float sh_LM[32 * 32];       // 4,096 B
-    threadgroup float sh_work[32 * 16];     // 2,048 B ([32, 16] P / U / tilde_Delta for this TG's 16 v-rows)
-    threadgroup float sh_sg[4][64];         // 1,024 B (per-simdgroup 8x8 scratch)
-    threadgroup float sh_G[32];             //   128 B
-    threadgroup float sh_expG[32];          //   128 B
-    threadgroup float sh_beta[32];          //   128 B
+    threadgroup float4 qs[TB][32];
+    threadgroup float4 ks[TB][32];
+    threadgroup float  vs[TB][32];
+    threadgroup float4 gk[TB];
+    threadgroup float2 red[2][4][32];
 
-    // Each TG owns 16 independent v-rows of S; each of the 4 warps owns 32 k-columns [16, 32] (8 tiles = 16 regs).
-    simdgroup_float8x8 mS[2][4];
     float b_val = bias[head], r_val = rate[head];
-    for (ushort rb = 0; rb < 2; ++rb) {
-        uint row_base = v_row_base + rb * 8;
-        for (ushort cb = 0; cb < 4; ++cb) {
-            for (ushort pass = 0; pass < 2; ++pass) {
-                uint idx = pass * 32 + lane;
-                uint r_local = idx >> 3;
-                uint c_local = idx & 7u;
-                uint row = row_base + r_local;
-                uint col = k_col_base + cb * 8 + c_local;
-                uint vec_lane = col >> 2;
-                uint vec_comp = col & 3u;
-                uint state_row = (head * 128 + row) * 32 + vec_lane;
-                float4 st = a[8] ? sm_committed(bank[state_row], updates, control, a[8], hv, head, row, vec_lane)
-                                 : bank[uint(*control) * slot_stride + state_row];
-                sh_sg[sg][idx] = st[vec_comp];
-            }
-            simdgroup_barrier(mem_flags::mem_threadgroup);
-            simdgroup_load(mS[rb][cb], sh_sg[sg], 8);
-            simdgroup_barrier(mem_flags::mem_threadgroup);
-        }
+    float4 st[8];
+#pragma clang loop unroll(full)
+    for (ushort w = 0; w < 8; ++w) {
+        uint vec_lane = vec_base + w;
+        uint state_row = (head * 128 + row) * 32 + vec_lane;
+        st[w] = a[8] ? sm_committed(bank[state_row], updates, control, a[8], hv, head, row, vec_lane)
+                     : bank[uint(*control) * slot_stride + state_row];
     }
 
-    threadgroup half *sh_sg_h = (threadgroup half *)sh_sg;
-    uint c_local = (sg * 4u) + (lane >> 3); // 0..15 (8 lanes per column within the same simdgroup)
-    uint sub = lane & 7u;                   // 0..7
-    uint col = v_row_base + c_local;
-
-    for (uint t0 = 0; t0 < total_tokens; t0 += 32) {
-        uint chunk_len = min(32u, total_tokens - t0);
-
-        // 1. Load K[32, 128], Q[32, 128], and compute prefix log-decay G[0..31] & beta[0..31]
-        for (uint idx4 = tid; idx4 < 32 * 32; idx4 += 128) {
-            uint tr = idx4 >> 5;
-            uint c4 = idx4 & 31u;
-            float4 kv = 0.0f, qv = 0.0f;
-            if (tr < chunk_len) {
-                kv = k[(t0 + tr) * a[4] + h * 32 + c4];
-                qv = q[(t0 + tr) * a[3] + h * 32 + c4];
-            }
-            ((threadgroup half4 *)sh_K)[idx4] = half4(kv);
-            ((threadgroup half4 *)sh_Q)[idx4] = half4(qv);
-        }
-        if (sg == 0) {
-            float g_val = 0.0f, bt = 0.0f;
-            if (lane < chunk_len) {
-                float logit = alpha[(t0 + lane) * a[5] + head] + b_val;
+    for (uint t0 = 0; t0 < total_tokens; t0 += TB) {
+        uint nb = min(TB, total_tokens - t0);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint tt = sg; tt < nb; tt += 4) {
+            uint t = t0 + tt;
+            float4 qv = q[size_t(t) * a[3] + h * 32 + lane];
+            float4 kv = k[size_t(t) * a[4] + h * 32 + lane];
+            qs[tt][lane] = qv;
+            ks[tt][lane] = kv;
+            vs[tt][lane] = v[size_t(t) * a[7] + head * 128 + row];
+            float kq = simd_sum(dot(kv, qv));
+            if (lane == 0) {
+                float logit = alpha[size_t(t) * a[5] + head] + b_val;
                 float sp = logit > 20.0f ? logit : log(1.0f + exp(logit));
-                g_val = sp * r_val;
-                bt = 1.0f / (1.0f + exp(-beta[(t0 + lane) * a[6] + head]));
-            }
-            float prefix_g = simd_prefix_inclusive_sum(g_val);
-            sh_G[lane] = prefix_g;
-            sh_expG[lane] = exp(prefix_g);
-            sh_beta[lane] = bt;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        // 2. All 4 warps compute A = K @ K^T in [32, 32], and project their [16, 32] mS slice against K & Q.
-        for (ushort tc = 0; tc < 4; ++tc) {
-            simdgroup_float8x8 mA = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-            for (ushort kt = 0; kt < 16; ++kt) {
-                simdgroup_half8x8 mK0, mK1;
-                simdgroup_load(mK0, sh_K + (sg * 8) * 128 + kt * 8, 128);
-                simdgroup_load(mK1, sh_K + (tc * 8) * 128 + kt * 8, 128, ulong2(0, 0), true);
-                simdgroup_multiply_accumulate(mA, mK0, mK1, mA);
-            }
-            simdgroup_store(mA, sh_LM + (sg * 8) * 32 + tc * 8, 32);
-        }
-
-        simdgroup_float8x8 mP[4][2];
-        simdgroup_float8x8 mU[4][2];
-        for (ushort tb = 0; tb < 4; ++tb) {
-            for (ushort rb = 0; rb < 2; ++rb) {
-                mP[tb][rb] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-                mU[tb][rb] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-            }
-        }
-        threadgroup half *my_h = sh_sg_h + sg * 128;
-        for (ushort rb = 0; rb < 2; ++rb) {
-            for (ushort cb = 0; cb < 4; ++cb) {
-                simdgroup_store(mS[rb][cb], sh_sg[sg], 8);
-                simdgroup_barrier(mem_flags::mem_threadgroup);
-                float v0 = sh_sg[sg][lane], v1 = sh_sg[sg][lane + 32];
-                half hi0 = half(v0), lo0 = half(v0 - float(hi0));
-                half hi1 = half(v1), lo1 = half(v1 - float(hi1));
-                simdgroup_barrier(mem_flags::mem_threadgroup);
-                my_h[lane] = hi0;          my_h[lane + 32] = hi1;
-                my_h[64 + lane] = lo0;     my_h[64 + lane + 32] = lo1;
-                simdgroup_barrier(mem_flags::mem_threadgroup);
-
-                simdgroup_half8x8 mShi_T, mSlo_T;
-                simdgroup_load(mShi_T, my_h,      8, ulong2(0, 0), true);
-                simdgroup_load(mSlo_T, my_h + 64, 8, ulong2(0, 0), true);
-                uint k_off = k_col_base + cb * 8;
-                for (ushort tb = 0; tb < 4; ++tb) {
-                    simdgroup_half8x8 mKt, mQt;
-                    simdgroup_load(mKt, sh_K + (tb * 8) * 128 + k_off, 128);
-                    simdgroup_load(mQt, sh_Q + (tb * 8) * 128 + k_off, 128);
-                    simdgroup_multiply_accumulate(mP[tb][rb], mKt, mShi_T, mP[tb][rb]);
-                    simdgroup_multiply_accumulate(mP[tb][rb], mKt, mSlo_T, mP[tb][rb]);
-                    simdgroup_multiply_accumulate(mU[tb][rb], mQt, mShi_T, mU[tb][rb]);
-                    simdgroup_multiply_accumulate(mU[tb][rb], mQt, mSlo_T, mU[tb][rb]);
-                }
-                simdgroup_barrier(mem_flags::mem_threadgroup);
+                float decay = exp(sp * r_val);
+                float bt = 1.0f / (1.0f + exp(-beta[size_t(t) * a[6] + head]));
+                gk[tt] = float4(decay, bt, kq, 0.0f);
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        // Form strictly lower-triangular L_{i, j} and reduce mP[4][2] across the 4 warps into sh_work[32, 16].
-        for (uint idx = tid; idx < 32 * 32; idx += 128) {
-            uint i = idx >> 5, j = idx & 31u;
-            sh_LM[idx] = (j < i && i < chunk_len) ? (sh_beta[i] * exp(sh_G[i] - sh_G[j]) * sh_LM[idx]) : 0.0f;
-        }
-        if (sg == 0) {
-            for (ushort tb = 0; tb < 4; ++tb)
-                for (ushort rb = 0; rb < 2; ++rb)
-                    simdgroup_store(mP[tb][rb], sh_work + (tb * 8) * 16 + rb * 8, 16);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (ushort w = 1; w < 4; ++w) {
-            if (sg == w) {
-                for (ushort tb = 0; tb < 4; ++tb) {
-                    for (ushort rb = 0; rb < 2; ++rb) {
-                        simdgroup_store(mP[tb][rb], sh_sg[w], 8);
-                        simdgroup_barrier(mem_flags::mem_threadgroup);
-                        uint r0 = lane >> 3, c0 = lane & 7u;
-                        uint r1 = (lane + 32u) >> 3, c1 = (lane + 32u) & 7u;
-                        sh_work[(tb * 8 + r0) * 16 + rb * 8 + c0] += sh_sg[w][lane];
-                        sh_work[(tb * 8 + r1) * 16 + rb * 8 + c1] += sh_sg[w][lane + 32u];
-                        simdgroup_barrier(mem_flags::mem_threadgroup);
-                    }
-                }
+        for (uint tt = 0; tt < nb; ++tt) {
+            uint t = t0 + tt;
+            uint slot = t & 1u;
+            float ka = 0.0f, qa = 0.0f;
+#pragma clang loop unroll(full)
+            for (ushort w = 0; w < 8; ++w) {
+                float4 k4 = ks[tt][vec_base + w];
+                float4 q4 = qs[tt][vec_base + w];
+                float4 s4 = st[w];
+                ka = fma(s4.x, k4.x, ka); ka = fma(s4.y, k4.y, ka);
+                ka = fma(s4.z, k4.z, ka); ka = fma(s4.w, k4.w, ka);
+                qa = fma(s4.x, q4.x, qa); qa = fma(s4.y, q4.y, qa);
+                qa = fma(s4.z, q4.z, qa); qa = fma(s4.w, q4.w, qa);
             }
+            red[slot][sg][lane] = float2(ka, qa);
             threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
-
-        // 3. Parallel 8-lane-per-column forward substitution (I + L) * Delta = R across all 16 v-columns at once.
-        float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
-        for (uint i = 0; i < chunk_len; ++i) {
-            float v_ic = v[(t0 + i) * a[7] + head * 128 + col];
-            float rhs = sh_beta[i] * (v_ic - sh_expG[i] * sh_work[i * 16 + c_local]);
-            float sum_l = 0.0f;
-            if (sub < i)       sum_l = sh_LM[i * 32 + sub] * d0;
-            if (sub + 8u < i)  sum_l = fma(sh_LM[i * 32 + sub + 8u],  d1, sum_l);
-            if (sub + 16u < i) sum_l = fma(sh_LM[i * 32 + sub + 16u], d2, sum_l);
-            if (sub + 24u < i) sum_l = fma(sh_LM[i * 32 + sub + 24u], d3, sum_l);
-            sum_l += simd_shuffle_xor(sum_l, 1);
-            sum_l += simd_shuffle_xor(sum_l, 2);
-            sum_l += simd_shuffle_xor(sum_l, 4);
-            float di = rhs - sum_l;
-            if (sub == (i & 7u)) {
-                uint q_idx = i >> 3;
-                if (q_idx == 0u) d0 = di;
-                else if (q_idx == 1u) d1 = di;
-                else if (q_idx == 2u) d2 = di;
-                else d3 = di;
+            float2 s_tot = (red[slot][0][lane] + red[slot][1][lane]) + (red[slot][2][lane] + red[slot][3][lane]);
+            float4 g_b = gk[tt];
+            float decay = g_b.x;
+            float delta = (vs[tt][lane] - decay * s_tot.x) * g_b.y;
+            if (sg == 0) {
+                out[(size_t(t) * hv + head) * 128 + row] = fma(decay, s_tot.y, delta * g_b.z) * rsqrt(128.0f);
+            }
+#pragma clang loop unroll(full)
+            for (ushort w = 0; w < 8; ++w) {
+                st[w] = fma(float4(decay), st[w], ks[tt][vec_base + w] * delta);
             }
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        // 4. All 4 warps compute B = Q @ K^T in sh_LM and reduce mU[4][2] across the 4 warps into sh_work[32, 16].
-        for (ushort tc = 0; tc < 4; ++tc) {
-            simdgroup_float8x8 mB = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-            for (ushort kt = 0; kt < 16; ++kt) {
-                simdgroup_half8x8 mQ0, mK1;
-                simdgroup_load(mQ0, sh_Q + (sg * 8) * 128 + kt * 8, 128);
-                simdgroup_load(mK1, sh_K + (tc * 8) * 128 + kt * 8, 128, ulong2(0, 0), true);
-                simdgroup_multiply_accumulate(mB, mQ0, mK1, mB);
-            }
-            simdgroup_store(mB, sh_LM + (sg * 8) * 32 + tc * 8, 32);
-        }
-        if (sg == 0) {
-            for (ushort tb = 0; tb < 4; ++tb)
-                for (ushort rb = 0; rb < 2; ++rb)
-                    simdgroup_store(mU[tb][rb], sh_work + (tb * 8) * 16 + rb * 8, 16);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        for (uint idx = tid; idx < 32 * 32; idx += 128) {
-            uint i = idx >> 5, j = idx & 31u;
-            sh_LM[idx] = (j <= i && i < chunk_len) ? (exp(sh_G[i] - sh_G[j]) * sh_LM[idx]) : 0.0f;
-        }
-        for (ushort w = 1; w < 4; ++w) {
-            if (sg == w) {
-                for (ushort tb = 0; tb < 4; ++tb) {
-                    for (ushort rb = 0; rb < 2; ++rb) {
-                        simdgroup_store(mU[tb][rb], sh_sg[w], 8);
-                        simdgroup_barrier(mem_flags::mem_threadgroup);
-                        uint r0 = lane >> 3, c0 = lane & 7u;
-                        uint r1 = (lane + 32u) >> 3, c1 = (lane + 32u) & 7u;
-                        sh_work[(tb * 8 + r0) * 16 + rb * 8 + c0] += sh_sg[w][lane];
-                        sh_work[(tb * 8 + r1) * 16 + rb * 8 + c1] += sh_sg[w][lane + 32u];
-                        simdgroup_barrier(mem_flags::mem_threadgroup);
-                    }
-                }
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
-
-        // 5. Compute O[:, col] in parallel across 8 lanes/col, then materialize tilde_Delta[32, 16] into sh_work.
-        float g_end = sh_G[chunk_len - 1];
-        for (uint i = 0; i < chunk_len; ++i) {
-            float md = 0.0f;
-            if (sub <= i)       md = sh_LM[i * 32 + sub] * d0;
-            if (sub + 8u <= i)  md = fma(sh_LM[i * 32 + sub + 8u],  d1, md);
-            if (sub + 16u <= i) md = fma(sh_LM[i * 32 + sub + 16u], d2, md);
-            if (sub + 24u <= i) md = fma(sh_LM[i * 32 + sub + 24u], d3, md);
-            md += simd_shuffle_xor(md, 1);
-            md += simd_shuffle_xor(md, 2);
-            md += simd_shuffle_xor(md, 4);
-            if (sub == 0u) {
-                float o_val = (sh_expG[i] * sh_work[i * 16 + c_local] + md) * rsqrt(128.0f);
-                out[((t0 + i) * hv + head) * 128 + col] = o_val;
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        sh_work[(0u + sub) * 16 + c_local]  = (0u + sub < chunk_len)  ? (exp(g_end - sh_G[0u + sub])  * d0) : 0.0f;
-        sh_work[(8u + sub) * 16 + c_local]  = (8u + sub < chunk_len)  ? (exp(g_end - sh_G[8u + sub])  * d1) : 0.0f;
-        sh_work[(16u + sub) * 16 + c_local] = (16u + sub < chunk_len) ? (exp(g_end - sh_G[16u + sub]) * d2) : 0.0f;
-        sh_work[(24u + sub) * 16 + c_local] = (24u + sub < chunk_len) ? (exp(g_end - sh_G[24u + sub]) * d3) : 0.0f;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        // 6. All 4 warps decay their [16, 32] mS slice and accumulate tilde_Delta^T @ K_slice in parallel.
-        float decay_total = exp(g_end);
-        simdgroup_float8x8 mDiagTotal = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-        sh_sg[sg][lane] = 0.0f;
-        sh_sg[sg][lane + 32] = 0.0f;
-        simdgroup_barrier(mem_flags::mem_threadgroup);
-        if (lane < 8) sh_sg[sg][lane * 9] = decay_total;
-        simdgroup_barrier(mem_flags::mem_threadgroup);
-        simdgroup_load(mDiagTotal, sh_sg[sg], 8);
-        simdgroup_barrier(mem_flags::mem_threadgroup);
-        for (ushort rb = 0; rb < 2; ++rb)
-            for (ushort cb = 0; cb < 4; ++cb)
-                simdgroup_multiply(mS[rb][cb], mDiagTotal, mS[rb][cb]);
-
-        for (ushort rb = 0; rb < 2; ++rb) {
-            uint col_base = rb * 8;
-            for (ushort tb = 0; tb < 4; ++tb) {
-                for (ushort pass = 0; pass < 2; ++pass) {
-                    uint idx = pass * 32 + lane;
-                    uint r_t = idx >> 3;
-                    uint c_r = idx & 7u;
-                    float dv = sh_work[(tb * 8 + r_t) * 16 + (col_base + c_r)];
-                    half hi = half(dv), lo = half(dv - float(hi));
-                    my_h[idx] = hi;
-                    my_h[64 + idx] = lo;
-                }
-                simdgroup_barrier(mem_flags::mem_threadgroup);
-                simdgroup_half8x8 mDhi_T, mDlo_T;
-                simdgroup_load(mDhi_T, my_h,      8, ulong2(0, 0), true);
-                simdgroup_load(mDlo_T, my_h + 64, 8, ulong2(0, 0), true);
-                for (ushort cb = 0; cb < 4; ++cb) {
-                    simdgroup_half8x8 mKblk;
-                    simdgroup_load(mKblk, sh_K + (tb * 8) * 128 + k_col_base + cb * 8, 128);
-                    simdgroup_multiply_accumulate(mS[rb][cb], mDhi_T, mKblk, mS[rb][cb]);
-                    simdgroup_multiply_accumulate(mS[rb][cb], mDlo_T, mKblk, mS[rb][cb]);
-                }
-                simdgroup_barrier(mem_flags::mem_threadgroup);
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    // Write final state S to slot 0 of bank (Pass::Prefill always commits final state to slot 0)
-    for (ushort rb = 0; rb < 2; ++rb) {
-        uint row_base = v_row_base + rb * 8;
-        for (ushort cb = 0; cb < 4; ++cb) {
-            simdgroup_store(mS[rb][cb], sh_sg[sg], 8);
-            simdgroup_barrier(mem_flags::mem_threadgroup);
-            if (lane < 16) {
-                uint r_local = lane >> 1;
-                uint vec_in_tile = lane & 1u; // 2 float4s per 8-col tile
-                uint row = row_base + r_local;
-                uint vec_lane = (k_col_base >> 2) + cb * 2 + vec_in_tile;
-                threadgroup const float *src_f = sh_sg[sg] + r_local * 8 + vec_in_tile * 4;
-                bank[(head * 128 + row) * 32 + vec_lane] = float4(src_f[0], src_f[1], src_f[2], src_f[3]);
-            }
-            simdgroup_barrier(mem_flags::mem_threadgroup);
-        }
+#pragma clang loop unroll(full)
+    for (ushort w = 0; w < 8; ++w) {
+        bank[(head * 128 + row) * 32 + vec_base + w] = st[w];
     }
 }

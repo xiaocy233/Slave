@@ -580,8 +580,8 @@ void Plan::qwen4() {
         x = combine(x, s.recurrent[i] ? linear(i, a) : attention(i, a), inj);
         auto *f = mix(x, i, "hc_ffn", &inj);
 #ifdef SLAVE_HAS_METAL
-        if (devices.gpu && !mem.host_buffer &&
-            (target.resident_backbone || (split && n <= 8 && split->supports_direct_routed(i, n))) &&
+        if (devices.gpu && !mem.host_buffer && n <= 8 &&
+            (target.resident_backbone || (split && split->supports_direct_routed(i, n))) &&
             !active_rows && s.hidden == 2048 && s.hc == 4 && s.used == 8 && ggml_is_contiguous(x)) {
             Tensor *s_down = nullptr, *s_gate = nullptr;
             auto *routed = ffn(i, f, &s_down, &s_gate);

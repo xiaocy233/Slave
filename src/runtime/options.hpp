@@ -3,12 +3,15 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
+#include "model/chat_tools.hpp"
 #include "offload/autotune.hpp"
 #include "slave/inference.h"
 
 namespace slave {
 struct GenerationOptions {
     std::string model, draft, prompt, kv_ssd_dir, tune_profile;
+    std::string reasoning_effort, tools_json;
     int tokens = 32, context = 512, threads = 8, width = -1, gpu_layers = -1, resident = -1;
     int pin_layers = -1, prefetch = 8, cpu_expert_cap = -1;
     int prefill_rows = 128;
@@ -43,7 +46,10 @@ class Session {
     Session(const GenerationOptions &, const slave_callbacks &);
     ~Session();
     slave_result append(const std::string &text, int max_tokens);
+    slave_result append(const std::string &text, int max_tokens, std::string_view tools_json_override,
+                        std::string_view reasoning_effort_override = {}, std::string_view role = "user");
     void reset();
+    const ParsedOutput &last_output() const;
     bool has_dynamic_tuning() const;
     native::PolicyPair active_policy() const;
     const std::vector<native::AutotuneController::AdaptationEvent> &adaptation_events() const;
