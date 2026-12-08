@@ -26,6 +26,7 @@ void check_ple_lookup(const PleGraphLookup &);
 struct Memory {
     Arena fast_arena, host_arena;
     Buffer fast_buffer, host_buffer;
+    size_t planned_fast_bytes = 0;
     std::shared_ptr<QsaSsdStore> kv_ssd;
     std::vector<LayerState> layers;
     std::vector<int> token_history;
@@ -39,7 +40,7 @@ struct Memory {
     Memory(Devices &, const Weights &, const Shape &, int capacity, int snapshots, bool host_kv,
            std::span<const int> capture, bool capture_final, const slave_callbacks &, bool is_draft,
            int prefill_rows = prefill_chunk, bool growing = false,
-           std::shared_ptr<QsaSsdStore> ssd = nullptr);
+           std::shared_ptr<QsaSsdStore> ssd = nullptr, bool measure_only = false);
     void copy_to(Memory &, int live_positions) const;
     void reset();
 };
@@ -77,7 +78,7 @@ class Plan {
     Tensor *make_mask(int sliding);
     Tensor *snapshot_index();
     Tensor *ids = nullptr, *positions = nullptr, *snapshot = nullptr, *mask = nullptr, *swa_mask = nullptr,
-           *picks = nullptr, *confidence = nullptr;
+           *picks = nullptr, *confidence = nullptr, *seed_rows = nullptr;
     Tensor *hash_rows = nullptr, *ple_input = nullptr, *ple_table = nullptr;
     Buffer ple_staging;
     std::shared_ptr<PleGraphLookup> ple_graph_lookup;
@@ -110,6 +111,7 @@ class Plan {
     void mtp_verify(const DraftContext &draft);
     void qwen4();
     Tensor *qsa(int, Tensor *);
+    Tensor *qsa_head_scores(Tensor *raw, int groups, int heads, int rows);
     Tensor *qsa_select(int, Tensor *, Tensor *);
     Tensor *attention_qsa_ssd(int, Tensor *);
     Tensor *store_index_keys(int, Tensor *);
@@ -121,12 +123,17 @@ class Plan {
 
   public:
     Plan(Devices &, const Weights &, const Weights &target, const Shape &, Memory &,
-         const Memory *source, Experts *, Pass, int, int, const DraftContext *draft = nullptr);
+         const Memory *source, Experts *, Pass, int, int, const DraftContext *draft = nullptr,
+         size_t *measure_bytes = nullptr, Schedule reused_sched = nullptr);
+    Schedule detach_schedule(int &out_max_nodes) {
+        out_max_nodes = max_nodes;
+        return std::move(owned_schedule);
+    }
     bool prepare_replay();
     bool has_round_record_control() const { return record_control != nullptr; }
     bool replayed = false;
     std::vector<int> run(int pos, int rollback, std::span<const int>, std::vector<float> *,
-                         const std::function<void()> &after_hash = {});
+                         const std::function<void()> &after_hash = {}, int seed_offset = 0);
 };
 class Runner {
     Devices &devices;
@@ -150,6 +157,8 @@ class Runner {
     } pending;
     // Graphs reference state buffers. Release the graphs first.
     std::map<std::pair<Pass, int>, std::unique_ptr<Plan>> plans;
+    Schedule recycled_prefill_sched;
+    int recycled_prefill_nodes = 0;
     std::future<void> ple_prefetch_future;
     std::vector<int> next_ple_tokens;
     int next_ple_pos = 0;
@@ -162,17 +171,21 @@ class Runner {
     void finish_recording();
     void release_plans();
     void release_prefill_plans();
+    void recycle_prefill_plans();
     void reset();
     void advise_ple(int pos, std::span<const int> tokens);
     void queue_ple_prefetch(int pos, std::span<const int> tokens);
     void wait_ple_prefetch();
     void set_prefill_window_hint(int hint) { prefill_window_hint = hint; }
+    void set_experts(Experts *ex) { split = ex; }
+    size_t measure_graph(Pass, int rows, Experts *ex = nullptr, Runner *proposal = nullptr);
     void commit_mtp(Runner &draft, int accepted_rows);
     Runner(Devices &, Weights &, Weights &, int cap, int width, bool cpu_kv, const slave_callbacks &,
            std::span<const int> taps, const Memory *source = nullptr, Experts *split = nullptr,
            bool capture_final = false, int prefill_rows = prefill_chunk, bool growing = false,
-           std::shared_ptr<QsaSsdStore> kv_ssd = nullptr);
+           std::shared_ptr<QsaSsdStore> kv_ssd = nullptr, bool measure_only = false);
     std::vector<int> run(Pass, int pos, int rollback, std::span<const int>,
-                         std::vector<float> *confidence = nullptr, Runner *draft = nullptr);
+                         std::vector<float> *confidence = nullptr, Runner *draft = nullptr,
+                         int seed_offset = 0);
 };
 } // namespace slave::native

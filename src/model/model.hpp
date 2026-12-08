@@ -90,6 +90,7 @@ struct Weights : Part {
     TensorSource tensor_source(const Tensor &t) const;
     Tensor *output_weight() const;
     size_t device_weight_bytes() const;
+    size_t allocated_device_bytes() const;
 #ifdef __APPLE__
     void prefetch_rows(const Tensor &, std::vector<int> rows) const;
     void advise_ple_uncached(const Tensor &, std::span<const int> rows) const;

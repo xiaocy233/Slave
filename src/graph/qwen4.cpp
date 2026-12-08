@@ -750,7 +750,8 @@ Tensor *Plan::store_index_keys(int i, Tensor *x) {
             auto *upd = metal_qsa_update_index_keys(c, k_raw, mem.layers[i].index_keys,
                                                     mem.layers[i].pooled_index_keys, k_norm,
                                                     positions, r, s.rot, s.eps, s.base);
-            ggml_backend_sched_set_tensor_backend(sched, upd->src[4], devices.fast());
+            if (upd->src[4]->op == GGML_OP_CUSTOM)
+                ggml_backend_sched_set_tensor_backend(sched, upd->src[4], devices.fast());
             ggml_backend_sched_set_tensor_backend(sched, upd, devices.fast());
             expand(upd);
             return upd;
@@ -772,6 +773,22 @@ Tensor *Plan::store_index_keys(int i, Tensor *x) {
     return raw;
 }
 
+Tensor *Plan::qsa_head_scores(Tensor *raw, int groups, int heads, int rows) {
+#ifdef SLAVE_HAS_METAL
+    if (devices.gpu && !mem.host_buffer && raw->type == GGML_TYPE_F32 && raw->nb[0] == sizeof(float)) {
+        auto *sum = metal_qsa_relu_sum(c, raw, groups, heads, rows);
+        ggml_backend_sched_set_tensor_backend(sched, sum, devices.fast());
+        return sum;
+    }
+#endif
+    auto *scores = ggml_relu(c, raw);
+    Tensor *sum = nullptr;
+    for (int j = 0; j < heads; ++j) {
+        auto *v = ggml_view_2d(c, scores, groups, rows, heads * scores->nb[1], j * scores->nb[1]);
+        sum = sum ? ggml_add(c, sum, v) : ggml_cont(c, v);
+    }
+    return sum;
+}
 Tensor *Plan::qsa_select(int i, Tensor *x, Tensor *index_dep) {
     const int r = s.ratios[i + s.first_layer], d = s.index_dim, heads = s.index_heads;
     const int groups = (window + r - 1) / r;
@@ -788,12 +805,7 @@ Tensor *Plan::qsa_select(int i, Tensor *x, Tensor *index_dep) {
 #endif
 
     auto select_tile = [&](Tensor *q_flat, Tensor *pos_tile, int rows) -> Tensor * {
-        auto *scores = ggml_relu(c, mm(pooled, q_flat));
-        Tensor *total = nullptr;
-        for (int j = 0; j < heads; ++j) {
-            auto *v = ggml_view_2d(c, scores, groups, rows, heads * scores->nb[1], j * scores->nb[1]);
-            total = total ? ggml_add(c, total, v) : ggml_cont(c, v);
-        }
+        auto *total = qsa_head_scores(mm(pooled, q_flat), groups, heads, rows);
 #ifdef SLAVE_HAS_CUDA
         if (devices.gpu && !mem.host_buffer && s.index_budget >= r) {
             if (!ggml_is_contiguous(total))
@@ -1010,12 +1022,7 @@ Tensor *Plan::qsa(int i, Tensor *x) {
     }
     auto *q = ggml_reshape_3d(c, project(i, "indexer.q_proj.weight", x), d, heads, n);
     q = rope(norm(q, weight(i, "indexer.q_norm.weight")));
-    auto *scores = ggml_relu(c, mm(pooled, ggml_reshape_2d(c, q, d, heads * n)));
-    Tensor *total = nullptr;
-    for (int j = 0; j < heads; ++j) {
-        auto *v = ggml_view_2d(c, scores, groups, n, heads * scores->nb[1], j * scores->nb[1]);
-        total = total ? ggml_add(c, total, v) : ggml_cont(c, v);
-    }
+    auto *total = qsa_head_scores(mm(pooled, ggml_reshape_2d(c, q, d, heads * n)), groups, heads, n);
 #ifdef SLAVE_HAS_METAL
     if (devices.gpu && !mem.host_buffer && groups > 0 && s.index_budget >= r) {
         auto *node = metal_qsa_mask(c, total, positions, window, r, s.index_budget / r, index_dep);

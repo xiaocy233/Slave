@@ -306,10 +306,11 @@ class PleRowCache {
             seen_gen = batch_gen;
             lk.unlock();
 
+            const size_t step = cur_job_count <= io_workers * 2 ? 1 : 16;
             for (;;) {
-                const size_t j0 = next_job.fetch_add(16, std::memory_order_relaxed);
+                const size_t j0 = next_job.fetch_add(step, std::memory_order_relaxed);
                 if (j0 >= cur_job_count) break;
-                const size_t j_end = std::min(j0 + 16, cur_job_count);
+                const size_t j_end = std::min(j0 + step, cur_job_count);
                 for (size_t j = j0; j < j_end; ++j) {
                     const PageJob &job = cur_jobs[j];
                     const ssize_t got = bounce ? pread(fd, bounce, job.len_4k, off_t(job.off_4k)) : -1;
@@ -525,7 +526,7 @@ bool Weights::gather_ple_rows(const Tensor &table, std::span<const int> rows, vo
             m = end_m;
         }
 
-        if (job_count >= 4) {
+        if (job_count >= 2) {
             ple_cache->run_jobs(jobs, job_count, misses, out, base);
         } else {
             struct AlignedPleBuf {
@@ -719,8 +720,13 @@ void Weights::place_tensors(Devices &dev, int gpu_layers, bool cpu_experts, bool
             // Only target layers have CPU jobs. The trained MTP head has its own graph.
             host_expert = host_expert && (layer < main_layers || (mtp_slots && layer == main_layers));
             bool gpu = dev.gpu && gpu_layers > 0 && layer >= layers - gpu_layers && !host_expert;
+#if defined(SLAVE_HAS_CUDA) || (defined(SLAVE_HAS_METAL) && defined(__aarch64__))
 #ifdef SLAVE_HAS_CUDA
-            if (gpu && cpu_experts && architecture.graph == BlockGraph::HyperConnection &&
+            const bool compress_router_ok = gpu && cpu_experts;
+#else
+            const bool compress_router_ok = gpu;
+#endif
+            if (compress_router_ok && architecture.graph == BlockGraph::HyperConnection &&
                 t->type == GGML_TYPE_F32 && t->ne[0] == 2048 &&
                 (suffix == "ffn_gate_inp.weight" || suffix == "ffn_gate_inp_shexp.weight")) {
                 const auto *bits = reinterpret_cast<const uint32_t *>(data);
@@ -944,8 +950,13 @@ void Weights::place_tensors(Devices &dev, int gpu_layers, bool cpu_experts, bool
         }
     }
 #endif
-#ifdef SLAVE_HAS_CUDA
+#if defined(SLAVE_HAS_CUDA) || (defined(SLAVE_HAS_METAL) && defined(__aarch64__))
     if (!compressible_routers.empty()) {
+#ifdef SLAVE_HAS_CUDA
+        constexpr ggml_type router_wtype = GGML_TYPE_I16;
+#else
+        constexpr ggml_type router_wtype = GGML_TYPE_BF16;
+#endif
         auto buft = ggml_backend_get_default_buffer_type(dev.fast());
         const size_t align = ggml_backend_buft_get_alignment(buft);
         std::unordered_map<Tensor *, const uint32_t *> router_src(compressible_routers.begin(), compressible_routers.end());
@@ -968,9 +979,9 @@ void Weights::place_tensors(Devices &dev, int gpu_layers, bool cpu_experts, bool
                 if (g->ne[0] != 2048 || s->ne[0] != 2048 || g_rows < 1 || s_rows < 1) continue;
                 const size_t first_bytes = size_t(2048) * size_t(g_rows) * sizeof(uint16_t);
                 if (first_bytes % align != 0) continue;
-                auto *joint = ggml_new_tensor_2d(router_word_views.get(), GGML_TYPE_I16, 2048, g_rows + s_rows);
-                auto *gw = ggml_new_tensor_2d(router_word_views.get(), GGML_TYPE_I16, 2048, g_rows);
-                auto *sw = ggml_new_tensor_2d(router_word_views.get(), GGML_TYPE_I16, 2048, s_rows);
+                auto *joint = ggml_new_tensor_2d(router_word_views.get(), router_wtype, 2048, g_rows + s_rows);
+                auto *gw = ggml_new_tensor_2d(router_word_views.get(), router_wtype, 2048, g_rows);
+                auto *sw = ggml_new_tensor_2d(router_word_views.get(), router_wtype, 2048, s_rows);
                 router_bytes = (router_bytes + align - 1) / align * align;
                 allocs.push_back({joint, gw, sw, router_src.at(g), router_src.at(s), router_bytes});
                 router_bytes += ggml_backend_buft_get_alloc_size(buft, joint);
@@ -985,7 +996,7 @@ void Weights::place_tensors(Devices &dev, int gpu_layers, bool cpu_experts, bool
         }
         for (const auto &[raw, data] : compressible_routers) {
             if (paired.contains(raw)) continue;
-            auto *tw = ggml_new_tensor_2d(router_word_views.get(), GGML_TYPE_I16, raw->ne[0], raw->ne[1]);
+            auto *tw = ggml_new_tensor_2d(router_word_views.get(), router_wtype, raw->ne[0], raw->ne[1]);
             router_bytes = (router_bytes + align - 1) / align * align;
             allocs.push_back({nullptr, tw, nullptr, data, nullptr, router_bytes});
             router_bytes += ggml_backend_buft_get_alloc_size(buft, tw);
@@ -1013,6 +1024,8 @@ void Weights::place_tensors(Devices &dev, int gpu_layers, bool cpu_experts, bool
             }
         }
     }
+#endif
+#ifdef SLAVE_HAS_CUDA
     if (mtp_slots) mtp_cache = make_draft_expert_cache(*this, dev.fast(), mtp_slots);
     if (blas.valid()) blas.get();
     if (dev.gpu && !draft && (architecture.graph == BlockGraph::Hybrid ||
@@ -1098,6 +1111,22 @@ size_t Weights::device_weight_bytes() const {
     for (const auto &part : parts)
         size += bytes(*part);
     return size;
+}
+size_t Weights::allocated_device_bytes() const {
+    auto buffers_size = [](const Part &part) {
+        size_t bytes = 0;
+        for (const auto &buffer : part.device_buffers)
+            bytes += ggml_backend_buffer_get_size(buffer.get());
+        return bytes;
+    };
+    size_t bytes = buffers_size(*this);
+    for (const auto &part : parts)
+        bytes += buffers_size(*part);
+    if (router_word_buffer) bytes += ggml_backend_buffer_get_size(router_word_buffer.get());
+#ifdef SLAVE_HAS_CUDA
+    if (mtp_cache) bytes += mtp_cache->allocated_device_bytes();
+#endif
+    return bytes;
 }
 Weights::TensorSource Weights::tensor_source(const Tensor &t) const {
     auto check = [&](const Part &part) -> TensorSource {

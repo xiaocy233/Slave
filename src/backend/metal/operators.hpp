@@ -18,13 +18,14 @@ ggml_tensor *metal_qsa_mask(ggml_context *, ggml_tensor *scores, ggml_tensor *po
 ggml_tensor *metal_qsa_update_index_keys(ggml_context *, ggml_tensor *k_raw, ggml_tensor *raw_ring,
                                          ggml_tensor *pooled, ggml_tensor *k_norm, ggml_tensor *positions,
                                          int ratio, int rot_dims, float eps, float rope_base);
+ggml_tensor *metal_qsa_relu_sum(ggml_context *, ggml_tensor *scores, int groups, int heads, int rows);
 ggml_tensor *metal_qsa_select_cells(ggml_context *, ggml_tensor *scores, ggml_tensor *positions,
                                     int n_sel, int pool, int top, ggml_tensor *dependency = nullptr);
 ggml_tensor *metal_qsa_sparse_attn(ggml_context *, ggml_tensor *q, ggml_tensor *k_cache, ggml_tensor *v_cache,
                                    ggml_tensor *sel_ids, float scale);
 ggml_tensor *metal_gdn128(ggml_context *c, ggml_tensor *q, ggml_tensor *k, ggml_tensor *v,
                           ggml_tensor *alpha, ggml_tensor *beta, ggml_tensor *bias, ggml_tensor *rate,
-                          ggml_tensor *storage, ggml_tensor *control, int update_slots);
+                          ggml_tensor *storage, ggml_tensor *control, int update_slots, bool chunked = false);
 ggml_tensor *metal_restore_gdn(ggml_context *, ggml_tensor *bank, ggml_tensor *updates, ggml_tensor *control, int slots);
 ggml_tensor *metal_mtp_pick(ggml_context *, ggml_tensor *head, ggml_tensor *hidden);
 ggml_tensor *metal_select_tiles(ggml_context *, ggml_tensor *partial, int num_tiles, int rows, int top_k);

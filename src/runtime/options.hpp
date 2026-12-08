@@ -1,6 +1,7 @@
 #pragma once
 #include <iosfwd>
 #include <memory>
+#include <optional>
 #include <string>
 #include "offload/autotune.hpp"
 #include "slave/inference.h"
@@ -14,6 +15,7 @@ struct GenerationOptions {
     int expert_threads = 0;
     int mtp_vocab_tiles = -1;
     int kv_gpu_mb = -1, kv_host_mb = -1;
+    std::optional<size_t> available_memory; // bytes available before loading model weights
     bool cpu_kv = false, chat = false, thinking = false;
     bool no_online_tune = false;
     bool threads_explicit = false;

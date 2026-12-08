@@ -22,11 +22,33 @@
 #include <numeric>
 #include <pthread/qos.h>
 #include <sys/mman.h>
-#include <sys/sysctl.h>
+#include <mach/mach.h>
 #include <thread>
 #include <unistd.h>
 
 namespace slave::native {
+size_t metal_host_reclaimable_bytes(size_t page) {
+    vm_statistics64_data_t vm{};
+    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+    const auto host = mach_host_self();
+    const auto status = host_statistics64(host, HOST_VM_INFO64, reinterpret_cast<host_info64_t>(&vm), &count);
+    mach_port_deallocate(mach_task_self(), host);
+    if (status != KERN_SUCCESS) return SIZE_MAX;
+
+    // Disjoint XNU physical page sets:
+    // - free_count: immediately free physical pages
+    // - external_page_count: clean/file-backed UBC & mmap pages (evictable without swap)
+    // - purgeable_count: volatile anonymous pages (subset of internal_page_count)
+    // - non_purgeable_anon / 2: conservative 2:1 WKdm RAM compressor credit on idle desktop anonymous pages
+    const size_t clean_pages = size_t(vm.free_count) + size_t(vm.external_page_count) + size_t(vm.purgeable_count);
+    const size_t non_purgeable_anon =
+        vm.internal_page_count > vm.purgeable_count ? (size_t(vm.internal_page_count) - size_t(vm.purgeable_count)) : 0;
+    const size_t raw_reclaimable = page * (clean_pages + non_purgeable_anon / 2);
+    // Reserve 512 MiB on unified RAM for host PleRowCache (384 MiB) + kernel/stack headroom.
+    constexpr size_t host_headroom = size_t{512} << 20;
+    return raw_reclaimable > host_headroom ? (raw_reclaimable - host_headroom) : 0;
+}
+
 namespace {
 
 bool zero_spill_type(ggml_type t) {
@@ -50,20 +72,6 @@ class ShardFiles {
     struct Entry {
         std::string path;
         std::array<int, fds_per_shard> fds;
-    };
-    struct AlignedBounce {
-        char *ptr = nullptr;
-        size_t cap = 0;
-        ~AlignedBounce() { std::free(ptr); }
-        char *ensure(size_t need) {
-            if (need <= cap) return ptr;
-            void *next = nullptr;
-            if (posix_memalign(&next, io_align, need) != 0) return nullptr;
-            std::free(ptr);
-            ptr = static_cast<char *>(next);
-            cap = need;
-            return ptr;
-        }
     };
     std::vector<Entry> shards;
     std::atomic<uint32_t> rr{0};
@@ -95,47 +103,63 @@ class ShardFiles {
         shards.push_back(std::move(e));
         return int(shards.size() - 1);
     }
-    bool read(int shard, size_t offset, void *dst, size_t bytes) {
-        if (shard < 0 || size_t(shard) >= shards.size()) return false;
-        const auto &fds = shards[shard].fds;
-        int slot = int(rr.fetch_add(1, std::memory_order_relaxed) % fds_per_shard);
-        int fd = fds[slot] >= 0 ? fds[slot] : fds[0];
-
-        if (((offset | bytes | uintptr_t(dst)) & (io_align - 1)) != 0) {
-            const size_t aligned_off = offset & ~(io_align - 1);
-            const size_t head = offset - aligned_off;
-            const size_t aligned_len = (head + bytes + io_align - 1) & ~(io_align - 1);
-            thread_local AlignedBounce bounce;
-            if (char *buf = bounce.ensure(aligned_len)) {
-                size_t done = 0;
-                while (done < aligned_len) {
-                    ssize_t n = pread(fd, buf + done, aligned_len - done, off_t(aligned_off + done));
-                    if (n > 0) {
-                        done += size_t(n);
-                    } else if (n == 0 || errno != EINTR) {
-                        break;
-                    }
-                }
-                if (done >= head + bytes) {
-                    std::memcpy(dst, buf + head, bytes);
-                    return true;
-                }
-            }
-        }
-
-        auto *out = static_cast<char *>(dst);
+    static bool pread_full(int fd, char *buf, size_t len, size_t off) {
         size_t done = 0;
-        while (done < bytes) {
-            ssize_t n = pread(fd, out + done, bytes - done, off_t(offset + done));
+        while (done < len) {
+            ssize_t n = pread(fd, buf + done, len - done, off_t(off + done));
             if (n > 0) {
                 done += size_t(n);
-            } else if (n == 0) {
-                return false;
-            } else if (errno != EINTR) {
+            } else if (n == 0 || errno != EINTR) {
                 return false;
             }
         }
         return true;
+    }
+
+    bool read(int shard, size_t offset, void *dst, size_t bytes) {
+        if (bytes == 0) return true;
+        if (shard < 0 || size_t(shard) >= shards.size()) return false;
+        const auto &fds = shards[shard].fds;
+        const int slot = int(rr.fetch_add(1, std::memory_order_relaxed) % fds_per_shard);
+        const int fd = fds[slot] >= 0 ? fds[slot] : fds[0];
+        auto *out = static_cast<char *>(dst);
+        const size_t off_rem = offset & (io_align - 1);
+
+        // Fast direct zero-copy read when offset, length, and destination are already 4K-aligned.
+        if (off_rem == 0 && (bytes & (io_align - 1)) == 0 &&
+            (reinterpret_cast<uintptr_t>(out) & (io_align - 1)) == 0) {
+            return pread_full(fd, out, bytes, offset);
+        }
+
+        // Single-expert and ColdSpan reads: persistent per-thread 4K-aligned scratch
+        // guarantees 1 NVMe pread syscall under F_NOCACHE (3x lower IOPS than head/body/tail splitting).
+        struct AlignedTlsBuf {
+            char *ptr = nullptr;
+            size_t cap = 0;
+            ~AlignedTlsBuf() { std::free(ptr); }
+            char *ensure(size_t need) {
+                if (need <= cap) return ptr;
+                size_t next_cap = std::max(need, std::max<size_t>(64 * io_align, cap * 2));
+                next_cap = (next_cap + io_align - 1) & ~(io_align - 1);
+                void * mem = nullptr;
+                if (posix_memalign(&mem, io_align, next_cap) != 0 || !mem) return nullptr;
+                std::free(ptr);
+                ptr = static_cast<char *>(mem);
+                cap = next_cap;
+                return ptr;
+            }
+        };
+        thread_local AlignedTlsBuf tls;
+
+        const size_t aligned_off = offset - off_rem;
+        const size_t aligned_len = (off_rem + bytes + io_align - 1) & ~(io_align - 1);
+        if (char * bounce = tls.ensure(aligned_len)) {
+            if (pread_full(fd, bounce, aligned_len, aligned_off)) {
+                std::memcpy(out, bounce + off_rem, bytes);
+                return true;
+            }
+        }
+        return pread_full(fd, out, bytes, offset);
     }
 };
 
@@ -234,6 +258,7 @@ struct Layer {
     std::vector<ColdSpan> cold_spans;
     int *gpu_lookup = nullptr;
     std::vector<int> slots, lookup;
+    std::vector<uint32_t> prefill_hits;
     std::vector<int> frequency, last_use, last_routed;
     std::vector<int> scratch_victims;
     std::vector<Transfer> demand_transfers, prefetch_transfers;
@@ -242,6 +267,11 @@ struct Layer {
     std::condition_variable prefetch_cv;
     bool prefetch_busy = false;
     sm_expert_job job{};
+
+    bool is_prefetch_busy() {
+        std::lock_guard lock(prefetch_mtx);
+        return prefetch_busy;
+    }
 
     void wait_prefetch() {
         if (!dynamic_cache) return;
@@ -413,6 +443,7 @@ class PrefetchWorker {
     std::mutex mtx;
     std::condition_variable cv;
     Layer *pending_layer = nullptr;
+    std::atomic<bool> active{false};
     bool stopping = false;
 
     struct CopyCtx {
@@ -435,21 +466,29 @@ class PrefetchWorker {
             if (stopping && !pending_layer) return;
             Layer *l = pending_layer;
             pending_layer = nullptr;
+            active.store(true, std::memory_order_relaxed);
             lock.unlock();
 
             CopyCtx ctx{files, *l};
             io_pool.run(l->prefetch_transfers.size() * 3, copy_matrix, &ctx);
             {
                 std::lock_guard plock(l->prefetch_mtx);
+                if (l->gpu_lookup) {
+                    std::atomic_thread_fence(std::memory_order_release);
+                    for (const auto &tr : l->prefetch_transfers)
+                        l->gpu_lookup[tr.expert] = tr.slot;
+                    std::atomic_thread_fence(std::memory_order_release);
+                }
                 l->prefetch_busy = false;
             }
             l->prefetch_cv.notify_all();
             lock.lock();
+            active.store(false, std::memory_order_relaxed);
         }
     }
 
   public:
-    explicit PrefetchWorker(ShardFiles &f) : files(f), io_pool(6, 65536), worker([this] { loop(); }) {}
+    explicit PrefetchWorker(ShardFiles &f) : files(f), io_pool(6, 0), worker([this] { loop(); }) {}
     ~PrefetchWorker() {
         {
             std::lock_guard lock(mtx);
@@ -457,6 +496,11 @@ class PrefetchWorker {
         }
         cv.notify_one();
         if (worker.joinable()) worker.join();
+    }
+    bool is_idle() {
+        if (active.load(std::memory_order_relaxed)) return false;
+        std::lock_guard lock(mtx);
+        return pending_layer == nullptr && !active.load(std::memory_order_relaxed);
     }
     void submit(Layer &l) {
         if (l.prefetch_transfers.empty()) return;
@@ -479,10 +523,122 @@ class PrefetchWorker {
     }
 };
 
+using ExpertMatrices = std::array<Tensor *, 3>;
+
+size_t aligned_bytes(size_t n, size_t alignment) {
+    return (n + alignment - 1) / alignment * alignment;
+}
+
+// Use the same tensor and backend alignment rules when pricing and binding a bank.
+struct BankLayout {
+    int slots;
+    std::array<size_t, 3> offsets{};
+    size_t bytes = 0;
+    BankLayout(ggml_backend_buffer_type_t buft, const ExpertMatrices &weights, int count, bool pad = true) {
+        constexpr int slot_alignment = 32; // grouped Metal matmul layout
+        slots = pad ? std::min<int>(weights.front()->ne[2], aligned_bytes(count, slot_alignment)) : count;
+        auto align = ggml_backend_buft_get_alignment(buft);
+        if (pad) align = std::max<size_t>(256, align);
+        for (size_t i = 0; i < weights.size(); ++i) {
+            offsets[i] = bytes;
+            auto t = *weights[i];
+            t.ne[2] = slots;
+            t.nb[3] = t.nb[2] * slots;
+            bytes += aligned_bytes(ggml_backend_buft_get_alloc_size(buft, &t), align);
+        }
+    }
+};
+
+struct MetalSlotLayout {
+    std::vector<int> slots;
+    std::vector<std::vector<int>> pools;
+    ExpertAllocation bytes;
+};
+
+MetalSlotLayout slot_layout(const std::vector<ExpertMatrices> &weights, int cap, int pin_layers,
+                           bool movable, bool staging, ggml_backend_buffer_type_t buft, size_t page) {
+    const int n_layers = int(weights.size()), total = int(weights.front().front()->ne[2]);
+    const bool use_pools = !movable && pin_layers >= 0 && cap > 0 && cap < total;
+    MetalSlotLayout layout;
+    auto &init_slots = layout.slots;
+    init_slots.assign(n_layers, cap);
+    std::fill_n(init_slots.begin(), std::max(pin_layers, 0), total);
+
+    std::array<size_t, 2> banks{};
+    size_t ordinal = 0;
+    int pool_slots = 0;
+    for (int i = 0; i < n_layers; ++i) {
+        const int slots = init_slots[i];
+        if (staging && slots < total) {
+            auto &bank = banks[ordinal++ % banks.size()];
+            bank = std::max(bank, BankLayout(buft, weights[i], total - slots).bytes);
+        }
+        if (!slots) continue;
+        if (use_pools && slots < total) {
+            // Shader slot indices and the shared pool scheduling group bound each matrix.
+            constexpr int max_pool_slots = 1024, group_layers = 4;
+            const bool compatible = !layout.pools.empty() && layout.pools.back().back() == i - 1 &&
+                layout.pools.back().front() / group_layers == i / group_layers &&
+                pool_slots + slots <= max_pool_slots &&
+                std::equal(weights[i].begin(), weights[i].end(), weights[i - 1].begin(),
+                           [](auto *w, auto *prev) { return w->type == prev->type && w->nb[2] == prev->nb[2]; });
+            if (!compatible) {
+                layout.pools.emplace_back();
+                pool_slots = 0;
+            }
+            layout.pools.back().push_back(i);
+            pool_slots += slots;
+        } else if (!movable && cap == total) {
+            for (auto *w : weights[i]) {
+                const size_t offset = reinterpret_cast<uintptr_t>(w->data) % page;
+                layout.bytes.resident += aligned_bytes(offset + ggml_nbytes(w), page);
+            }
+        } else {
+            layout.bytes.resident += aligned_bytes(BankLayout(buft, weights[i], slots, false).bytes, page);
+        }
+    }
+    for (const auto &group : layout.pools) {
+        int slots = 0;
+        for (int i : group) slots += init_slots[i];
+        for (auto *w : weights[group.front()])
+            layout.bytes.resident += aligned_bytes(size_t(slots) * w->nb[2], page);
+    }
+    for (auto bytes : banks) layout.bytes.staging += aligned_bytes(bytes, page);
+    return layout;
+}
+
+size_t metal_available(ggml_backend_t gpu, size_t page) {
+    size_t available = 0, total = 0;
+    ggml_backend_dev_memory(ggml_backend_get_device(gpu), &available, &total);
+    const size_t host_available = metal_host_reclaimable_bytes(page);
+    if (host_available != SIZE_MAX) {
+        ggml_log_callback log;
+        void *user;
+        ggml_log_get(&log, &user);
+        if (log) {
+            char line[224];
+            std::snprintf(line, sizeof(line),
+                          "Metal memory working_set=%zu device_available=%zu host_reclaimable=%zu (bytes)\n",
+                          total, available, host_available);
+            log(GGML_LOG_LEVEL_INFO, line, user);
+        }
+        available = std::min(available, host_available);
+    }
+    return available;
+}
+
 class MetalExperts final : public Experts {
     int hidden, inner, top, total, cap;
     int pin_layers, prefetch_budget, cpu_cap, cpu_threads;
     int workspace_rows = 0;
+    int base_cap = 0;
+    bool manual_slots = false, seed_decode_chunk = false;
+    size_t prefill_graph_bytes = size_t{640} << 20;
+    size_t decode_graph_bytes = size_t{640} << 20;
+    size_t startup_proven_limit = 0;
+    int warm_layer_cursor = 0;
+    bool pool_resize_failed = false;
+    ExpertBudget saved_budget{};
     ggml_backend_t saved_gpu = nullptr;
     ShardFiles shard_files;
     std::unique_ptr<void, decltype(&sm_storage_free)> storage{nullptr, sm_storage_free};
@@ -499,6 +655,8 @@ class MetalExperts final : public Experts {
         void *dst = nullptr;
         const int *rows = nullptr;
         size_t count = 0;
+        void *storage = nullptr;
+        uint64_t sequence = 0;
     };
     struct AsyncPleWarmCtx {
         const Weights *model = nullptr;
@@ -524,6 +682,7 @@ class MetalExperts final : public Experts {
             for (size_t j = 0; j < ctx.count; ++j)
                 std::memcpy(out + j * stride, base + size_t(rspan[j]) * stride, stride);
         }
+        sm_storage_signal_ple(ctx.storage, ctx.sequence);
     }
     static void run_async_ple_warm(void *opaque) {
         const auto &ctx = *static_cast<const AsyncPleWarmCtx *>(opaque);
@@ -542,14 +701,17 @@ class MetalExperts final : public Experts {
     volatile bool round_active = false;
     bool stopping = false;
 
-    // Ping-pong double-buffered GPU cold-expert prefill staging (zero CPU vec_dot fallback)
-    static constexpr int kDualMinChunkRows = 64;
+    // Multi-bank (2 or opportunistic 3-bank) GPU cold-expert prefill staging (zero CPU vec_dot fallback)
+    static constexpr int kDualMinChunkRows = metal_min_staged_rows;
+    static constexpr int kMaxStagingBanks = 3;
+    size_t staging_limit = SIZE_MAX;
     struct StageReq {
         int dyn_ord;
         uint64_t gen;
     };
     Arena staging_arena;
-    Buffer staging_buf[2];
+    Buffer staging_buf[kMaxStagingBanks];
+    int num_staging_banks = 2;
     std::vector<int> dual_dyn_layers;
     bool dual_allocated = false;
     bool dual_chunk_active = false;
@@ -561,8 +723,8 @@ class MetalExperts final : public Experts {
     std::deque<StageReq> stage_queue;
     bool stage_busy = false;
     bool stage_stopping = false;
-    int bank_ready_ord[2]{-1, -1};
-    uint64_t bank_ready_gen[2]{0, 0};
+    int bank_ready_ord[kMaxStagingBanks]{-1, -1, -1};
+    uint64_t bank_ready_gen[kMaxStagingBanks]{0, 0, 0};
     std::exception_ptr stage_failure;
 
     struct ColdSpanLoadCtx {
@@ -620,8 +782,9 @@ class MetalExperts final : public Experts {
             }
 
             lk.lock();
-            bank_ready_ord[req.dyn_ord & 1] = req.dyn_ord;
-            bank_ready_gen[req.dyn_ord & 1] = req.gen;
+            const int bank = req.dyn_ord % num_staging_banks;
+            bank_ready_ord[bank] = req.dyn_ord;
+            bank_ready_gen[bank] = req.gen;
             stage_busy = false;
             stage_done_cv.notify_all();
         }
@@ -809,7 +972,17 @@ class MetalExperts final : public Experts {
                     ++raw_misses;
             }
             ++votes[e];
-            if (j < credit_count) ++credit[e];
+            // Weight row 0 (verified anchor) strongly; avoid giving sticky LFU immunity to
+            // single-vote misses appearing only on unverified tail draft rows (r >= 2).
+            if (j < credit_count) {
+                if (j < top) credit[e] += 2;
+                else if (j < 2 * top || l.lookup[e] >= 0) ++credit[e];
+            }
+        }
+        for (int ti = 0; ti < n_touched; ++ti) {
+            const int e = touched[ti];
+            if (votes[e] >= 2 && credit[e] == 0 && first[e] < credit_count)
+                credit[e] = votes[e];
         }
         std::sort(touched, touched + n_touched);
 
@@ -1027,8 +1200,7 @@ class MetalExperts final : public Experts {
         const bool direct_mode = (dj.flags & 1) != 0;
         const bool two_stage = (dj.flags & 4) != 0;
         const bool gpu_stage1 = (dj.flags & 8) != 0;
-        const bool need_done = (l.index == 0 && direct_mode) ||
-                               (!direct_mode && !(rows <= 4 && cpu_cap == 0 && l.slots_count >= rows * top));
+        const bool need_done = !direct_mode && !(rows <= 4 && cpu_cap == 0 && l.slots_count >= rows * top);
         const int active_map_rows = direct_mode ? rows : live;
         const size_t tokens = size_t(rows) * hidden;
         const size_t assignments = size_t(rows) * top;
@@ -1048,7 +1220,7 @@ class MetalExperts final : public Experts {
                 const int id = ids[j];
                 if (id < 0 || id >= total)
                     throw std::runtime_error("Invalid Metal expert route");
-                stage1_hit[j] = (l.gpu_lookup[id] >= 0);
+                stage1_hit[j] = gpu_stage1 ? (dj.routed_out[j] >= 0) : (l.gpu_lookup[id] >= 0);
                 if (!stage1_hit[j])
                     ++raw_stage1_misses;
             }
@@ -1081,6 +1253,7 @@ class MetalExperts final : public Experts {
                         const int j = r * 8 + k;
                         if (stage1_hit[j]) continue;
                         const int slot = l.lookup[ids[j]];
+                        dj.routed_out[j] = slot;
                         if (slot >= 0)
                             pack_dedup_job(num_miss, miss_slots, miss_masks, slot, r, k);
                     }
@@ -1093,8 +1266,15 @@ class MetalExperts final : public Experts {
 
             Layer *deferred_pref = nullptr;
             if (!pref_in_flight && l.demand_transfers.empty()) {
-                if (dj.pred_mode)
-                    trigger_next_prefetch(l, pred_ids, live, 2);
+                bool launched = false;
+                if (dj.pred_mode) {
+                    if (Layer *nx = plan_next_prefetch(l, pred_ids, live, 2)) {
+                        prefetcher->submit(*nx);
+                        launched = true;
+                    }
+                }
+                if (!launched && l.index + 2 < int(layers.size()))
+                    warm_hot_layer_async(2, /*free_only=*/true, l.index + 2);
             } else {
                 if (!l.demand_transfers.empty()) {
                     DemandLoadCtx dctx{shard_files, l};
@@ -1107,8 +1287,6 @@ class MetalExperts final : public Experts {
                     deferred_pref = plan_next_prefetch(l, pred_ids, live, 2);
             }
 
-            if (l.index == 0)
-                wait_async_ple();
             sm_storage_signal_done(storage.get(), dj.seq);
             if (deferred_pref)
                 prefetcher->submit(*deferred_pref);
@@ -1119,8 +1297,7 @@ class MetalExperts final : public Experts {
             gpu_jobs += size_t(live) * top;
             if (dj.pred_mode)
                 trigger_next_prefetch(l, pred_ids, live, 2);
-            if (l.index == 0)
-                wait_async_ple();
+
             if (need_done)
                 sm_storage_signal_done(storage.get(), dj.seq);
             return;
@@ -1128,8 +1305,154 @@ class MetalExperts final : public Experts {
 
         const bool gpu_cold = (dj.flags & 32) != 0 && l.dyn_ord >= 0 && l.staging_gate != nullptr;
         if (gpu_cold) {
-            if (l.dyn_ord >= 1 && l.dyn_ord + 1 < int(dual_dyn_layers.size()))
-                enqueue_stage_load(l.dyn_ord + 1, dual_chunk_gen);
+            const int next_ord = l.dyn_ord + num_staging_banks - 1;
+            if (l.dyn_ord >= 1 && next_ord < int(dual_dyn_layers.size()))
+                enqueue_stage_load(next_ord, dual_chunk_gen);
+
+            const int bank = l.dyn_ord % num_staging_banks;
+            auto wait_bank_ready = [&]() {
+                std::unique_lock slk(stage_mtx);
+                stage_done_cv.wait(slk, [this, bank, ord = l.dyn_ord, gen = dual_chunk_gen] {
+                    return (bank_ready_ord[bank] == ord && bank_ready_gen[bank] == gen) ||
+                           stage_failure != nullptr;
+                });
+                if (stage_failure)
+                    std::rethrow_exception(stage_failure);
+            };
+
+            if (seed_decode_chunk && l.dynamic_cache && l.pool_ref && l.slots_count > 0 && rows >= kDualMinChunkRows) {
+                bool used_in_chunk[1024]{};
+                for (int r = 0; r < active_map_rows; ++r) {
+                    for (int k = 0; k < top; ++k) {
+                        const int id = ids[r * top + k];
+                        if (id < 0 || id >= total)
+                            throw std::runtime_error("Invalid Metal expert route");
+                        used_in_chunk[id] = true;
+                        if (r < live)
+                            ++l.prefill_hits[id];
+                    }
+                }
+                wait_bank_ready();
+
+                SlotPool &sp = *l.pool_ref;
+                struct ResCand { int slot; int expert; uint32_t hits; };
+                struct ColdCand { int expert; int cold_slot; uint32_t hits; };
+                ResCand res_cands[1024];
+                ColdCand cold_cands[1024];
+                int n_res = 0, n_cold = 0;
+                for (int s = 0; s < sp.slots_count && n_res < 1024; ++s) {
+                    if (sp.owners[s].layer == l.index) {
+                        const int e = sp.owners[s].expert;
+                        if (e >= 0 && e < total)
+                            res_cands[n_res++] = {s, e, l.prefill_hits[e]};
+                    }
+                }
+                for (int e = 0; e < total && n_cold < 1024; ++e) {
+                    if (l.lookup[e] < 0 && l.cold_rank[e] >= 0 && l.prefill_hits[e] > 0)
+                        cold_cands[n_cold++] = {e, l.cold_rank[e], l.prefill_hits[e]};
+                }
+                std::sort(res_cands, res_cands + n_res, [](const ResCand &a, const ResCand &b) {
+                    if (a.hits != b.hits) return a.hits < b.hits;
+                    return a.expert > b.expert;
+                });
+                std::sort(cold_cands, cold_cands + n_cold, [](const ColdCand &a, const ColdCand &b) {
+                    if (a.hits != b.hits) return a.hits > b.hits;
+                    return a.expert < b.expert;
+                });
+
+                struct SwapPair { int res_slot; int res_exp; int cold_exp; int cold_slot; };
+                SwapPair two_way[20];
+                SwapPair one_way[48];
+                int n_two = 0, n_one = 0;
+                const int max_pairs = std::min({n_res, n_cold, 64});
+                for (int k = 0; k < max_pairs; ++k) {
+                    if (cold_cands[k].hits <= res_cands[k].hits + 2)
+                        break;
+                    const int rs = res_cands[k].slot;
+                    const int re = res_cands[k].expert;
+                    const int ce = cold_cands[k].expert;
+                    const int cs = cold_cands[k].cold_slot;
+                    if (!used_in_chunk[re]) {
+                        if (n_one < 48)
+                            one_way[n_one++] = {rs, re, ce, cs};
+                    } else if (n_two < 20 && cold_cands[k].hits > res_cands[k].hits * 2 + 8) {
+                        two_way[n_two++] = {rs, re, ce, cs};
+                        sp.owners[rs] = {int16_t(l.index), int16_t(ce)};
+                        l.lookup[re] = -1;
+                        l.lookup[ce] = rs;
+                        l.cold_rank[re] = cs;
+                        l.cold_rank[ce] = -1;
+                    }
+                }
+                if (n_two > 0) {
+                    const SwapPair *sw_ptr = two_way;
+                    Layer *lp = &l;
+                    dispatch_apply(size_t(n_two) * 3,
+                                   dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(size_t task) {
+                        const SwapPair &sw = sw_ptr[task / 3];
+                        const int part = int(task % 3);
+                        Tensor *rt = (part == 0) ? lp->gate.resident : (part == 1) ? lp->up.resident : lp->down.resident;
+                        Tensor *st = (part == 0) ? lp->staging_gate  : (part == 1) ? lp->staging_up  : lp->staging_down;
+                        const size_t stride = rt->nb[2];
+                        char *rp = static_cast<char *>(rt->data) + size_t(sw.res_slot) * stride;
+                        char *sp_data = static_cast<char *>(st->data) + size_t(sw.cold_slot) * stride;
+                        alignas(64) char tmp[4096];
+                        for (size_t off = 0; off < stride; off += sizeof(tmp)) {
+                            const size_t n = std::min(sizeof(tmp), stride - off);
+                            std::memcpy(tmp, rp + off, n);
+                            std::memcpy(rp + off, sp_data + off, n);
+                            std::memcpy(sp_data + off, tmp, n);
+                        }
+                    });
+                }
+
+                int *cold_routed_out = dj.routed_out + size_t(rows) * top;
+                for (int r = 0; r < rows; ++r) {
+                    if (r >= active_map_rows) {
+                        for (int k = 0; k < top; ++k) {
+                            dj.routed_out[r * top + k] = -1;
+                            cold_routed_out[r * top + k] = -1;
+                        }
+                        continue;
+                    }
+                    for (int k = 0; k < top; ++k) {
+                        const int j = r * top + k;
+                        const int id = ids[j];
+                        const int slot = l.slots_count ? l.lookup[id] : -1;
+                        dj.routed_out[j] = slot;
+                        cold_routed_out[j] = (slot >= 0 || r >= live) ? -1 : l.cold_rank[id];
+                    }
+                }
+                cpu_flag[0] = 0;
+                gpu_jobs += size_t(live) * top;
+                sm_storage_signal_ready(storage.get(), dj.seq);
+
+                // Overlap 1-way memcpy of unused resident slots behind GPU resident mul_mat_id execution!
+                if (n_one > 0) {
+                    const SwapPair *ow_ptr = one_way;
+                    Layer *lp = &l;
+                    dispatch_apply(size_t(n_one) * 3,
+                                   dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(size_t task) {
+                        const SwapPair &sw = ow_ptr[task / 3];
+                        const int part = int(task % 3);
+                        Tensor *rt = (part == 0) ? lp->gate.resident : (part == 1) ? lp->up.resident : lp->down.resident;
+                        Tensor *st = (part == 0) ? lp->staging_gate  : (part == 1) ? lp->staging_up  : lp->staging_down;
+                        const size_t stride = rt->nb[2];
+                        char *rp = static_cast<char *>(rt->data) + size_t(sw.res_slot) * stride;
+                        const char *sp_data = static_cast<const char *>(st->data) + size_t(sw.cold_slot) * stride;
+                        std::memcpy(rp, sp_data, stride);
+                    });
+                    for (int k = 0; k < n_one; ++k) {
+                        const auto &sw = one_way[k];
+                        sp.owners[sw.res_slot] = {int16_t(l.index), int16_t(sw.cold_exp)};
+                        l.lookup[sw.res_exp] = -1;
+                        l.lookup[sw.cold_exp] = sw.res_slot;
+                    }
+                }
+
+                sm_storage_signal_done(storage.get(), dj.seq);
+                return;
+            }
 
             int *cold_routed_out = dj.routed_out + size_t(rows) * top;
             for (int r = 0; r < rows; ++r) {
@@ -1145,6 +1468,8 @@ class MetalExperts final : public Experts {
                     const int id = ids[j];
                     if (id < 0 || id >= total)
                         throw std::runtime_error("Invalid Metal expert route");
+                    if (l.dynamic_cache && r < live && rows >= kDualMinChunkRows)
+                        ++l.prefill_hits[id];
                     const int slot = l.slots_count ? l.lookup[id] : -1;
                     dj.routed_out[j] = slot;
                     cold_routed_out[j] = (slot >= 0 || r >= live) ? -1 : l.cold_rank[id];
@@ -1152,20 +1477,9 @@ class MetalExperts final : public Experts {
             }
             cpu_flag[0] = 0;
             gpu_jobs += size_t(live) * top;
-            if (l.index == 0)
-                wait_async_ple();
-            sm_storage_signal_ready(storage.get(), dj.seq);
 
-            const int bank = l.dyn_ord & 1;
-            {
-                std::unique_lock slk(stage_mtx);
-                stage_done_cv.wait(slk, [this, bank, ord = l.dyn_ord, gen = dual_chunk_gen] {
-                    return (bank_ready_ord[bank] == ord && bank_ready_gen[bank] == gen) ||
-                           stage_failure != nullptr;
-                });
-                if (stage_failure)
-                    std::rethrow_exception(stage_failure);
-            }
+            sm_storage_signal_ready(storage.get(), dj.seq);
+            wait_bank_ready();
             sm_storage_signal_done(storage.get(), dj.seq);
             return;
         }
@@ -1196,6 +1510,8 @@ class MetalExperts final : public Experts {
                 const int id = ids[j];
                 if (id < 0 || id >= total)
                     throw std::runtime_error("Invalid Metal expert route");
+                if (seed_decode_chunk && l.dynamic_cache && r < live && rows >= kDualMinChunkRows)
+                    ++l.prefill_hits[id];
                 const int slot = l.slots_count ? l.lookup[id] : -1;
                 dj.routed_out[j] = slot;
                 if (slot < 0 && r < live) {
@@ -1227,22 +1543,19 @@ class MetalExperts final : public Experts {
 
         if (cold_jobs.empty()) {
             cpu_flag[0] = 0;
-            if (l.index == 0 && !need_done)
-                wait_async_ple();
+
             sm_storage_signal_ready(storage.get(), dj.seq);
             if (dj.pred_mode)
                 trigger_next_prefetch(l, pred_ids, live, 2);
             if (need_done) {
-                if (l.index == 0)
-                    wait_async_ple();
+
                 sm_storage_signal_done(storage.get(), dj.seq);
             }
             return;
         }
 
         // Let GPU start resident sm_gate_up + sm_down_exps immediately!
-        if (l.index == 0 && !need_done)
-            wait_async_ple();
+
         sm_storage_signal_ready(storage.get(), dj.seq);
 
         // Start async NVMe prefetch for layer i + 1 before running CPU outlier compute!
@@ -1314,8 +1627,7 @@ class MetalExperts final : public Experts {
                 dst[col] += src[col];
         }
         cpu_flag[0] = 1;
-        if (l.index == 0)
-            wait_async_ple();
+
         sm_storage_signal_done(storage.get(), dj.seq);
     }
 
@@ -1334,6 +1646,7 @@ class MetalExperts final : public Experts {
                 } catch (...) {
                     if (!failure) failure = std::current_exception();
                     wait_async_ple();
+                    sm_storage_disarm_ple(storage.get());
                     sm_storage_signal_ready(storage.get(), dj.seq);
                     sm_storage_signal_done(storage.get(), dj.seq);
                 }
@@ -1343,78 +1656,137 @@ class MetalExperts final : public Experts {
     }
 
   public:
+    ExpertWorkspace measure_layout(const std::vector<ExpertMatrices> &weights, const MetalSlotLayout &layout,
+                                   bool movable, bool staging, const MeasureExpertGraphs &measure) {
+        auto buft = ggml_backend_get_default_buffer_type(saved_gpu);
+        Buffer marker(ggml_backend_buft_alloc_buffer(buft, 0));
+        if (!marker) throw std::bad_alloc();
+        ggml_backend_buffer_set_usage(marker.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        auto descriptors = arena(weights.size() * 6 * ggml_tensor_overhead());
+        // The scheduler inspects placement and strides only. Never execute these tensors.
+        auto descriptor = [&](Tensor *weight, int count) -> Tensor * {
+            if (!count) return nullptr;
+            auto *t = ggml_new_tensor_3d(descriptors.get(), weight->type, weight->ne[0], weight->ne[1], count);
+            t->buffer = marker.get();
+            t->data = weight->data;
+            return t;
+        };
+        auto pooled = layout.slots;
+        for (const auto &group : layout.pools) {
+            int size = 0;
+            for (int i : group) size += layout.slots[i];
+            for (int i : group) pooled[i] = size;
+        }
+        dual_chunk_active = staging;
+        for (size_t i = 0; i < weights.size(); ++i) {
+            auto &l = *layers.emplace_back(std::make_unique<Layer>());
+            l.index = int(i);
+            l.slots_count = layout.slots[i];
+            l.dynamic_cache = !movable && l.slots_count > 0 && l.slots_count < total;
+            l.supports_zero_spill = weights[i][0]->type == weights[i][1]->type &&
+                zero_spill_type(weights[i][0]->type) && zero_spill_type(weights[i][2]->type) &&
+                hidden % 256 == 0 && inner % 256 == 0;
+            l.job = {&l, storage.get(), l.index, INT_MAX};
+            l.gate.resident = descriptor(weights[i][0], pooled[i]);
+            l.up.resident = descriptor(weights[i][1], pooled[i]);
+            l.down.resident = descriptor(weights[i][2], pooled[i]);
+            if (staging && l.slots_count < total) {
+                const int cold = BankLayout(buft, weights[i], total - l.slots_count).slots;
+                l.dyn_ord = l.index;
+                l.staging_gate = descriptor(weights[i][0], cold);
+                l.staging_up = descriptor(weights[i][1], cold);
+                l.staging_down = descriptor(weights[i][2], cold);
+            }
+        }
+        auto graphs = measure(*this);
+        layers.clear();
+        dual_chunk_active = false;
+        return graphs;
+    }
+
     MetalExperts(const Weights &m, ggml_backend_t gpu, int slots, int threads, int max_rows,
-                 bool movable, int pin, int prefetch, int cpu_max)
+                 bool movable, int prefetch, int cpu_max, bool staging, const MeasureExpertGraphs &measure,
+                 const ExpertBudget &budget)
         : hidden(m.dimensions.hidden),
           inner(int(m.get(m.layer_name(0, m.architecture.routed->gate))->ne[1])),
           top(m.dimensions.used), total(m.dimensions.experts), cap(slots),
-          pin_layers(pin), prefetch_budget(prefetch), cpu_cap(cpu_max),
+          pin_layers(!movable && slots != 0 ? 0 : -1), prefetch_budget(prefetch), cpu_cap(cpu_max),
           cpu_threads(std::max(1, threads)), saved_gpu(gpu),
           pool(std::max(12, threads), threads >= 4 ? 65536 : 0) {
         const int n_layers = m.dimensions.target_blocks();
-        if (cap < 0 || cap > total || pin_layers > n_layers)
+        manual_slots = slots >= 0;
+        saved_budget = budget;
+        if (cap < -1 || cap > total)
             throw std::invalid_argument("Invalid Metal resident expert configuration");
 
         const auto &names = *m.architecture.routed;
-        const bool use_pools = !movable && pin_layers >= 0 && cap > 0 && cap < total;
-
-        std::vector<size_t> slot_bytes(n_layers, 0);
-        std::vector<int> init_slots(n_layers, 0);
-        std::vector<int> dyn_layers;
-        for (int i = 0; i < n_layers; ++i) {
-            slot_bytes[i] = m.get(m.layer_name(i, names.gate))->nb[2] +
-                            m.get(m.layer_name(i, names.up))->nb[2] +
-                            m.get(m.layer_name(i, names.down))->nb[2];
-            init_slots[i] = (pin_layers >= 0 && i < pin_layers) ? total : cap;
-            if (pin_layers >= 0 && init_slots[i] > 0 && init_slots[i] < total)
-                dyn_layers.push_back(i);
+        std::vector<ExpertMatrices> weights;
+        for (int i = 0; i < n_layers; ++i)
+            weights.push_back({m.get(m.layer_name(i, names.gate)), m.get(m.layer_name(i, names.up)),
+                               m.get(m.layer_name(i, names.down))});
+        auto buft = ggml_backend_get_default_buffer_type(gpu);
+        const size_t page = getpagesize();
+        if (cap < 0) {
+            for (const auto &w : weights) {
+                x_stride = std::max(x_stride, ggml_row_size(ggml_get_type_traits_cpu(w[0]->type)->vec_dot_type, hidden));
+                mid_stride = std::max(mid_stride, ggml_row_size(ggml_get_type_traits_cpu(w[2]->type)->vec_dot_type, inner));
+            }
+            reserve_rows(max_rows);
+            auto select = [&](int n, int pin, bool stage) {
+                return slot_layout(weights, n, pin, movable, stage, buft, page);
+            };
+            size_t free_now, device_total;
+            ggml_backend_dev_memory(ggml_backend_get_device(gpu), &free_now, &device_total);
+            const size_t committed = budget.committed(free_now);
+            const size_t remaining = budget.limit - std::min(budget.limit, committed);
+            const size_t available = budget.user_specified ? remaining : std::min(remaining, metal_available(gpu, page));
+            startup_proven_limit = budget.user_specified ? budget.limit : std::min(budget.limit, add_bytes(committed, available));
+            if (!movable && n_layers > 1) pin_layers = 1;
+            auto cost = [&](int n) { return select(n, pin_layers, staging).bytes; };
+            cap = largest_expert_capacity(total, available, {}, cost);
+            // Start with the weight-only ceiling. Re-measure the graph at the chosen
+            // geometry before committing memory (pooled matrix shapes affect GGML scratch).
+            for (;;) {
+                if (cap <= 0 && pin_layers == 1) {
+                    pin_layers = 0;
+                    cap = largest_expert_capacity(total - 1, available, {}, cost);
+                    continue;
+                }
+                if (cap < 0) {
+                    if (!staging) throw std::runtime_error("Insufficient memory for the Metal inference workspace");
+                    cap = 0;
+                    staging = false;
+                }
+                auto candidate = select(cap, pin_layers, staging);
+                auto graphs = measure_layout(weights, candidate, movable, staging, measure);
+                if (expert_allocation_fits(available, graphs, candidate.bytes)) {
+                    if (graphs.prefill) prefill_graph_bytes = graphs.prefill;
+                    if (graphs.decode) decode_graph_bytes = graphs.decode;
+                    staging_limit = candidate.bytes.staging;
+                    log_expert_budget("Metal", cap, available, candidate.bytes, graphs);
+                    break;
+                }
+                // Only state and context growth are invariant across layouts. A different
+                // cold bank or pool shape can change the graph allocator's workspace.
+                graphs.short_prefill = graphs.prefill = graphs.decode = 0;
+                cap = largest_expert_capacity(cap - 1, available, graphs, cost);
+            }
         }
-
-        if (use_pools && dyn_layers.size() >= 24 && cap >= 64 && cap <= total - 12) {
-            size_t budget_bytes = 0;
-            for (int li : dyn_layers)
-                budget_bytes += size_t(cap) * slot_bytes[li];
-            // Boost initial lexical layers (1..3) and final deep layers; fund from ultra-sparse early-mid layers (4..11).
-            for (int li : dyn_layers) {
-                if (li >= 4 && li < 12)
-                    init_slots[li] = std::max(32, cap - 18);
-            }
-            size_t used_bytes = 0;
-            for (int li : dyn_layers)
-                used_bytes += size_t(init_slots[li]) * slot_bytes[li];
-            for (int pass_e = 0; pass_e < 6; ++pass_e) {
-                for (int li : dyn_layers) {
-                    if (li >= 4) break;
-                    if (init_slots[li] < total && used_bytes + slot_bytes[li] <= budget_bytes) {
-                        ++init_slots[li];
-                        used_bytes += slot_bytes[li];
-                    }
-                }
-            }
-            const size_t n_dyn = dyn_layers.size();
-            const size_t q_deep = (6 * n_dyn) / 10;
-            const size_t q_tail = n_dyn >= 4 ? n_dyn - 4 : q_deep;
-            for (int pass_t = 0; pass_t < 8; ++pass_t) {
-                for (size_t k = q_tail; k < n_dyn; ++k) {
-                    const int li = dyn_layers[k];
-                    if (init_slots[li] < total && used_bytes + slot_bytes[li] <= budget_bytes) {
-                        ++init_slots[li];
-                        used_bytes += slot_bytes[li];
-                    }
-                }
-            }
-            bool added = true;
-            while (added) {
-                added = false;
-                for (size_t k = q_deep; k < n_dyn; ++k) {
-                    const int li = dyn_layers[k];
-                    if (init_slots[li] < total && used_bytes + slot_bytes[li] <= budget_bytes) {
-                        ++init_slots[li];
-                        used_bytes += slot_bytes[li];
-                        added = true;
-                    }
-                }
-            }
+        base_cap = cap;
+        if (cap == 0 || cap == total) pin_layers = -1;
+        const auto layout = slot_layout(weights, cap, pin_layers, movable, staging, buft, page);
+        const bool use_pools = !layout.pools.empty();
+        const auto &init_slots = layout.slots;
+        ggml_log_callback logger;
+        void *user;
+        ggml_log_get(&logger, &user);
+        if (logger) {
+            char line[192];
+            std::snprintf(line, sizeof(line), "Metal resident routed experts: %d/%d slots per layer "
+                          "(%s, pin=%d, prefetch=%d, cpu_cap=%d)\n", cap, total,
+                          use_pools ? "dynamic pooled LFU+prefetch" : (movable ? "mutable" : "GGUF mapped"),
+                          std::max(0, pin_layers), prefetch, cpu_cap);
+            logger(GGML_LOG_LEVEL_INFO, line, user);
         }
 
         for (int i = 0; i < n_layers; ++i) {
@@ -1468,6 +1840,7 @@ class MetalExperts final : public Experts {
             }
 
             if (l.dynamic_cache) {
+                l.prefill_hits.assign(total, 0);
                 l.frequency.assign(total, 0);
                 l.last_use.assign(total, 0);
                 l.last_routed.assign(total, 0);
@@ -1480,33 +1853,12 @@ class MetalExperts final : public Experts {
             mid_stride = std::max(mid_stride, ggml_row_size(l.down.traits->vec_dot_type, inner));
         }
 
-        if (use_pools && !dyn_layers.empty()) {
-            static constexpr int max_pool_slots = 1024;
-            size_t idx = 0;
-            while (idx < dyn_layers.size()) {
+        if (use_pools) {
+            for (const auto &members : layout.pools) {
                 auto &sp = *slot_pools.emplace_back(std::make_unique<SlotPool>());
-                const int first_li = dyn_layers[idx];
-                const int group_id = first_li / 4;
-                const auto &l0 = *layers[first_li];
-                while (idx < dyn_layers.size()) {
-                    const int li = dyn_layers[idx];
-                    if (!sp.member_layers.empty() &&
-                        (li != sp.member_layers.back() + 1 || (li / 4) != group_id))
-                        break;
-                    const auto &cand = *layers[li];
-                    if (!sp.member_layers.empty() && sp.slots_count + cand.slots_count > max_pool_slots)
-                        break;
-                    if (cand.gate.weight->type != l0.gate.weight->type ||
-                        cand.up.weight->type != l0.up.weight->type ||
-                        cand.down.weight->type != l0.down.weight->type ||
-                        cand.gate.weight->nb[2] != l0.gate.weight->nb[2] ||
-                        cand.up.weight->nb[2] != l0.up.weight->nb[2] ||
-                        cand.down.weight->nb[2] != l0.down.weight->nb[2])
-                        break;
-                    sp.member_layers.push_back(li);
-                    sp.slots_count += cand.slots_count;
-                    ++idx;
-                }
+                sp.member_layers = members;
+                for (int li : members) sp.slots_count += init_slots[li];
+                const auto &l0 = *layers[members.front()];
                 sp.max_slots = sp.slots_count;
                 auto alloc_pool_mat = [&](Arena &ar, Buffer &buf, Tensor *&res, const Tensor *w) {
                     ar = arena(4 * ggml_tensor_overhead());
@@ -1623,7 +1975,8 @@ class MetalExperts final : public Experts {
 
     void begin_prefill(int total_new_rows) override {
         end_prefill();
-        if (total_new_rows < kDualMinChunkRows || !saved_gpu)
+        for (auto &l : layers) std::fill(l->prefill_hits.begin(), l->prefill_hits.end(), 0);
+        if (total_new_rows < kDualMinChunkRows || !saved_gpu || !staging_limit)
             return;
         for (auto &l : layers)
             l->finish_prefetch_gpu_map();
@@ -1644,7 +1997,7 @@ class MetalExperts final : public Experts {
                     l.cold_rank[e] = rank;
                     if (!l.cold_spans.empty() &&
                         e == l.cold_spans.back().first_expert + l.cold_spans.back().count &&
-                        l.cold_spans.back().count < 8) {
+                        l.cold_spans.back().count < 12) {
                         ++l.cold_spans.back().count;
                     } else {
                         l.cold_spans.push_back({e, rank, 1});
@@ -1662,34 +2015,58 @@ class MetalExperts final : public Experts {
             return;
 
         auto *buft = ggml_backend_dev_buffer_type(ggml_backend_get_device(saved_gpu));
-        const size_t align = std::max<size_t>(256, ggml_backend_buft_get_alignment(buft));
-        auto align_up = [align](size_t v) { return (v + align - 1) & ~(align - 1); };
-
         staging_arena = arena(dual_dyn_layers.size() * 4 * ggml_tensor_overhead());
-        size_t bank_bytes[2]{0, 0};
-        struct Offsets { size_t g, u, d; };
-        std::vector<Offsets> offs(dual_dyn_layers.size());
+        size_t bank2_bytes[2]{};
+        size_t bank3_bytes[3]{};
+        std::vector<std::array<size_t, 3>> offs;
         for (size_t k = 0; k < dual_dyn_layers.size(); ++k) {
             auto &l = *layers[dual_dyn_layers[k]];
-            const int padded_slots = std::min(total, ((l.staging_slots + 31) / 32) * 32);
-            l.staging_gate = ggml_new_tensor_3d(staging_arena.get(), l.gate.weight->type,
-                                                l.gate.weight->ne[0], l.gate.weight->ne[1], padded_slots);
-            l.staging_up   = ggml_new_tensor_3d(staging_arena.get(), l.up.weight->type,
-                                                l.up.weight->ne[0], l.up.weight->ne[1], padded_slots);
-            l.staging_down = ggml_new_tensor_3d(staging_arena.get(), l.down.weight->type,
-                                                l.down.weight->ne[0], l.down.weight->ne[1], padded_slots);
-            const size_t og = 0;
-            const size_t ou = align_up(og + ggml_backend_buft_get_alloc_size(buft, l.staging_gate));
-            const size_t od = align_up(ou + ggml_backend_buft_get_alloc_size(buft, l.staging_up));
-            const size_t end = align_up(od + ggml_backend_buft_get_alloc_size(buft, l.staging_down));
-            offs[k] = {og, ou, od};
-            bank_bytes[k & 1] = std::max(bank_bytes[k & 1], end);
+            const ExpertMatrices weights{l.gate.weight, l.up.weight, l.down.weight};
+            BankLayout bank(buft, weights, l.staging_slots);
+            offs.push_back(bank.offsets);
+            auto tensor = [&](Tensor *w) {
+                return ggml_new_tensor_3d(staging_arena.get(), w->type, w->ne[0], w->ne[1], bank.slots);
+            };
+            l.staging_gate = tensor(weights[0]);
+            l.staging_up = tensor(weights[1]);
+            l.staging_down = tensor(weights[2]);
+            bank2_bytes[k % 2] = std::max(bank2_bytes[k % 2], bank.bytes);
+            bank3_bytes[k % 3] = std::max(bank3_bytes[k % 3], bank.bytes);
+        }
+        const size_t page = getpagesize();
+        const size_t total2 = aligned_bytes(bank2_bytes[0], page) + aligned_bytes(bank2_bytes[1], page);
+        // Borrowing between layers can change the cold set on a later append.
+        if (total2 > staging_limit) {
+            end_prefill();
+            return;
         }
 
-        for (int b = 0; b < 2; ++b) {
-            if (!bank_bytes[b]) continue;
-            staging_buf[b].reset(ggml_backend_buft_alloc_buffer(buft, bank_bytes[b]));
+        num_staging_banks = 2;
+        if (dual_dyn_layers.size() >= 3) {
+            size_t free_now = 0, device_total = 0;
+            ggml_backend_dev_memory(ggml_backend_get_device(saved_gpu), &free_now, &device_total);
+            const size_t committed_now = saved_budget.committed(free_now);
+            const size_t eff_limit = startup_proven_limit ? std::max(startup_proven_limit, saved_budget.limit > (size_t{768} << 20) ? (saved_budget.limit - (size_t{512} << 20)) : 0) : saved_budget.limit;
+            const size_t cap_limit = saved_budget.user_specified ? saved_budget.limit : std::min(saved_budget.limit, eff_limit);
+            const size_t budget_rem = cap_limit > committed_now ? (cap_limit - committed_now) : 0;
+            const size_t total3 = aligned_bytes(bank3_bytes[0], page) + aligned_bytes(bank3_bytes[1], page) +
+                                  aligned_bytes(bank3_bytes[2], page);
+            if (add_bytes(add_bytes(total3, prefill_graph_bytes), size_t{192} << 20) <= budget_rem)
+                num_staging_banks = 3;
+        }
+
+        const size_t *chosen_bytes = (num_staging_banks == 3) ? bank3_bytes : bank2_bytes;
+        for (int b = 0; b < num_staging_banks; ++b) {
+            if (!chosen_bytes[b]) continue;
+            staging_buf[b].reset(ggml_backend_buft_alloc_buffer(buft, chosen_bytes[b]));
             if (!staging_buf[b]) {
+                if (num_staging_banks == 3) {
+                    for (int rb = 0; rb < 3; ++rb) staging_buf[rb].reset();
+                    num_staging_banks = 2;
+                    chosen_bytes = bank2_bytes;
+                    b = -1;
+                    continue;
+                }
                 end_prefill();
                 return;
             }
@@ -1698,11 +2075,11 @@ class MetalExperts final : public Experts {
 
         for (size_t k = 0; k < dual_dyn_layers.size(); ++k) {
             auto &l = *layers[dual_dyn_layers[k]];
-            const int b = int(k & 1);
+            const int b = int(k % size_t(num_staging_banks));
             char *base = static_cast<char *>(ggml_backend_buffer_get_base(staging_buf[b].get()));
-            if (ggml_backend_tensor_alloc(staging_buf[b].get(), l.staging_gate, base + offs[k].g) != GGML_STATUS_SUCCESS ||
-                ggml_backend_tensor_alloc(staging_buf[b].get(), l.staging_up,   base + offs[k].u) != GGML_STATUS_SUCCESS ||
-                ggml_backend_tensor_alloc(staging_buf[b].get(), l.staging_down, base + offs[k].d) != GGML_STATUS_SUCCESS) {
+            if (ggml_backend_tensor_alloc(staging_buf[b].get(), l.staging_gate, base + offs[k][0]) != GGML_STATUS_SUCCESS ||
+                ggml_backend_tensor_alloc(staging_buf[b].get(), l.staging_up,   base + offs[k][1]) != GGML_STATUS_SUCCESS ||
+                ggml_backend_tensor_alloc(staging_buf[b].get(), l.staging_down, base + offs[k][2]) != GGML_STATUS_SUCCESS) {
                 end_prefill();
                 return;
             }
@@ -1710,12 +2087,14 @@ class MetalExperts final : public Experts {
         dual_allocated = true;
     }
 
-    void begin_prefill_chunk(int chunk_rows, bool) override {
+    void begin_prefill_chunk(int chunk_rows, bool seed_decode_cache) override {
+        seed_decode_chunk = seed_decode_cache;
         wait_stage_idle();
         {
             std::lock_guard slk(stage_mtx);
             stage_failure = {};
-            bank_ready_ord[0] = bank_ready_ord[1] = -1;
+            for (int b = 0; b < kMaxStagingBanks; ++b)
+                bank_ready_ord[b] = -1;
         }
         if (!dual_allocated || chunk_rows < kDualMinChunkRows) {
             dual_chunk_active = false;
@@ -1723,57 +2102,334 @@ class MetalExperts final : public Experts {
         }
         dual_chunk_active = true;
         ++dual_chunk_gen;
-        enqueue_stage_load(0, dual_chunk_gen);
-        if (dual_dyn_layers.size() > 1)
-            enqueue_stage_load(1, dual_chunk_gen);
+        for (int b = 0; b < num_staging_banks && b < int(dual_dyn_layers.size()); ++b)
+            enqueue_stage_load(b, dual_chunk_gen);
     }
 
     void end_prefill() override {
+        seed_decode_chunk = false;
         wait_stage_idle();
         dual_chunk_active = false;
         dual_allocated = false;
+        warm_layer_cursor = 0;
         for (auto &l : layers) {
             l->dyn_ord = -1;
             l->staging_slots = 0;
             l->staging_gate = l->staging_up = l->staging_down = nullptr;
+            // Transfer observed prompt expert heat to already-resident slots (zero I/O!)
+            // so hot document experts are protected from eviction while untouched cold slots
+            // (prefill_hits == 0, freq == 0, last_use == 0) remain first-choice victims.
+            if (l->dynamic_cache) {
+                if (!l->prefill_hits.empty()) {
+                    const int use_epoch = std::max(1, l->epoch);
+                    for (int e = 0; e < total; ++e) {
+                        if (l->lookup[e] >= 0 && l->prefill_hits[e] > 0) {
+                            const int heat = int(std::min<uint32_t>(12, (l->prefill_hits[e] + 3) / 4));
+                            l->frequency[e] = std::max(l->frequency[e], heat);
+                            l->last_use[e] = std::max(l->last_use[e], use_epoch);
+                        }
+                    }
+                }
+                l->sync_gpu_lookup();
+            }
         }
-        staging_buf[0].reset();
-        staging_buf[1].reset();
+        pool.run(kMaxStagingBanks, [](void *opaque, size_t b) {
+            static_cast<MetalExperts *>(opaque)->staging_buf[b].reset();
+        }, this);
+        num_staging_banks = 2;
         staging_arena.reset();
     }
 
+    void parallel_copy_bytes(void *dst, const void *src, size_t bytes) {
+        if (!bytes) return;
+        constexpr size_t min_chunk = size_t{256} << 10;
+        const size_t n_tasks = std::min<size_t>(12, (bytes + min_chunk - 1) / min_chunk);
+        if (n_tasks <= 1) {
+            std::memcpy(dst, src, bytes);
+            return;
+        }
+        struct CopySliceCtx {
+            char *d;
+            const char *s;
+            size_t total;
+            size_t parts;
+        } cctx{static_cast<char *>(dst), static_cast<const char *>(src), bytes, n_tasks};
+        pool.run(n_tasks, [](void *opaque, size_t idx) {
+            const auto &c = *static_cast<const CopySliceCtx *>(opaque);
+            const size_t page_sz = 16384;
+            size_t b = (c.total * idx / c.parts) & ~(page_sz - 1);
+            size_t e = (idx + 1 == c.parts) ? c.total : ((c.total * (idx + 1) / c.parts) & ~(page_sz - 1));
+            if (idx == 0) b = 0;
+            if (e > b) std::memcpy(c.d + b, c.s + b, e - b);
+        }, &cctx);
+    }
+
+    void resize_pool_matrix(Arena &ar, Buffer &buf, Tensor *&res, const Tensor *w, int new_s, int copy_s) {
+        const size_t bytes = size_t(copy_s) * w->nb[2];
+        auto next_arena = arena(4 * ggml_tensor_overhead());
+        auto *next = ggml_new_tensor_3d(next_arena.get(), w->type, w->ne[0], w->ne[1], new_s);
+
+        // Allocate the new ~75-110 MiB pool matrix directly while the old buffer is live,
+        // and fault/copy pages across 12 CPU threads in parallel.
+        Buffer direct_buf(ggml_backend_alloc_ctx_tensors(next_arena.get(), saved_gpu));
+        if (direct_buf) {
+            ggml_backend_buffer_set_usage(direct_buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+            parallel_copy_bytes(next->data, res->data, bytes);
+            buf = std::move(direct_buf);
+            ar = std::move(next_arena);
+            res = next;
+            return;
+        }
+
+        // Tight-memory fallback: stage through anonymous mmap if direct allocation could not coexist.
+        auto unmap = [bytes](void *p) { munmap(p, bytes); };
+        std::unique_ptr<void, decltype(unmap)> copy(nullptr, unmap);
+        if (bytes) {
+            void *ptr = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+            if (ptr == MAP_FAILED) throw std::bad_alloc();
+            copy.reset(ptr);
+            std::memcpy(ptr, res->data, bytes);
+        }
+        buf.reset();
+        buf.reset(ggml_backend_alloc_ctx_tensors(next_arena.get(), saved_gpu));
+        if (!buf) throw std::runtime_error("Cannot resize Metal expert pool");
+        ggml_backend_buffer_set_usage(buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        if (bytes) std::memcpy(next->data, copy.get(), bytes);
+        ar = std::move(next_arena);
+        res = next;
+    }
+
+    bool expand_for_decode(size_t extra_state_bytes = 0) override {
+        if (manual_slots || slot_pools.empty() || !saved_gpu || cap <= 0 || cap >= total)
+            return false;
+        for (auto &l : layers)
+            l->finish_prefetch_gpu_map();
+
+        size_t cur_pool_bytes = 0;
+        size_t per_slot_all_pools = 0;
+        size_t max_cap = size_t(total);
+        for (const auto &sp_ptr : slot_pools) {
+            const auto &sp = *sp_ptr;
+            if (sp.gate_buf) cur_pool_bytes += ggml_backend_buffer_get_size(sp.gate_buf.get());
+            if (sp.up_buf)   cur_pool_bytes += ggml_backend_buffer_get_size(sp.up_buf.get());
+            if (sp.down_buf) cur_pool_bytes += ggml_backend_buffer_get_size(sp.down_buf.get());
+            const auto &l0 = *layers[sp.member_layers.front()];
+            const size_t sb = l0.gate.weight->nb[2] + l0.up.weight->nb[2] + l0.down.weight->nb[2];
+            per_slot_all_pools += sp.member_layers.size() * sb;
+            max_cap = std::min(max_cap, size_t{1024} / sp.member_layers.size());
+        }
+        if (!per_slot_all_pools) return false;
+
+        ggml_backend_synchronize(saved_gpu);
+        const size_t page = getpagesize();
+        size_t free_now = 0, device_total = 0;
+        ggml_backend_dev_memory(ggml_backend_get_device(saved_gpu), &free_now, &device_total);
+        const size_t committed_total = saved_budget.committed(free_now);
+        const size_t committed_non_pool = committed_total > cur_pool_bytes ? (committed_total - cur_pool_bytes) : 0;
+        const size_t limit_rem = saved_budget.limit > committed_non_pool ? (saved_budget.limit - committed_non_pool) : 0;
+
+        size_t avail = limit_rem;
+        if (!saved_budget.user_specified) {
+            // XNU reaps freed Prefill/staging IOGPU pages asynchronously, so querying vm.free_count
+            // immediately after end_prefill() transiently under-counts the ~1.25 GiB just released.
+            // Keep extra host daemon headroom on <=18 GiB unified-memory machines to avoid swap growth.
+            size_t decode_ceiling = saved_budget.limit;
+            if (startup_proven_limit) {
+                if (saved_budget.physical <= (size_t{18} << 30)) {
+                    constexpr size_t small_mac_cushion = size_t{256} << 20;
+                    decode_ceiling = startup_proven_limit > small_mac_cushion
+                                         ? (startup_proven_limit - small_mac_cushion)
+                                         : startup_proven_limit;
+                } else {
+                    decode_ceiling = std::min(saved_budget.limit, add_bytes(startup_proven_limit, size_t{256} << 20));
+                }
+            }
+            const size_t proven_rem = decode_ceiling > committed_non_pool ? (decode_ceiling - committed_non_pool) : 0;
+            const size_t live_host_rem = add_bytes(metal_available(saved_gpu, page), cur_pool_bytes);
+            avail = std::min(limit_rem, std::max(proven_rem, live_host_rem));
+        }
+
+        // Reserve decode plans + future KV growth + 128 MiB allocator alignment cushion
+        const size_t reserve_decode = add_bytes(add_bytes(decode_graph_bytes, extra_state_bytes), size_t{128} << 20);
+        if (avail <= reserve_decode) return false;
+        const size_t pool_budget = avail - reserve_decode;
+
+        const int target_cap = int(std::min(max_cap, pool_budget / per_slot_all_pools));
+        // Hysteresis: only reallocate when gaining at least +6 slots/layer.
+        if (target_cap < cap + 6) return false;
+
+        // A failed partial resize invalidates tensor bindings. Only a fully rebound pool may serve another round.
+        pool_resize_failed = true;
+
+        struct PoolResizeJob {
+            SlotPool *sp;
+            int part;
+            const Tensor *w;
+            int new_s;
+            int old_s;
+            bool done;
+        };
+        std::vector<PoolResizeJob> jobs;
+        jobs.reserve(slot_pools.size() * 3);
+        for (auto &sp_ptr : slot_pools) {
+            auto &sp = *sp_ptr;
+            const int n_mem = int(sp.member_layers.size());
+            const int old_s = sp.slots_count;
+            const int new_s = std::min(1024, n_mem * target_cap);
+            if (new_s <= old_s) continue;
+            const auto &l0 = *layers[sp.member_layers.front()];
+            jobs.push_back({&sp, 0, l0.gate.weight, new_s, old_s, false});
+            jobs.push_back({&sp, 1, l0.up.weight,   new_s, old_s, false});
+            jobs.push_back({&sp, 2, l0.down.weight, new_s, old_s, false});
+        }
+
+        // Process 2 pool matrices per wave (<= 550 MiB transient overlap -> zero swap pressure on 16 GiB Macs),
+        // while using all 12 CPU threads to fault/copy pages across the pair and release old buffers in parallel.
+        for (size_t base = 0; base < jobs.size(); base += 2) {
+            const size_t batch = std::min<size_t>(2, jobs.size() - base);
+            Arena next_arenas[2];
+            Buffer direct_bufs[2];
+            Tensor *next_tensors[2]{};
+            size_t copy_bytes[2]{};
+            const void *src_ptrs[2]{};
+
+            struct AllocPairCtx {
+                MetalExperts *self;
+                PoolResizeJob *slice;
+                Arena *arenas;
+                Buffer *bufs;
+                Tensor **tensors;
+                size_t *bytes;
+                const void **srcs;
+            } actx{this, jobs.data() + base, next_arenas, direct_bufs, next_tensors, copy_bytes, src_ptrs};
+
+            pool.run(batch, [](void *opaque, size_t idx) {
+                auto &ac = *static_cast<AllocPairCtx *>(opaque);
+                auto &jb = ac.slice[idx];
+                SlotPool &sp = *jb.sp;
+                Tensor *res = (jb.part == 0) ? sp.gate_res : (jb.part == 1) ? sp.up_res : sp.down_res;
+                ac.bytes[idx] = size_t(jb.old_s) * jb.w->nb[2];
+                ac.srcs[idx] = res->data;
+                ac.arenas[idx] = arena(4 * ggml_tensor_overhead());
+                ac.tensors[idx] = ggml_new_tensor_3d(ac.arenas[idx].get(), jb.w->type, jb.w->ne[0], jb.w->ne[1], jb.new_s);
+                ac.bufs[idx].reset(ggml_backend_alloc_ctx_tensors(ac.arenas[idx].get(), ac.self->saved_gpu));
+                if (ac.bufs[idx])
+                    ggml_backend_buffer_set_usage(ac.bufs[idx].get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+            }, &actx);
+
+            constexpr size_t slices_per_mat = 6;
+            struct CopyPairCtx {
+                size_t batch;
+                Buffer *bufs;
+                Tensor **tensors;
+                const void **srcs;
+                size_t *bytes;
+            } cpctx{batch, direct_bufs, next_tensors, src_ptrs, copy_bytes};
+
+            pool.run(batch * slices_per_mat, [](void *opaque, size_t task) {
+                const auto &cc = *static_cast<const CopyPairCtx *>(opaque);
+                const size_t m = task / slices_per_mat;
+                const size_t s = task % slices_per_mat;
+                if (!cc.bufs[m] || !cc.bytes[m]) return;
+                constexpr size_t page_sz = 16384;
+                size_t b = (cc.bytes[m] * s / slices_per_mat) & ~(page_sz - 1);
+                size_t e = (s + 1 == slices_per_mat) ? cc.bytes[m]
+                                                     : ((cc.bytes[m] * (s + 1) / slices_per_mat) & ~(page_sz - 1));
+                if (s == 0) b = 0;
+                if (e > b)
+                    std::memcpy(static_cast<char *>(cc.tensors[m]->data) + b,
+                                static_cast<const char *>(cc.srcs[m]) + b, e - b);
+            }, &cpctx);
+
+            pool.run(batch, [](void *opaque, size_t idx) {
+                auto &ac = *static_cast<AllocPairCtx *>(opaque);
+                if (!ac.bufs[idx]) return;
+                auto &jb = ac.slice[idx];
+                SlotPool &sp = *jb.sp;
+                Arena &ar   = (jb.part == 0) ? sp.gate_arena : (jb.part == 1) ? sp.up_arena : sp.down_arena;
+                Buffer &buf = (jb.part == 0) ? sp.gate_buf   : (jb.part == 1) ? sp.up_buf   : sp.down_buf;
+                Tensor *&res = (jb.part == 0) ? sp.gate_res  : (jb.part == 1) ? sp.up_res   : sp.down_res;
+                buf = std::move(ac.bufs[idx]);
+                ar = std::move(ac.arenas[idx]);
+                res = ac.tensors[idx];
+                jb.done = true;
+            }, &actx);
+        }
+
+        // Serial mmap fallback for any matrix that could not coexist during parallel batch allocation.
+        for (auto &jb : jobs) {
+            if (jb.done) continue;
+            SlotPool &sp = *jb.sp;
+            if (jb.part == 0)
+                resize_pool_matrix(sp.gate_arena, sp.gate_buf, sp.gate_res, jb.w, jb.new_s, jb.old_s);
+            else if (jb.part == 1)
+                resize_pool_matrix(sp.up_arena,   sp.up_buf,   sp.up_res,   jb.w, jb.new_s, jb.old_s);
+            else
+                resize_pool_matrix(sp.down_arena, sp.down_buf, sp.down_res, jb.w, jb.new_s, jb.old_s);
+            jb.done = true;
+        }
+
+        for (auto &sp_ptr : slot_pools) {
+            auto &sp = *sp_ptr;
+            const int n_mem = int(sp.member_layers.size());
+            const int old_s = sp.slots_count;
+            const int new_s = std::min(1024, n_mem * target_cap); // 1024 is shader/pool slot index ceiling
+            if (new_s <= old_s) continue;
+
+            sp.slots_count = new_s;
+            sp.max_slots = std::max(sp.max_slots, new_s);
+            sp.owners.resize(new_s, {-1, -1});
+
+            const int per_layer_quota = new_s / n_mem;
+            for (int li : sp.member_layers) {
+                auto &ml = *layers[li];
+                ml.slots_count = per_layer_quota;
+                ml.gate.resident = sp.gate_res;
+                ml.up.resident   = sp.up_res;
+                ml.down.resident = sp.down_res;
+                ml.scratch_victims.reserve(size_t(new_s) + 64);
+            }
+        }
+
+        for (auto &l : layers)
+            if (l->dynamic_cache)
+                l->sync_gpu_lookup();
+
+        pool_resize_failed = false;
+        ggml_log_callback logger;
+        void *user;
+        ggml_log_get(&logger, &user);
+        if (logger) {
+            char line[96];
+            std::snprintf(line, sizeof(line), "Metal decode slots=%d (prefill=%d)\n", target_cap, base_cap);
+            logger(GGML_LOG_LEVEL_INFO, line, user);
+        }
+        cap = target_cap;
+        return true;
+    }
+
+    bool shrink_for_prefill() override {
+        if (pool_resize_failed) throw std::runtime_error("Metal expert pool resize failed; recreate the session");
+        if (manual_slots || base_cap <= 0 || cap <= base_cap || slot_pools.empty()) return false;
+        pool_resize_failed = true;
+        const bool resized = pause_for_prefill(cap - base_cap) > base_cap;
+        pool_resize_failed = false;
+        return resized;
+    }
+
     int pause_for_prefill(int trim_slots) override {
-        if (cap <= 32 || trim_slots <= 0) return 0;
-        const int next_cap = std::max(32, cap - trim_slots);
+        const int floor = manual_slots ? 32 : base_cap;
+        if (cap <= floor || trim_slots <= 0) return 0;
+        const int next_cap = std::max(floor, cap - trim_slots);
         if (next_cap >= cap) return 0;
         const int saved = cap;
         if (!slot_pools.empty()) {
             const int delta_per_layer = cap - next_cap;
-            auto resize_mat = [&](Arena &ar, Buffer &buf, Tensor *&res, const Tensor *w, int new_s, int copy_s) {
-                const size_t cb = size_t(copy_s) * w->nb[2];
-                void *tmp = cb ? mmap(nullptr, cb, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0) : nullptr;
-                if (cb && tmp == MAP_FAILED)
-                    throw std::bad_alloc();
-                if (cb) std::memcpy(tmp, res->data, cb);
-                buf.reset();
-                ar = arena(4 * ggml_tensor_overhead());
-                res = ggml_new_tensor_3d(ar.get(), w->type, w->ne[0], w->ne[1], new_s);
-                buf.reset(ggml_backend_alloc_ctx_tensors(ar.get(), saved_gpu));
-                if (!buf) {
-                    if (cb) munmap(tmp, cb);
-                    throw std::runtime_error("Cannot reallocate trimmed Metal expert pool");
-                }
-                ggml_backend_buffer_set_usage(buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
-                if (cb) {
-                    std::memcpy(res->data, tmp, cb);
-                    munmap(tmp, cb);
-                }
-            };
             for (auto &sp_ptr : slot_pools) {
                 auto &sp = *sp_ptr;
                 for (int li : sp.member_layers)
                     layers[li]->finish_prefetch_gpu_map();
-                const int min_pool = int(sp.member_layers.size()) * 32;
+                const int min_pool = int(sp.member_layers.size()) * floor;
                 const int new_slots = std::max(min_pool, sp.slots_count - int(sp.member_layers.size()) * delta_per_layer);
                 if (new_slots >= sp.slots_count) continue;
                 for (int s = new_slots; s < sp.slots_count; ++s) {
@@ -1785,14 +2441,14 @@ class MetalExperts final : public Experts {
                     }
                 }
                 const auto &l0 = *layers[sp.member_layers[0]];
-                resize_mat(sp.gate_arena, sp.gate_buf, sp.gate_res, l0.gate.weight, new_slots, new_slots);
-                resize_mat(sp.up_arena, sp.up_buf, sp.up_res, l0.up.weight, new_slots, new_slots);
-                resize_mat(sp.down_arena, sp.down_buf, sp.down_res, l0.down.weight, new_slots, new_slots);
+                resize_pool_matrix(sp.gate_arena, sp.gate_buf, sp.gate_res, l0.gate.weight, new_slots, new_slots);
+                resize_pool_matrix(sp.up_arena, sp.up_buf, sp.up_res, l0.up.weight, new_slots, new_slots);
+                resize_pool_matrix(sp.down_arena, sp.down_buf, sp.down_res, l0.down.weight, new_slots, new_slots);
                 sp.slots_count = new_slots;
                 sp.owners.resize(new_slots);
                 for (int li : sp.member_layers) {
                     auto &ml = *layers[li];
-                    ml.slots_count = std::max(32, ml.slots_count - delta_per_layer);
+                    ml.slots_count = new_slots / int(sp.member_layers.size());
                     ml.gate.resident = sp.gate_res;
                     ml.up.resident = sp.up_res;
                     ml.down.resident = sp.down_res;
@@ -1857,26 +2513,6 @@ class MetalExperts final : public Experts {
             if (!max_bytes || avail_for_l1 <= (size_t(384) << 20)) return;
             const size_t budget = avail_for_l1 - (size_t(384) << 20);
             const double scale = std::min(1.0, double(budget) / double(max_bytes));
-            auto resize_mat = [&](Arena &ar, Buffer &buf, Tensor *&res, const Tensor *w, int new_s, int copy_s) {
-                const size_t cb = size_t(copy_s) * w->nb[2];
-                void *tmp = cb ? mmap(nullptr, cb, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0) : nullptr;
-                if (cb && tmp == MAP_FAILED)
-                    throw std::bad_alloc();
-                if (cb) std::memcpy(tmp, res->data, cb);
-                buf.reset();
-                ar = arena(4 * ggml_tensor_overhead());
-                res = ggml_new_tensor_3d(ar.get(), w->type, w->ne[0], w->ne[1], new_s);
-                buf.reset(ggml_backend_alloc_ctx_tensors(ar.get(), gpu));
-                if (!buf) {
-                    if (cb) munmap(tmp, cb);
-                    throw std::runtime_error("Cannot restore Metal expert pool after prefill");
-                }
-                ggml_backend_buffer_set_usage(buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
-                if (cb) {
-                    std::memcpy(res->data, tmp, cb);
-                    munmap(tmp, cb);
-                }
-            };
             size_t total_restored_slots = 0, total_dyn_layers = 0;
             for (auto &sp_ptr : slot_pools) {
                 auto &sp = *sp_ptr;
@@ -1886,9 +2522,9 @@ class MetalExperts final : public Experts {
                 total_dyn_layers += sp.member_layers.size();
                 if (target_s <= keep) continue;
                 const auto &l0 = *layers[sp.member_layers[0]];
-                resize_mat(sp.gate_arena, sp.gate_buf, sp.gate_res, l0.gate.weight, target_s, keep);
-                resize_mat(sp.up_arena, sp.up_buf, sp.up_res, l0.up.weight, target_s, keep);
-                resize_mat(sp.down_arena, sp.down_buf, sp.down_res, l0.down.weight, target_s, keep);
+                resize_pool_matrix(sp.gate_arena, sp.gate_buf, sp.gate_res, l0.gate.weight, target_s, keep);
+                resize_pool_matrix(sp.up_arena, sp.up_buf, sp.up_res, l0.up.weight, target_s, keep);
+                resize_pool_matrix(sp.down_arena, sp.down_buf, sp.down_res, l0.down.weight, target_s, keep);
                 sp.slots_count = target_s;
                 sp.owners.resize(target_s, {-1, -1});
                 const int avg_l = std::max(32, target_s / int(sp.member_layers.size()));
@@ -1991,11 +2627,13 @@ class MetalExperts final : public Experts {
 
     bool submit_async_ple(const Weights &m, const Tensor &table, std::span<const int> rows,
                           Tensor *ple_in) override {
-        if (!ple_queue || !ple_group || layers.empty() || !ple_in || !ple_in->data || rows.empty())
+        if (!ple_queue || !ple_group || layers.empty() || !ple_in || !ple_in->data || rows.empty() || !storage)
             return false;
         wait_async_ple();
         async_ple_rows.assign(rows.begin(), rows.end());
-        async_ple_ctx = {&m, &table, ple_in->data, async_ple_rows.data(), async_ple_rows.size()};
+        const uint64_t seq = sm_storage_arm_ple(storage.get(), ple_in->data);
+        if (!seq) return false;
+        async_ple_ctx = {&m, &table, ple_in->data, async_ple_rows.data(), async_ple_rows.size(), storage.get(), seq};
         async_ple_pending.store(true, std::memory_order_release);
         dispatch_group_async_f(ple_group, ple_queue, &async_ple_ctx, run_async_ple);
         return true;
@@ -2120,18 +2758,6 @@ class MetalExperts final : public Experts {
         auto *down = metal_down_exps(c, l.down.resident, mid, jobs_2d ? jobs_2d : slots_2d, jobs_2d != nullptr);
         if (!down) return nullptr;
         ggml_backend_sched_set_tensor_backend(sched, down, gpu);
-        if (l.index == 0) {
-            ggml_build_forward_expand(graph, down);
-            Tensor *done_inputs[4]{down, routed, nullptr, nullptr};
-            int n_done = 2;
-            if (gpu_stage1) {
-                if (shared_down) done_inputs[n_done++] = shared_down;
-                if (shared_gate) done_inputs[n_done++] = shared_gate;
-            }
-            auto *done_wait = dispatch(c, l, SM_EXPERT_DONE, GGML_TYPE_I32, 1, 1, done_inputs, n_done, hidden, top);
-            ggml_backend_sched_set_tensor_backend(sched, done_wait, gpu);
-            ggml_build_forward_expand(graph, done_wait);
-        }
         return metal_expert_sum(c, down, weights, shared_down, nullptr);
     }
 
@@ -2239,6 +2865,7 @@ class MetalExperts final : public Experts {
         return finish_gated(c, routed, shared, nullptr, nullptr);
     }
 
+    int resident_slots() const override { return cap; }
     void live_rows(int n) override {
         for (auto &l : layers)
             l->job.live = n;
@@ -2262,8 +2889,86 @@ class MetalExperts final : public Experts {
         r.gpu_assignments = gpu_jobs;
     }
 
+    void warm_hot_layer_async(int max_vic = 5, bool free_only = false, int min_layer = 0) {
+        if (!prefetcher || slot_pools.empty()) return;
+        if (free_only && !prefetcher->is_idle()) return;
+        const int n_layers = int(layers.size());
+        const int start_cursor = min_layer > 0 ? min_layer : warm_layer_cursor;
+        const int max_steps = min_layer > 0 ? (n_layers - min_layer) : n_layers;
+        for (int step = 0; step < max_steps; ++step) {
+            const int li = (start_cursor + step) % n_layers;
+            auto &l = *layers[li];
+            if (!l.dynamic_cache || !l.pool_ref || l.prefill_hits.empty()) continue;
+            if (free_only && l.is_prefetch_busy()) continue;
+            l.finish_prefetch_gpu_map();
+            SlotPool &sp = *l.pool_ref;
+
+            // Collect free {-1, -1} slots first, then (when !free_only) this layer's own dead-cold slots.
+            int victims[8];
+            int n_vic = 0;
+            const int cap_vic = std::min(8, max_vic);
+            for (int s = 0; s < sp.slots_count && n_vic < cap_vic; ++s) {
+                if (sp.owners[s].layer < 0)
+                    victims[n_vic++] = s;
+            }
+            if (!free_only) {
+                for (int s = 0; s < sp.slots_count && n_vic < cap_vic; ++s) {
+                    if (sp.owners[s].layer == li) {
+                        const int oe = sp.owners[s].expert;
+                        if (oe >= 0 && l.frequency[oe] == 0 && l.last_use[oe] == 0 && l.prefill_hits[oe] == 0)
+                            victims[n_vic++] = s;
+                    }
+                }
+            }
+            if (n_vic == 0) continue;
+
+            // Pick top non-resident prompt-hot experts for layer li.
+            int cands[256];
+            int n_cand = 0;
+            for (int e = 0; e < total && n_cand < 256; ++e) {
+                if (l.lookup[e] < 0 && l.prefill_hits[e] >= 2)
+                    cands[n_cand++] = e;
+            }
+            if (n_cand == 0) continue;
+
+            const int k_load = std::min(n_vic, n_cand);
+            std::partial_sort(cands, cands + k_load, cands + n_cand, [&](int a, int b) {
+                if (l.prefill_hits[a] != l.prefill_hits[b]) return l.prefill_hits[a] > l.prefill_hits[b];
+                return a < b;
+            });
+
+            l.prefetch_transfers.clear();
+            const int use_epoch = std::max(1, l.epoch);
+            for (int k = 0; k < k_load; ++k) {
+                const int dst = victims[k];
+                const int src = cands[k];
+                const SlotOwner old = sp.owners[dst];
+                if (old.layer >= 0) {
+                    auto &ol = *layers[old.layer];
+                    ol.lookup[old.expert] = -1;
+                    if (ol.gpu_lookup) ol.gpu_lookup[old.expert] = -1;
+                    --ol.owned_slots;
+                }
+                sp.owners[dst] = {int16_t(li), int16_t(src)};
+                l.lookup[src] = dst;
+                ++l.owned_slots;
+                l.frequency[src] = int(std::min<uint32_t>(8, (l.prefill_hits[src] + 3) / 4));
+                l.last_use[src] = use_epoch;
+                l.prefetch_transfers.push_back({src, dst});
+            }
+            if (min_layer == 0)
+                warm_layer_cursor = (li + 1) % n_layers;
+            prefetcher->submit(l);
+            return;
+        }
+    }
+
     void place(const slave_callbacks &cb, int round) override {
-        if (!cb.place || !cap || !slot_pools.empty())
+        if (!cb.place) {
+            if (round >= 1) warm_hot_layer_async();
+            return;
+        }
+        if (!cap || !slot_pools.empty())
             return;
         for (size_t i = 0; i < layers.size(); ++i) {
             auto &l = *layers[i];
@@ -2296,87 +3001,8 @@ class MetalExperts final : public Experts {
 
 std::unique_ptr<Experts> make_metal_experts(const Weights &m, ggml_backend_t gpu, int cap, int threads,
                                             int rows, bool movable, int prefetch, int cpu_cap,
-                                            int context_tokens) {
-    const int n_layers = m.dimensions.target_blocks();
-    const int total_experts = m.dimensions.experts;
-
-    size_t free_ws = 0, total_ws = 0;
-    ggml_backend_dev_memory(ggml_backend_get_device(gpu), &free_ws, &total_ws);
-    uint64_t memsize = 0;
-    size_t mlen = sizeof(memsize);
-    sysctlbyname("hw.memsize", &memsize, &mlen, nullptr, 0);
-
-    // Dynamic hot-expert caching + cross-layer prefetch is always active when
-    // Metal splits routed experts without a custom placement callback.
-    // Pin Layer 0 when workspace allows so Layer 0 has zero SSD misses and
-    // uncontended NVMe bandwidth for overlapped PLE + Layer 1 prefetch.
-    int pin_layers = (!movable && cap != 0)
-                         ? ((cap < 0 && n_layers >= 16 && free_ws > (size_t(4) << 30)) ? 1 : 0)
-                         : -1;
-    if (pin_layers > n_layers)
-        pin_layers = n_layers;
-
-    const auto &names = *m.architecture.routed;
-    size_t pinned_bytes = 0, unpinned_per_slot = 0;
-    const int first_unpinned = std::max(0, pin_layers);
-    for (int i = 0; i < n_layers; ++i) {
-        size_t slot_b = 0;
-        for (auto *name : {names.gate, names.up, names.down})
-            slot_b += m.get(m.layer_name(i, name))->nb[2];
-        if (i < first_unpinned)
-            pinned_bytes += slot_b * size_t(total_experts);
-        else
-            unpinned_per_slot += slot_b;
-    }
-
-    if (cap < 0) {
-        cap = std::min(16, total_experts);
-        if (unpinned_per_slot && total_ws) {
-            const size_t kv_gdn_reserve =
-                (size_t(384) << 20) + size_t(std::max(0, context_tokens)) * (size_t(32) << 10);
-            const size_t prefill_ws_reserve =
-                size_t(std::max(rows, 256)) * (size_t(320) << 10) + (size_t(448) << 20);
-            const size_t ws_reserve = kv_gdn_reserve + prefill_ws_reserve;
-            size_t budget = free_ws > ws_reserve ? free_ws - ws_reserve : 0;
-            const size_t os_reserve = memsize <= (size_t(28) << 30)
-                                          ? std::max<size_t>(size_t(7680) << 20, size_t(memsize) / 3)
-                                          : (size_t(5120) << 20);
-            if (memsize > os_reserve) {
-                const size_t used_ws = total_ws > free_ws ? total_ws - free_ws : 0;
-                const size_t max_metal = size_t(memsize) - os_reserve;
-                const size_t avail_after_backbone = max_metal > used_ws ? max_metal - used_ws : 0;
-                const size_t ram_budget = avail_after_backbone > ws_reserve ? avail_after_backbone - ws_reserve : 0;
-                budget = std::min(budget, ram_budget);
-            }
-            budget = budget > pinned_bytes ? budget - pinned_bytes : 0;
-            const int max_auto_cap =
-                (memsize > 0 && memsize <= (size_t(28) << 30)) ? std::max(32, total_experts - 80) : total_experts;
-            cap = int(std::min<size_t>(size_t(max_auto_cap), budget / unpinned_per_slot));
-            cap = std::max(cap, std::min(32, total_experts));
-        } else if (first_unpinned >= n_layers) {
-            cap = total_experts;
-        }
-    }
-
-    if (cap == 0 || cap == total_experts || movable)
-        pin_layers = -1;
-
-    ggml_log_callback logger;
-    void *user;
-    ggml_log_get(&logger, &user);
-    if (logger) {
-        char line[192];
-        const bool pooled = !movable && pin_layers >= 0 && cap > 0 && cap < total_experts;
-        const char *mode = pooled ? "dynamic pooled LFU+prefetch"
-                                  : ((pin_layers >= 0 && cap < total_experts)
-                                         ? "dynamic LFU+prefetch"
-                                         : (movable ? "mutable" : "GGUF mapped"));
-        std::snprintf(line, sizeof(line),
-                      "Metal resident routed experts: %d/%d slots per layer (%s, pin=%d, prefetch=%d, cpu_cap=%d)\n",
-                      cap, total_experts, mode, std::max(0, pin_layers), prefetch, cpu_cap);
-        logger(GGML_LOG_LEVEL_INFO, line, user);
-    }
-    return std::make_unique<MetalExperts>(m, gpu, cap, threads, rows, movable, pin_layers, prefetch, cpu_cap);
+                                            bool staging, const MeasureExpertGraphs &measure, const ExpertBudget &budget) {
+    return std::make_unique<MetalExperts>(m, gpu, cap, threads, rows, movable, prefetch, cpu_cap, staging, measure, budget);
 }
 
 } // namespace slave::native

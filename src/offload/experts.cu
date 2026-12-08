@@ -10,6 +10,7 @@
 #include "vecdotq.cuh"
 #include "cpu_signal.cuh"
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <chrono>
@@ -21,7 +22,12 @@
 
 namespace slave::native {
 namespace {
+class CudaOutOfMemory : public std::runtime_error {
+  public:
+    CudaOutOfMemory() : std::runtime_error("CUDA expert allocation ran out of memory") {}
+};
 void require_cuda(cudaError_t rc) {
+    if (rc == cudaErrorMemoryAllocation) throw CudaOutOfMemory();
     if (rc != cudaSuccess)
         throw std::runtime_error(std::string("Expert CUDA backend: ") + cudaGetErrorString(rc));
 }
@@ -45,11 +51,15 @@ template <class T, bool Host = false> struct Storage {
             require_cuda(cudaMalloc(&ptr, n * sizeof(T)));
     }
     void replace(size_t n) {
-        Storage next;
-        next.allocate(n);
-        std::swap(ptr, next.ptr);
-        std::swap(alias, next.alias);
-        std::swap(owned, next.owned);
+        // All callers discard the old scratch at a synchronized phase boundary.
+        // Retiring it first keeps a resize within the larger phase's budget.
+        {
+            Storage old;
+            std::swap(ptr, old.ptr);
+            std::swap(alias, old.alias);
+            std::swap(owned, old.owned);
+        }
+        allocate(n);
     }
     ~Storage() {
         if (ptr && owned) {
@@ -309,6 +319,12 @@ struct Matrix {
     const char *mapped_alias = nullptr;
     const ggml_type_traits_cpu *traits = nullptr;
     ggml_from_float_t quantize = nullptr;
+    static bool supports_resident(ggml_type type) {
+        return type == GGML_TYPE_IQ2_S || type == GGML_TYPE_IQ3_S || type == GGML_TYPE_IQ4_XS ||
+               type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q6_K || type == GGML_TYPE_Q5_K ||
+               type == GGML_TYPE_Q5_1 || type == GGML_TYPE_Q8_0 || type == GGML_TYPE_IQ3_XXS ||
+               type == GGML_TYPE_Q2_K;
+    }
     void init(Tensor *tensor, int cap) {
         t = tensor;
         traits = ggml_get_type_traits_cpu(t->type);
@@ -317,10 +333,7 @@ struct Matrix {
             !ggml_backend_buffer_is_host(t->buffer))
             throw std::runtime_error("Unsupported CPU expert representation");
         if (cap) {
-            if (t->type != GGML_TYPE_IQ2_S && t->type != GGML_TYPE_IQ3_S &&
-                t->type != GGML_TYPE_IQ4_XS && t->type != GGML_TYPE_Q4_K && t->type != GGML_TYPE_Q6_K &&
-                t->type != GGML_TYPE_Q5_K && t->type != GGML_TYPE_Q5_1 && t->type != GGML_TYPE_Q8_0 &&
-                t->type != GGML_TYPE_IQ3_XXS && t->type != GGML_TYPE_Q2_K)
+            if (!supports_resident(t->type))
                 throw std::runtime_error("Unsupported CUDA resident expert type: " + std::string(ggml_type_name(t->type)));
             const size_t bytes = cap * t->nb[2];
             gpu.allocate(bytes);
@@ -487,9 +500,11 @@ struct Split final : Experts {
     bool dual_seeded_any = false;
     bool dual_need_prime = false;
     bool ring_has_consumer[3]{false, false, false};
+    size_t measured_prefill_bytes = 0;
+    int prefill_row_limit = 0;
 
     Split(const Weights &m, int n_layers, int k, int cap, int threads, int rows,
-          int pin_layers, int prefetch, int cpu_max)
+          int pin_layers, int prefetch, int cpu_max, bool sizing = false)
         : top(k), resident(cap), width(int(m.get(m.layer_name(0, m.architecture.routed->gate))->ne[0])),
           inner(int(m.get(m.layer_name(0, m.architecture.routed->gate))->ne[1])),
           total(int(m.get(m.layer_name(0, m.architecture.routed->gate))->ne[2])),
@@ -542,7 +557,7 @@ struct Split final : Experts {
                         tensors.emplace_back(t->data, bytes);
                     }
             pack_budget = pack_budget > pinned ? pack_budget - pinned : 0;
-            if (mixed_iq_cache) registered.pin(tensors);
+            if (mixed_iq_cache && !sizing) registered.pin(tensors);
         }
         bool has_dynamic = false;
         for (int i = 0; i < n_layers; ++i) {
@@ -555,7 +570,8 @@ struct Split final : Experts {
                 auto *t = m.get(m.layer_name(i, name));
                 if (t->ne[0] != in || t->ne[1] != out || t->ne[2] != total)
                     throw std::runtime_error("Inconsistent expert dimensions");
-                matrix.init(t, slots);
+                matrix.init(t, sizing ? 0 : slots);
+                if (sizing) return;
                 if (dynamic) matrix.pin(registered);
                 if (slots < total)
                     matrix.packed = pack_experts(*t, pool, pack_budget);
@@ -581,7 +597,7 @@ struct Split final : Experts {
                 require_cuda(cudaEventCreateWithFlags(&l->ready, cudaEventDisableTiming));
                 l->policy.allocate(3 * total + 2);
                 require_cuda(cudaMemset(l->policy.ptr, 0, (3 * total + 2) * sizeof(int)));
-                l->copies.allocate(slots);
+                if (!sizing) l->copies.allocate(slots);
                 l->cache = {l->map.ptr, l->policy.ptr, l->policy.ptr + total, l->policy.ptr + 2 * total,
                             l->policy.ptr + 3 * total, l->policy.ptr + 3 * total + 1, l->copies.ptr};
                 if (mixed_iq_cache && mapped_cpu_parts && cpu_cap) {
@@ -632,7 +648,7 @@ struct Split final : Experts {
                 mapped_parts.allocate(size_t(std::min(rows, 16)) * top * width);
             if (mixed_iq_cache && IqExpertKernel::supports_weights(width, inner, top))
                 route_groups.allocate(1);
-            dispatcher = std::thread([this] { dispatch(); });
+            if (!sizing) dispatcher = std::thread([this] { dispatch(); });
         }
     }
     bool force_full_fallback = false;
@@ -818,14 +834,21 @@ struct Split final : Experts {
         }
         require_cuda(cudaEventRecord(ring_ready[m], prefill_dma_stream));
     }
+    bool supports_staged_prefill() const {
+        return resident && total == 256 && width % 256 == 0 && inner % 256 == 0;
+    }
+    size_t dual_metadata_bytes(int rows) const {
+        const int jobs = rows * top;
+        const int tiles = (jobs + kDualSuperTokens - 1) / kDualSuperTokens + total;
+        return size_t(total + jobs) * sizeof(int) + size_t(tiles) * sizeof(DualTile);
+    }
     void begin_prefill(int total_new_rows) override {
         dual_chunk_active = false;
         dual_seed_chunk = false;
         dual_seeded_any = false;
         mapped_zero_ring = false;
         ring_expert_cap = 0;
-        if (!resident || total != 256 || (width % 256) != 0 || (inner % 256) != 0 ||
-            total_new_rows < kDualMinPrefillRows) return;
+        if (!supports_staged_prefill() || std::min(total_new_rows, prefill_row_limit) < kDualMinPrefillRows) return;
 
         const int first_dyn = next_dynamic_layer(-1);
         sync_host_cache_from_gpu();
@@ -846,10 +869,10 @@ struct Split final : Experts {
             }
         }
 
-        const int max_rows = std::max(workspace_rows, std::min(total_new_rows, 2048));
+        const int max_rows = std::max(workspace_rows, std::min(total_new_rows, prefill_row_limit));
         const int max_jobs = max_rows * top;
         const int max_tiles = (max_jobs + kDualSuperTokens - 1) / kDualSuperTokens + total;
-        const size_t meta_bytes = size_t(max_jobs) * sizeof(int) + size_t(max_tiles) * sizeof(DualTile);
+        const size_t meta_bytes = dual_metadata_bytes(max_rows);
 
         size_t free_b = 0, total_b = 0;
         if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
@@ -860,24 +883,20 @@ struct Split final : Experts {
 
         // Reserve GGML Pass::Prefill VMM arena (CU_MEM_ALLOCATION_TYPE_PINNED physical GDDR7)
         // so cuMemSetAccess never runs short of physical pages at 16K/32K.
-        const size_t approx_win = size_t(std::min(34816, std::max(total_new_rows + 1280, 2048)));
-        const size_t mask_bytes = size_t(max_rows) * approx_win * sizeof(uint16_t);
-        const size_t graph_arena_headroom = (225ull << 20) + mask_bytes;
+        size_t graph_arena_headroom = measured_prefill_bytes;
+        if (!graph_arena_headroom) { // legacy manual placement, without a measured plan
+            const size_t approx_win = size_t(std::min(34816, std::max(total_new_rows + 1280, 2048)));
+            graph_arena_headroom = (225ull << 20) + size_t(max_rows) * approx_win * sizeof(uint16_t);
+        }
         const bool sub_bank_ok = all_layers_dual_mma();
         int chosen_cap = 0;
         if (max_uncached == 0) {
             if (free_b >= meta_bytes + graph_arena_headroom) chosen_cap = 1;
-        } else {
-            const int candidates[] = {max_uncached, 160, 128, 96, 64, 48, 32, 24, 16};
-            for (int cand : candidates) {
-                if (cand > max_uncached) continue;
-                if (!sub_bank_ok && cand < max_uncached) break;
-                const size_t rb = size_t(cand) * (max_nb2[0] + max_nb2[1] + max_nb2[2]);
-                if (free_b >= rb + meta_bytes + graph_arena_headroom) {
-                    chosen_cap = cand;
-                    break;
-                }
-            }
+        } else if (free_b > graph_arena_headroom && free_b - graph_arena_headroom >= meta_bytes) {
+            const size_t ring_bytes = free_b - graph_arena_headroom - meta_bytes;
+            const size_t stride = max_nb2[0] + max_nb2[1] + max_nb2[2];
+            chosen_cap = int(std::min<size_t>(max_uncached, ring_bytes / stride));
+            if (!sub_bank_ok && chosen_cap < max_uncached) chosen_cap = 0;
         }
 
         if (chosen_cap <= 0 && max_uncached > 0) {
@@ -1840,6 +1859,7 @@ struct Split final : Experts {
         if (failed.load())
             throw std::runtime_error("CPU expert task failed");
     }
+    int resident_slots() const override { return resident; }
     void live_rows(int count) override {
         live.store(count, std::memory_order_release);
         if (signal.ptr) signal.ptr->live_rows = count;
@@ -2047,13 +2067,110 @@ int choose_cuda_pin_layers(const Weights &m, int n_layers, int cap, bool movable
     return free_vram > slot_bytes_total + layer0_extra + kv_and_scratch_reserve ? 1 : 0;
 }
 } // namespace
+ExpertBudget cuda_expert_budget(std::optional<size_t> requested) {
+    require_cuda(cudaSetDevice(0));
+    size_t free, total;
+    require_cuda(cudaMemGetInfo(&free, &total));
+    return ExpertBudget::from_device(free, total, requested);
+}
 std::unique_ptr<Experts> make_experts(const Weights &m, int layers, int top, int resident, int threads,
                                       int rows, bool movable, int prefetch, int cpu_cap,
-                                      int requested_pin_layers) {
-    const int total = int(m.get(m.layer_name(0, m.architecture.routed->gate))->ne[2]);
-    const int pin_layers = (requested_pin_layers >= 0 && !movable && resident > 0 && resident < total && total <= 1024)
-                               ? std::min(requested_pin_layers, layers)
-                               : choose_cuda_pin_layers(m, layers, resident, movable);
-    return std::make_unique<Split>(m, layers, top, resident, threads, rows, pin_layers, prefetch, cpu_cap);
+                                      int prefill_rows, int decode_rows, bool staging, const MeasureExpertGraphs &measure,
+                                      const ExpertBudget &budget, int requested_pin_layers) {
+    int pin_layers = -1;
+    ExpertWorkspace graphs;
+    const int total = m.dimensions.experts;
+    if (resident >= 0) {
+        pin_layers = (requested_pin_layers >= 0 && !movable && resident > 0 && resident < total && total <= 1024)
+                         ? std::min(requested_pin_layers, layers)
+                         : choose_cuda_pin_layers(m, layers, resident, movable);
+    } else {
+        size_t slot_bytes = 0;
+        std::vector<size_t> layer_slot_bytes(layers, 0);
+        std::array<size_t, 3> max_stride{};
+        bool supported = true;
+        const auto &names = *m.architecture.routed;
+        for (int i = 0; i < layers; ++i) {
+            int part = 0;
+            for (auto name : {names.gate, names.up, names.down}) {
+                const auto *w = m.get(m.layer_name(i, name));
+                slot_bytes += w->nb[2];
+                layer_slot_bytes[i] += w->nb[2];
+                max_stride[part] = std::max(max_stride[part], w->nb[2]);
+                supported &= Matrix::supports_resident(w->type);
+                ++part;
+            }
+        }
+        const size_t ring_stride = max_stride[0] + max_stride[1] + max_stride[2];
+        const int peak_rows = std::max(rows, prefill_rows);
+        // Full, mixed and CPU-only splits allocate different workspaces. Probe only
+        // the viable modes, without packing, registering or uploading expert weights.
+        auto fit = [&](int representative, int ceiling, int pin) {
+            size_t pinned_bytes = 0, dyn_slot_bytes = 0;
+            const int n_pin = std::clamp(pin, 0, layers);
+            for (int i = 0; i < layers; ++i) {
+                if (pin >= 0 && i < n_pin) pinned_bytes += size_t(total) * layer_slot_bytes[i];
+                else dyn_slot_bytes += layer_slot_bytes[i];
+            }
+            const int dyn_layers = pin >= 0 ? (layers - n_pin) : layers;
+            const size_t before_probe = cuda_expert_budget({}).initial_free;
+            Split probe(m, layers, top, representative, threads, peak_rows, pin, prefetch, cpu_cap, true);
+            graphs = measure(probe);
+            const size_t after_probe = cuda_expert_budget({}).initial_free;
+            const size_t loaded = add_bytes(graphs.weights, graphs.state - graphs.unallocated_state);
+            const size_t fixed = std::max(loaded, budget.committed(before_probe));
+            graphs.committed = add_bytes(fixed, before_probe - std::min(before_probe, after_probe));
+            if (decode_rows < peak_rows) {
+                probe.reserve_rows(decode_rows, true);
+                const size_t after_trim = cuda_expert_budget({}).initial_free;
+                graphs.decode_saving = std::min(after_trim - std::min(after_trim, after_probe),
+                                                graphs.committed - fixed);
+            }
+            const bool dual = staging && prefill_rows >= Split::kDualMinPrefillRows && probe.supports_staged_prefill();
+            auto cost = [&](int cap) {
+                ExpertAllocation bytes{add_bytes(pinned_bytes, size_t(cap) * dyn_slot_bytes), 0};
+                if (pin >= 0) bytes.resident += size_t(dyn_layers) * cap * sizeof(ExpertTransfer);
+                if (dual) {
+                    // Route maps and seed metadata survive end_prefill; only the three DMA rings are released.
+                    bytes.resident += probe.dual_metadata_bytes(peak_rows) + size_t(layers) * total * sizeof(int);
+                    if (pin >= 0 && dyn_layers > 0) {
+                        bytes.resident += size_t(dyn_layers) * ((size_t(total) + 1) * sizeof(int) + size_t(cap) * sizeof(SeedCopy));
+                        bytes.staging = size_t(total - cap) * ring_stride;
+                    }
+                }
+                return bytes;
+            };
+            int chosen = representative == total || representative == 0
+                ? (expert_allocation_fits(budget.limit, graphs, cost(representative)) ? representative : -1)
+                : largest_expert_capacity(ceiling, budget.limit, graphs, cost);
+            if (chosen < 0 || (!chosen && representative)) return false;
+            resident = chosen;
+            pin_layers = pin;
+            log_expert_budget("CUDA", chosen, budget.limit, cost(chosen), graphs);
+            return true;
+        };
+        auto try_fit = [&](int representative, int ceiling, int pin) {
+            try {
+                return fit(representative, ceiling, pin);
+            } catch (const CudaOutOfMemory &) {
+                cudaGetLastError();
+                return false;
+            }
+        };
+        bool fitted = requested_pin_layers < 0 && supported && slot_bytes <= budget.limit / total &&
+                      try_fit(total, total, -1);
+        if (!fitted && supported && total > 1) {
+            const int dynamic = !movable && total <= 1024
+                                    ? (requested_pin_layers >= 0 ? std::min(requested_pin_layers, layers) : 0)
+                                    : -1;
+            fitted = try_fit(1, total - 1, dynamic);
+        }
+        if (!fitted && !try_fit(0, 0, -1))
+            throw std::runtime_error("Insufficient memory for the CUDA inference workspace");
+    }
+    auto split = std::make_unique<Split>(m, layers, top, resident, threads, rows, pin_layers, prefetch, cpu_cap);
+    split->prefill_row_limit = prefill_rows;
+    split->measured_prefill_bytes = graphs.prefill;
+    return split;
 }
 } // namespace slave::native

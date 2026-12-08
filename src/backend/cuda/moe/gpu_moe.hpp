@@ -15,6 +15,8 @@ class DraftExpertCache {
   public:
     virtual ~DraftExpertCache() = default;
     virtual int capacity() const = 0;
+    virtual size_t allocated_device_bytes() const = 0;
+    virtual size_t releasable_bytes() const = 0;
     virtual void resize(int slots) = 0;
     virtual Tensor *gather(ggml_context *, Tensor *ids, Tensor *&gate, Tensor *&up, Tensor *&down) = 0;
 };

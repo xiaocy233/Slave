@@ -79,8 +79,12 @@ foreach(name IN ITEMS ggml-metal-common.cpp ggml-metal-device.m ggml-metal-conte
     switch (op->op_params[6]) {
         case SM_EXPERT_BEGIN: return i == 4;
         case SM_CONV4:        return i == 2;
-        case SM_GDN128:       return i == 7;
-        case SM_PLE_CONV:     return i == 1;
+        case SM_GDN128:
+        case SM_GDN_CHUNK128:     return i == 7;
+        case SM_PLE_CONV:
+        case SM_QSA_WRITE_RING:
+        case SM_QSA_POOL_KEYS:    return i == 1;
+        case SM_QSA_UPDATE_INDEX: return i == 1 || i == 2;
         default:              return false;
     }
 }
@@ -112,13 +116,13 @@ bool ggml_mem_ranges_add(ggml_mem_ranges_t mrs, const ggml_tensor * tensor) {
             message(FATAL_ERROR "Pinned Metal MMA tiling ABI changed")
         endif()
         set(m6_tiling [=[
-    // On Apple10+, a single eight-channel tile per group avoids register spills
-    // and L1D cache thrashing on 210-byte Q6_K superblocks.
+    // On Apple10+, cap nsg <= 4 (128 threads/TG) and tile count so unrolled Q8_0/K-quant
+    // MMA kernels avoid 112B VGPR spills to DRAM and L1D cache thrashing.
     const auto type = op->src[0]->type;
     if (op->src[1]->ne[1] <= 8 && op->src[1]->ne[2] == 1 &&
-        (type == GGML_TYPE_Q6_K || type == GGML_TYPE_Q5_K) &&
+        (type == GGML_TYPE_Q6_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q4_K) &&
         ggml_metal_device_get_props(ggml_metal_library_get_device(lib))->gpu_family >= 10) {
-        tiling.nt  = 1;
+        tiling.nt  = (type == GGML_TYPE_Q6_K || type == GGML_TYPE_Q5_K) ? 1 : std::min(tiling.nt, 2);
         tiling.nsg = std::min(tiling.nsg, 4);
     }
 ]=])

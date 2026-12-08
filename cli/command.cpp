@@ -4,10 +4,12 @@
 #include "gguf.h"
 #include "ggml.h"
 #include <charconv>
+#include <cmath>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <memory>
 #include <stdexcept>
@@ -88,6 +90,15 @@ int integer(std::string_view value, int min, int max) {
         throw std::invalid_argument("Integer outside supported range: " + std::string(value));
     return n;
 }
+size_t memory_bytes(std::string_view value) {
+    double gib = 0;
+    const auto [end, err] = std::from_chars(value.data(), value.data() + value.size(), gib);
+    const double bytes = std::ldexp(gib, 30);
+    if (err != std::errc{} || end != value.data() + value.size() || !std::isfinite(bytes) ||
+        bytes < 0 || bytes >= std::ldexp(1.0, std::numeric_limits<size_t>::digits))
+        throw std::invalid_argument("Invalid GiB value for --available-memory-gib: " + std::string(value));
+    return static_cast<size_t>(bytes);
+}
 struct Output {
 #ifdef _WIN32
     bool console = _isatty(_fileno(stdout));
@@ -153,6 +164,9 @@ int gguf_command(int argc, char **argv) {
                    "                         (default: auto, 0: score full vocabulary in draft head)\n"
                    "  --gpu-layers N         override automatic placement (0 forces CPU)\n"
                    "  --gpu-experts N        resident expert slots per layer (0: all routed experts on CPU)\n"
+                   "  --pin-expert-layers N  number of leading layers pinned in GPU VRAM (CUDA dynamic cache)\n"
+                   "  --available-memory-gib N  available device memory at startup for automatic expert slots\n"
+                   "                         (fractional GiB allowed, default: detect, excludes --gpu-experts)\n"
                    "  --expert-prefetch N    maximum predicted expert loads per layer (default: 8)\n"
                    "  --cpu-expert-cap N     maximum CPU misses per decode layer when slots suffice (default: 8)\n"
                    "  --expert-threads N     CPU expert workers including their coordinator (default: --threads)\n"
@@ -219,6 +233,8 @@ int gguf_command(int argc, char **argv) {
             o.resident = integer(v, 0, 1024);
         else if (key == "--pin-expert-layers")
             o.pin_layers = integer(v, 0, 1000);
+        else if (key == "--available-memory-gib")
+            o.available_memory = memory_bytes(v);
         else if (key == "--expert-prefetch") {
             o.prefetch = integer(v, 0, 1024);
             o.prefetch_explicit = true;
@@ -242,6 +258,8 @@ int gguf_command(int argc, char **argv) {
         else
             throw std::invalid_argument("Unknown option " + std::string(key));
     }
+    if (o.available_memory && o.resident >= 0)
+        throw std::invalid_argument("--available-memory-gib and --gpu-experts cannot be used together");
     if (o.model.empty() || o.prompt.empty())
         throw std::invalid_argument("--model and --prompt are required");
     if (!o.width && !o.draft.empty())

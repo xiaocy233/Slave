@@ -23,6 +23,10 @@ FetchContent_Declare(slave_kernels
     URL_HASH SHA256=6b58785f0a82898f4c3442417ff962e2d4b231b1bee5d033902ad90b27901e14
     SOURCE_SUBDIR ggml)
 FetchContent_MakeAvailable(slave_kernels)
+get_target_property(ggml_base_sources ggml-base SOURCES)
+list(REMOVE_ITEM ggml_base_sources ggml-backend.cpp)
+list(APPEND ggml_base_sources "${PROJECT_SOURCE_DIR}/src/graph/measure_backend.cpp")
+set_property(TARGET ggml-base PROPERTY SOURCES "${ggml_base_sources}")
 configure_file("${slave_kernels_SOURCE_DIR}/LICENSE" "${CMAKE_CURRENT_BINARY_DIR}/LICENSE.ggml.txt" COPYONLY)
 if(MINGW)
     include(CheckCXXSymbolExists)

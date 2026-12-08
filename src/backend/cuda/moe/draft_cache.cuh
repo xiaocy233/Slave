@@ -105,6 +105,10 @@ struct CachedDraft final : DraftExpertCache {
         host_pinned = true;
     }
     int capacity() const override { return slots; }
+    size_t allocated_device_bytes() const override {
+        return releasable_bytes() + (state ? sizeof(*state) : 0);
+    }
+    size_t releasable_bytes() const override { return buffer ? ggml_backend_buffer_get_size(buffer.get()) : 0; }
     void resize(int requested) override {
         if (requested == slots) return;
         if (requested != 0 && (requested < 8 || requested > 256))

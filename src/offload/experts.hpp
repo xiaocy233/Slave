@@ -1,6 +1,7 @@
 #pragma once
 #include "model/model.hpp"
 #include "offload/tune_types.hpp"
+#include "expert_budget.hpp"
 #include "slave/inference.h"
 #include <vector>
 namespace slave::native {
@@ -22,6 +23,7 @@ struct LayerCacheSnapshot {
 class Experts {
   public:
     virtual ~Experts() = default;
+    virtual int resident_slots() const = 0;
     virtual Tensor *begin(ggml_context *, int layer, Tensor *x, Tensor *ids, Tensor *weights) = 0;
     virtual bool predicts(int) const { return false; }
     virtual bool ranks_predictions(int) const { return false; }
@@ -49,6 +51,8 @@ class Experts {
     virtual void begin_prefill(int) {}
     virtual void begin_prefill_chunk(int, bool) {}
     virtual void end_prefill() {}
+    virtual bool shrink_for_prefill() { return false; }
+    virtual bool expand_for_decode(size_t /*extra_state_bytes*/ = 0) { return false; }
     virtual int pause_for_prefill(int) { return 0; }
     virtual void resume_after_prefill(int, ggml_backend_t) {}
     virtual void check() const = 0;
@@ -82,13 +86,17 @@ class Experts {
     virtual void reset_dynamic_cache() {}
 };
 #ifdef SLAVE_HAS_METAL
+size_t metal_host_reclaimable_bytes(size_t page);
+inline constexpr int metal_min_staged_rows = 64;
 std::unique_ptr<Experts> make_metal_experts(const Weights &, ggml_backend_t, int capacity, int threads, int rows,
-                                            bool movable, int prefetch = 8, int cpu_cap = 8,
-                                            int context_tokens = 0);
+                                            bool movable, int prefetch, int cpu_cap, bool staging,
+                                            const MeasureExpertGraphs &, const ExpertBudget &);
 #endif
 #ifdef SLAVE_HAS_CUDA
+ExpertBudget cuda_expert_budget(std::optional<size_t> requested);
 std::unique_ptr<Experts> make_experts(const Weights &, int layers, int used, int resident, int threads,
                                       int max_rows, bool movable, int prefetch, int cpu_cap,
-                                      int requested_pin_layers = -1);
+                                      int prefill_rows, int decode_rows, bool staging, const MeasureExpertGraphs &,
+                                      const ExpertBudget &, int requested_pin_layers = -1);
 #endif
 } // namespace slave::native

@@ -28,6 +28,9 @@ int *sm_storage_layer_map(void *storage, int layer_idx);
 bool sm_storage_next_job(void *storage, struct sm_dispatched_job *out, const volatile bool *active);
 void sm_storage_signal_ready(void *storage, uint64_t seq);
 void sm_storage_signal_done(void *storage, uint64_t seq);
+uint64_t sm_storage_arm_ple(void *storage, const void *input);
+void sm_storage_disarm_ple(void *storage);
+void sm_storage_signal_ple(void *storage, uint64_t seq);
 #ifdef __cplusplus
 }
 #endif

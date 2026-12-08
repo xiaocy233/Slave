@@ -125,8 +125,13 @@ ggml_tensor *metal_qsa_mask(ggml_context *c, ggml_tensor *scores, ggml_tensor *p
 ggml_tensor *metal_qsa_update_index_keys(ggml_context *c, ggml_tensor *k_raw, ggml_tensor *raw_ring,
                                          ggml_tensor *pooled, ggml_tensor *k_norm, ggml_tensor *positions,
                                          int ratio, int rot_dims, float eps, float rope_base) {
-    auto *w = op(c, SM_QSA_WRITE_RING, GGML_TYPE_I32, 1, 1, 1, {k_raw, raw_ring, positions});
-    auto *p = op(c, SM_QSA_POOL_KEYS, GGML_TYPE_I32, 1, 1, 1, {raw_ring, pooled, k_norm, positions, w});
+    ggml_tensor *p;
+    if (k_raw->ne[0] == 128 && k_raw->ne[1] <= 8) {
+        p = op(c, SM_QSA_UPDATE_INDEX, GGML_TYPE_I32, 1, 1, 1, {k_raw, raw_ring, pooled, k_norm, positions});
+    } else {
+        auto *w = op(c, SM_QSA_WRITE_RING, GGML_TYPE_I32, 1, 1, 1, {k_raw, raw_ring, positions});
+        p = op(c, SM_QSA_POOL_KEYS, GGML_TYPE_I32, 1, 1, 1, {raw_ring, pooled, k_norm, positions, w});
+    }
     p->op_params[7] = int(k_raw->ne[1]);
     p->op_params[8] = ratio;
     p->op_params[9] = rot_dims;
@@ -134,6 +139,13 @@ ggml_tensor *metal_qsa_update_index_keys(ggml_context *c, ggml_tensor *k_raw, gg
     const float theta_scale = std::pow(rope_base, -2.0f / float(rot_dims));
     std::memcpy(p->op_params + 11, &theta_scale, sizeof(float));
     return p;
+}
+ggml_tensor *metal_qsa_relu_sum(ggml_context *c, ggml_tensor *scores, int groups, int heads, int rows) {
+    auto *t = op(c, SM_QSA_RELU_SUM, GGML_TYPE_F32, groups, rows, 1, {scores});
+    t->op_params[7] = groups;
+    t->op_params[8] = heads;
+    t->op_params[9] = rows;
+    return t;
 }
 ggml_tensor *metal_qsa_select_cells(ggml_context *c, ggml_tensor *scores, ggml_tensor *positions,
                                     int n_sel, int pool, int top, ggml_tensor *dependency) {
@@ -145,14 +157,29 @@ ggml_tensor *metal_qsa_select_cells(ggml_context *c, ggml_tensor *scores, ggml_t
 }
 ggml_tensor *metal_qsa_sparse_attn(ggml_context *c, ggml_tensor *q, ggml_tensor *k_cache, ggml_tensor *v_cache,
                                    ggml_tensor *sel_ids, float scale) {
+    const int rows = int(q->ne[2]);
+    if (rows <= 8) {
+        const int tiles = (int(sel_ids->ne[0]) + 31) / 32;
+        const int target = rows == 1 ? 16 : (rows <= 4 ? 8 : 4);
+        const int splits = std::clamp(tiles, 1, target);
+        if (splits > 1) {
+            auto *partial = op(c, SM_QSA_SPARSE_ATTN_SPLITK, GGML_TYPE_F32, 258 * q->ne[1], splits, rows,
+                               {q, k_cache, v_cache, sel_ids});
+            std::memcpy(partial->op_params + 7, &scale, sizeof(scale));
+            partial->op_params[8] = splits;
+            auto *reduced = op(c, SM_QSA_SPARSE_ATTN_REDUCE, GGML_TYPE_F32, q->ne[0], q->ne[1], rows, {partial});
+            reduced->op_params[7] = splits;
+            return reduced;
+        }
+    }
     auto *t = op(c, SM_QSA_SPARSE_ATTN, GGML_TYPE_F32, q->ne[0], q->ne[1], q->ne[2], {q, k_cache, v_cache, sel_ids});
     std::memcpy(t->op_params + 7, &scale, sizeof(float));
     return t;
 }
 ggml_tensor *metal_gdn128(ggml_context *c, ggml_tensor *q, ggml_tensor *k, ggml_tensor *v,
                           ggml_tensor *alpha, ggml_tensor *beta, ggml_tensor *bias, ggml_tensor *rate,
-                          ggml_tensor *storage, ggml_tensor *control, int update_slots) {
-    auto *node = op(c, SM_GDN128, GGML_TYPE_F32, v->ne[0], v->ne[1], v->ne[2],
+                          ggml_tensor *storage, ggml_tensor *control, int update_slots, bool chunked) {
+    auto *node = op(c, chunked ? SM_GDN_CHUNK128 : SM_GDN128, GGML_TYPE_F32, v->ne[0], v->ne[1], v->ne[2],
                     {q, k, v, alpha, beta, bias, rate, storage, control});
     node->op_params[7] = update_slots;
     return node;
