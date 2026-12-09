@@ -1,5 +1,6 @@
 #pragma once
 #include <cuda_runtime.h>
+#include <climits>
 #include <cstdint>
 #include "vecdotq.cuh"
 #include "expert_cache.cuh"
@@ -32,6 +33,26 @@ struct DmaSpan {
     int first_rank;
     int count;
 };
+
+// The staged ring may span several VRAM regions: a dedicated buffer and cache slots lent by
+// other layers for the duration of a prefill. Ring rank r lives in the segment s with
+// start[s] <= r < start[s + 1], at base[s] + (r - start[s]) * expert_bytes.
+constexpr int kRingMaxSegs = 8;
+struct RingSegs {
+    const char *base[kRingMaxSegs];
+    int start[kRingMaxSegs + 1];
+    int count;
+};
+
+inline RingSegs single_ring_segment(const char *base, int experts = INT_MAX) {
+    RingSegs r{};
+    if (base) {
+        r.base[0] = base;
+        r.start[1] = experts;
+        r.count = 1;
+    }
+    return r;
+}
 
 constexpr int kDualTileTokens  = 32;
 constexpr int kDualSuperChunks = 3;
@@ -384,17 +405,20 @@ __device__ __forceinline__ void dual_mma_superblock(
 }
 
 __device__ __forceinline__ const char *resolve_dual_expert_ptr(
-        const char *slot_base, const char *ring_base, size_t expert_bytes, int cap, int ring_loc_base, int loc) {
-    return loc < cap ? (slot_base + size_t(loc) * expert_bytes)
-                     : (ring_base + size_t(loc - ring_loc_base) * expert_bytes);
+        const char *slot_base, const RingSegs &ring, size_t expert_bytes, int cap, int ring_loc_base, int loc) {
+    if (loc < cap) return slot_base + size_t(loc) * expert_bytes;
+    const int rank = loc - ring_loc_base;
+    int s = 0;
+    while (s + 1 < ring.count && rank >= ring.start[s + 1]) ++s;
+    return ring.base[s] + size_t(rank - ring.start[s]) * expert_bytes;
 }
 
 // Fused Dual-Base Grouped Gate + Up + SwiGLU + Q8_1 Quantization (INT8 TensorCore MMA, up to 96 tokens/CTA).
 // Launch: grid(inner / 32, max_tiles), block(32, 4), dynamic smem = sizeof(DualMmaSmem).
 template <DualQuantKind Kind>
 __global__ __launch_bounds__(128, 2) void dual_gate_up_mma_q8(
-        const char *__restrict__ gate_slots, const char *__restrict__ gate_ring,
-        const char *__restrict__ up_slots,   const char *__restrict__ up_ring,
+        const char *__restrict__ gate_slots, const RingSegs gate_ring,
+        const char *__restrict__ up_slots,   const RingSegs up_ring,
         int cols, int rows_out, size_t row_bytes, size_t expert_bytes,
         int cap, int loc_lo, int loc_hi, int ring_loc_base,
         const int *__restrict__ dual_loc, const block_q8_1 *__restrict__ input_q8,
@@ -534,7 +558,7 @@ __global__ __launch_bounds__(128, 2) void dual_gate_up_mma_q8(
 // Launch: grid((rows_out + 31) / 32, max_tiles), block(32, 4), dynamic smem = sizeof(DualMmaSmem).
 template <DualQuantKind Kind>
 __global__ __launch_bounds__(128, 3) void dual_down_mma(
-        const char *__restrict__ down_slots, const char *__restrict__ down_ring,
+        const char *__restrict__ down_slots, const RingSegs down_ring,
         int cols, int rows_out, size_t row_bytes, size_t expert_bytes,
         int cap, int loc_lo, int loc_hi, int ring_loc_base,
         const int *__restrict__ dual_loc, const block_q8_1 *__restrict__ mid_q8,

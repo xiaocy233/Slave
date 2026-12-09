@@ -18,7 +18,9 @@ extern "C" { GGML_BACKEND_API void slave_cuda_record_only(bool active); }
 #include "spec_ops.hpp"
 #endif
 #include <algorithm>
+#include <cassert>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <iostream>
 #include <limits>
@@ -339,6 +341,8 @@ Plan::Plan(Devices &d, const Weights &m, const Weights &t, const Shape &shape, M
     }
     if (!ggml_backend_sched_alloc_graph(sched, graph))
         throw std::runtime_error("Cannot allocate inference graph");
+    if ((p == Pass::Prefill || p == Pass::WarmPrefill) && devices.gpu && !mem.host_buffer && !mem.kv_ssd)
+        check_single_split(p);
     if (split && ggml_backend_sched_get_n_splits(sched) == 1)
         split->link_prefetches(graph);
 #ifdef SLAVE_HAS_CUDA
@@ -438,6 +442,26 @@ Tensor *Plan::input(ggml_type type, int width, int rows) {
     return t;
 }
 void Plan::expand(Tensor *t) { ggml_build_forward_expand(graph, t); }
+// A GPU prefill graph must stay on one backend: every extra split costs a host sync and a
+// round trip through the single copy engine, behind the expert ring DMA. Name the first
+// node the scheduler moved off the GPU so a regression is visible immediately.
+void Plan::check_single_split(Pass p) const {
+    const int splits = ggml_backend_sched_get_n_splits(sched);
+    if (splits == 1) return;
+    const Tensor *off = nullptr;
+    for (int k = 0; k < ggml_graph_n_nodes(graph) && !off; ++k) {
+        auto *t = ggml_graph_node(graph, k);
+        if (ggml_backend_sched_get_tensor_backend(sched, t) != devices.fast()) off = t;
+    }
+    static bool reported = false;
+    if (!reported) {
+        reported = true;
+        std::fprintf(stderr, "warning: %s graph has %d backend splits (expected 1); first off-GPU node: %s %s\n",
+                     p == Pass::Prefill ? "prefill" : "warm prefill", splits,
+                     off ? ggml_op_desc(off) : "?", off ? off->name : "");
+    }
+    assert(splits == 1 && "GPU prefill graph must not split across backends");
+}
 Tensor *Plan::weight(int i, const char *name) const {
     return model.get(model.layer_name(i + s.first_layer, name));
 }
@@ -951,6 +975,10 @@ Tensor *Plan::ffn(int i, Tensor *x, Tensor **shared, Tensor **shared_gate) {
             *shared_gate = scalar;
             return static_cast<Tensor *>(nullptr);
         }
+        // The gate is a column view of the fused router projection. GPU unary kernels need a
+        // contiguous source; a strided one would put SIGMOID on the CPU and split the graph per layer.
+        if (devices.gpu && !ggml_is_contiguous(scalar))
+            scalar = ggml_cont(c, scalar);
         return ggml_mul(c, down, ggml_sigmoid(c, scalar));
     };
     // During preparation, exercise only the shared GPU expert when the routed
@@ -998,8 +1026,10 @@ Tensor *Plan::ffn(int i, Tensor *x, Tensor **shared, Tensor **shared_gate) {
         } else {
             output = split->finish_gated(c, routed, shared_expert(), nullptr, shared_x_q8, &prefill_scratch);
         }
+#ifdef SLAVE_HAS_METAL
         if (output->src[0] && slave_metal_handles(output->src[0]))
             ggml_backend_sched_set_tensor_backend(sched, output->src[0], devices.fast());
+#endif
         ggml_backend_sched_set_tensor_backend(sched, output, devices.fast());
         return output;
     }
