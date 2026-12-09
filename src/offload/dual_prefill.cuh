@@ -55,8 +55,11 @@ inline RingSegs single_ring_segment(const char *base, int experts = INT_MAX) {
 }
 
 constexpr int kDualTileTokens  = 32;
-constexpr int kDualSuperChunks = 3;
-constexpr int kDualSuperTokens = kDualTileTokens * kDualSuperChunks; // 96 tokens per CTA super-tile
+// A 64-token tile avoids reserving a third accumulator bank for experts
+// receiving about 64 tokens (2048 rows * top-8 / 256 experts). Validated
+// against 32/96-token tiles on SM120; the quantized dot products are unchanged.
+constexpr int kDualSuperChunks = 2;
+constexpr int kDualSuperTokens = kDualTileTokens * kDualSuperChunks;
 constexpr int kDualRowTile     = 32;
 constexpr int kDualSramStride  = 68; // 64 int32s + 4 pad => 272B/row (16B-aligned, bank-conflict-free)
 
@@ -161,7 +164,10 @@ __device__ __forceinline__ unsigned dual_signed_iq_word(unsigned magnitudes, uns
 template <DualQuantKind Kind>
 __device__ __forceinline__ void dual_init_quant_table(DualMmaSmem &s, int tid) {
     if constexpr (Kind == DualQuantKind::Iq3Xxs) {
-        for (int k = tid; k < 256; k += 128) s.grid[k] = iq3xxs_grid[k];
+        // Every IQ3_XXS magnitude is even (including the 62 outlier).
+        // Halving before the integer dot product removes one signed divide
+        // and an add per accumulator; the scale expression below is exact.
+        for (int k = tid; k < 256; k += 128) s.grid[k] = (iq3xxs_grid[k] >> 1) & 0x7f7f7f7fu;
     } else if constexpr (Kind == DualQuantKind::Iq3S) {
         for (int k = tid; k < 512; k += 128) s.grid[k] = iq3s_grid[k];
     }
@@ -373,10 +379,11 @@ __device__ __forceinline__ void dual_mma_superblock(
             const float dB1 = s.y_d[t1][sub];
 
             if constexpr (Kind == DualQuantKind::Iq3Xxs) {
-                const int s00 = (ls0 * C[0] + C[0] / 2) / 2;
-                const int s01 = (ls0 * C[1] + C[1] / 2) / 2;
-                const int s10 = (ls1 * C[2] + C[2] / 2) / 2;
-                const int s11 = (ls1 * C[3] + C[3] / 2) / 2;
+                const int scale0 = 2 * ls0 + 1, scale1 = 2 * ls1 + 1;
+                const int s00 = (scale0 * C[0]) / 2;
+                const int s01 = (scale0 * C[1]) / 2;
+                const int s10 = (scale1 * C[2]) / 2;
+                const int s11 = (scale1 * C[3]) / 2;
                 acc[n][0] += (d_row0 * dB0) * float(s00);
                 acc[n][1] += (d_row0 * dB1) * float(s01);
                 acc[n][2] += (d_row1 * dB0) * float(s10);
@@ -408,12 +415,22 @@ __device__ __forceinline__ const char *resolve_dual_expert_ptr(
         const char *slot_base, const RingSegs &ring, size_t expert_bytes, int cap, int ring_loc_base, int loc) {
     if (loc < cap) return slot_base + size_t(loc) * expert_bytes;
     const int rank = loc - ring_loc_base;
-    int s = 0;
-    while (s + 1 < ring.count && rank >= ring.start[s + 1]) ++s;
-    return ring.base[s] + size_t(rank - ring.start[s]) * expert_bytes;
+    const char *base = ring.base[0];
+    int first = ring.start[0];
+    // Constant indices keep the by-value ring descriptors in parameter space.
+    // A dynamic subscript forces each thread to copy both descriptors to a
+    // 208-byte local stack frame before resolving the expert's segment.
+    #pragma unroll
+    for (int s = 1; s < kRingMaxSegs; ++s) {
+        if (s < ring.count && rank >= ring.start[s]) {
+            base = ring.base[s];
+            first = ring.start[s];
+        }
+    }
+    return base + size_t(rank - first) * expert_bytes;
 }
 
-// Fused Dual-Base Grouped Gate + Up + SwiGLU + Q8_1 Quantization (INT8 TensorCore MMA, up to 96 tokens/CTA).
+// Fused Dual-Base Grouped Gate + Up + SwiGLU + Q8_1 Quantization (INT8 TensorCore MMA, kDualSuperTokens/CTA).
 // Launch: grid(inner / 32, max_tiles), block(32, 4), dynamic smem = sizeof(DualMmaSmem).
 template <DualQuantKind Kind>
 __global__ __launch_bounds__(128, 2) void dual_gate_up_mma_q8(
@@ -554,7 +571,7 @@ __global__ __launch_bounds__(128, 2) void dual_gate_up_mma_q8(
     }
 }
 
-// Fused Dual-Base Grouped Down Projection + Weighted Reduction (INT8 TensorCore MMA, up to 96 tokens/CTA).
+// Fused Dual-Base Grouped Down Projection + Weighted Reduction (INT8 TensorCore MMA, kDualSuperTokens/CTA).
 // Launch: grid((rows_out + 31) / 32, max_tiles), block(32, 4), dynamic smem = sizeof(DualMmaSmem).
 template <DualQuantKind Kind>
 __global__ __launch_bounds__(128, 3) void dual_down_mma(

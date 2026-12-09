@@ -9,6 +9,7 @@
 #include "backend/cuda/moe/gpu_moe.hpp"
 #ifdef SLAVE_HAS_CUDA
 #include "backend/cuda/gdn_conv.hpp"
+#include "backend/cuda/gdn_prefill.hpp"
 #include "backend/cuda/moe/router.hpp"
 #include "backend/cuda/round.hpp"
 #include "ggml-cuda.h"
@@ -758,6 +759,30 @@ Tensor *Plan::linear(int i, Tensor *x) {
     const int channels = int(kernel->ne[1]);
     auto *qkv = project(i, "attn_qkv.weight", x, false);
     const int slots = pass == Pass::Prefill ? 1 : std::min(n, mem.slots);
+#ifdef SLAVE_HAS_CUDA
+    if ((pass == Pass::Prefill || pass == Pass::WarmPrefill) && devices.gpu && !mem.host_buffer &&
+        s.hc > 1 && n >= 32 &&
+        d == 128 && hk == 16 && (hv == 32 || hv == 48) && history == 3 &&
+        kernel->type == GGML_TYPE_F32 && ggml_is_contiguous(kernel) &&
+        weight(i, "ssm_dt.bias")->type == GGML_TYPE_F32 && weight(i, "ssm_a")->type == GGML_TYPE_F32 &&
+        weight(i, "ssm_norm.weight")->type == GGML_TYPE_F32) {
+        auto *prepared = gdn_prefill_prepare(c, qkv, kernel, state.conv, snapshot_index(),
+            project(i, "ssm_alpha.weight", x, false), project(i, "ssm_beta.weight", x, false),
+            weight(i, "ssm_dt.bias"), weight(i, "ssm_a"), s.eps);
+        ggml_backend_sched_set_tensor_backend(sched, prepared, devices.fast());
+        auto *initial = state.updates
+            ? gdn_restore128(c, state.updates, record_control ? record_control : mem.update_control, hv, mem.slots)
+            : ggml_get_rows(c, state.recurrent, snapshot_index());
+        ggml_backend_sched_set_tensor_backend(sched, initial, devices.fast());
+        Tensor *next_state = nullptr, *next_history = nullptr;
+        auto *out = gdn_prefill_finish(c, prepared, initial, project(i, "attn_gate.weight", x, false),
+            weight(i, "ssm_norm.weight"), s.eps, true, &next_state, &next_history);
+        ggml_backend_sched_set_tensor_backend(sched, out->src[0], devices.fast());
+        expand(ggml_cpy(c, next_state, ggml_view_1d(c, state.recurrent, d*d*hv, 0)));
+        expand(ggml_cpy(c, next_history, ggml_view_1d(c, state.conv, history*channels, 0)));
+        return project(i, "ssm_out.weight", out);
+    }
+#endif
     Tensor *mixed;
     bool conv_normalized = false;
 #ifdef SLAVE_HAS_METAL

@@ -12,6 +12,7 @@
 #include "ggml-cuda.h"
 #include "backend/cuda/dispatch.hpp"
 #include "backend/cuda/round.hpp"
+#include "backend/cuda/prefill_ops.hpp"
 #include "backend/cuda/linear/dense.hpp"
 #include <atomic>
 #include <chrono>
@@ -99,6 +100,16 @@ Tensor *Plan::mix(Tensor *&x, int i, std::string name, Tensor **inject, Tensor *
 #endif
 #ifdef SLAVE_HAS_CUDA
     Tensor *packed_low = nullptr;
+    const bool prefill = rows >= 32 &&
+        (pass == Pass::Prefill || pass == Pass::WarmPrefill || pass == Pass::MtpSeed);
+    if (!normalized && prefill && devices.gpu && !mem.host_buffer &&
+        s.hidden == 2048 && s.hc == 4 && x->type == GGML_TYPE_F32 && ggml_is_contiguous(x) &&
+        gamma->type == GGML_TYPE_F32 && ggml_is_contiguous(gamma)) {
+        const bool post = inject && x->op == GGML_OP_DSV4_HC_POST && !x->src[3] &&
+            ggml_is_contiguous(x->src[1]) && x->src[0]->nb[0] == sizeof(float) && x->src[2]->nb[0] == sizeof(float);
+        auto *node = hc_prefill_norm(c, x, gamma, s.eps, normalized, post ? &x : nullptr);
+        ggml_backend_sched_set_tensor_backend(sched, node, devices.fast());
+    }
     if (!normalized && devices.gpu && rows <= 8 && s.hidden == 2048 && merged && merged->type == GGML_TYPE_Q8_0 &&
         merged->buffer && !ggml_backend_buffer_is_host(merged->buffer) && gamma->type == GGML_TYPE_F32 &&
         x->type == GGML_TYPE_F32 && ggml_is_contiguous(x)) {
@@ -126,7 +137,9 @@ Tensor *Plan::mix(Tensor *&x, int i, std::string name, Tensor **inject, Tensor *
 #endif
         if (!both) both = mm(merged, flattened);
 #ifdef SLAVE_HAS_CUDA
-        if (devices.gpu && rows <= 8) {
+        if (devices.gpu && (rows <= 8 ||
+            (prefill &&
+             both->type == GGML_TYPE_F32 && ggml_is_contiguous(both)))) {
             const bool pack = rank % 32 == 0 && rows <= 4;
             auto *node = hc_activate(c, both, s.hc, lo, injection, pack ? &packed_low : nullptr);
             ggml_backend_sched_set_tensor_backend(sched, node, devices.fast());
@@ -609,7 +622,7 @@ void Plan::qwen4() {
 #endif
     auto *output = mix(x, -1, "output_hc", nullptr, next_norm);
 #ifndef SLAVE_HAS_METAL
-    if (pass == Pass::Prefill)
+    if (pass == Pass::Prefill || pass == Pass::WarmPrefill)
         output = ggml_view_2d(c, output, s.hidden, 1, output->nb[1], (n - 1) * output->nb[1]);
 #endif
     picks = qwen4_pick(output);

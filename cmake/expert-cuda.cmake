@@ -29,6 +29,9 @@ target_sources(slave_inference PRIVATE
     src/backend/cpu/packed_experts.cpp
     src/backend/cuda/linear/dense.cu
     src/backend/cuda/gdn_conv.cu
+    src/backend/cuda/gdn_prefill.cu
+    src/backend/cuda/gdn_prefill_kernel.cu
+    src/backend/cuda/prefill_ops.cu
     src/backend/cuda/moe/router.cu
     src/backend/cuda/moe/iq_moe.cu
     src/backend/cuda/moe/gpu_moe.cpp
@@ -36,12 +39,16 @@ target_sources(slave_inference PRIVATE
     src/backend/cuda/round.cu)
 set_property(SOURCE
     src/backend/cuda/gdn_conv.cu
+    src/backend/cuda/gdn_prefill_kernel.cu
     src/backend/cuda/draft_top.cu
+    src/backend/cuda/prefill_ops.cu
     src/backend/cuda/round.cu
     src/backend/cuda/moe/router.cu
     src/backend/cuda/moe/iq_moe.cu
     APPEND PROPERTY COMPILE_OPTIONS --use_fast_math)
 configure_file("${PROJECT_SOURCE_DIR}/cmake/LICENSE.strata.txt" "${CMAKE_CURRENT_BINARY_DIR}/LICENSE.strata.txt" COPYONLY)
+configure_file("${PROJECT_SOURCE_DIR}/cmake/LICENSE.basalt.txt" "${CMAKE_CURRENT_BINARY_DIR}/LICENSE.basalt.txt" COPYONLY)
+configure_file("${PROJECT_SOURCE_DIR}/cmake/LICENSE.gdn-dependencies.txt" "${CMAKE_CURRENT_BINARY_DIR}/LICENSE.gdn-dependencies.txt" COPYONLY)
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64|X86_64)$")
     get_target_property(expert_cpu_flags ggml-cpu COMPILE_OPTIONS)
     list(FILTER expert_cpu_flags INCLUDE REGEX "^(-march=native|-mavx2|-mfma|/arch:AVX2|/arch:AVX512)$")

@@ -148,6 +148,9 @@ native::Vocab load_target(native::Devices &devices, native::Weights &model, cons
 #ifdef SLAVE_HAS_METAL
     warm_hc = model.architecture.graph == BlockGraph::HyperConnection && model.resident_backbone;
 #endif
+#ifdef SLAVE_HAS_CUDA
+    warm_hc = model.architecture.graph == BlockGraph::HyperConnection;
+#endif
     auto *first = model.find(warm_hc ? "blk.0.hc_attn_norm.weight" : "blk.0.attn_norm.weight");
     if (!devices.gpu || (!warm_hc && model.architecture.graph != BlockGraph::Hybrid) || !first || !first->buffer ||
         ggml_backend_buffer_is_host(first->buffer))
@@ -158,8 +161,14 @@ native::Vocab load_target(native::Devices &devices, native::Weights &model, cons
         // Its state is released before allocating the user's KV and snapshots.
         Shape shape(model);
         shape.layers = shape.warmup_layers();
-        const int window = kv_window(o.context, 1);
-        const int rows = std::min(window, warmup_rows);
+        int rows = std::min(o.context, warmup_rows);
+#ifdef SLAVE_HAS_CUDA
+        // Resolve the actual long-prompt kernel shapes before accepting input.
+        // Only up to four layers run; routed host experts are skipped and this
+        // scratch state is destroyed before allocating the user's context.
+        if (warm_hc) rows = std::min({o.context, o.prefill_rows, 2048});
+#endif
+        const int window = kv_window(o.context, rows);
         Memory scratch(devices, model, shape, window, 0, o.cpu_kv || cb.host_kv != nullptr, {}, false, {}, false);
         Plan prefill(devices, model, model, shape, scratch, nullptr, nullptr, Pass::WarmPrefill, rows, window);
         prefill.run(0, 0, std::vector<int>(rows, 0), nullptr);
