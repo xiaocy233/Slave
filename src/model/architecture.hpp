@@ -34,7 +34,8 @@ struct Architecture {
     const ChatFormat *chat;
 
     bool feature_draft() const { return graph == BlockGraph::FeatureDraft; }
-    bool accepts_feature_draft() const { return graph == BlockGraph::Hybrid; }
+    bool accepts_feature_draft() const { return graph == BlockGraph::Hybrid || graph == BlockGraph::HyperConnection; }
+    bool dflash2() const { return name == "dflash2"; }
     bool group_projections() const { return graph != BlockGraph::HyperConnection; }
     std::string key(const char *field) const { return name + "." + field; }
 };
@@ -50,6 +51,7 @@ struct Shape {
     int layers, hidden, heads, kv_heads, head_dim, rot, experts, used, state_dim, k_groups, v_groups;
     int interval, window, mtp_layers, first_layer = 0;
     float eps, base;
+    bool draft_causal = false;
     std::vector<int> swa, recurrent, taps;
     int hc = 1, ple_layer = -1, ngram = 0, per_gram = 0, eos = 0, index_budget = 0, index_heads = 0,
         index_dim = 0;

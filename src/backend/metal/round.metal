@@ -337,6 +337,33 @@ kernel void sm_conv4_save(device float *bank, device const float *qkv, constant 
     bank[slot + 2] = qkv[size_t(rows - 1) * qstride + ch];
 }
 
+// Keep each head's convolution in registers through Q/K normalization.
+// Values use the same convolution and SiLU but do not normalize.
+kernel void sm_conv4_norm_prefill(device float *out,device const float *qkv,
+                                 device const float4 *filter,device const float *bank,
+                                 device const int *back,constant uint *a,
+                                 uint2 group [[threadgroup_position_in_grid]],
+                                 ushort lane [[thread_index_in_simdgroup]]) {
+    uint ch=group.x*128+lane*4,row=group.y,channels=a[0],stride=a[2];
+    float4 y;
+#pragma unroll
+    for(uint j=0;j<4;++j){
+        ulong base=ulong(*back)*3*channels+3*(ch+j);
+        float x0=row>=3?qkv[ulong(row-3)*stride+ch+j]:bank[base+row];
+        float x1=row>=2?qkv[ulong(row-2)*stride+ch+j]:bank[base+row+1];
+        float x2=row>=1?qkv[ulong(row-1)*stride+ch+j]:bank[base+row+2];
+        float x3=qkv[ulong(row)*stride+ch+j];
+        float v=dot(float4(x0,x1,x2,x3),filter[ch+j]);
+        y[j]=v/(1.f+exp(-v));
+    }
+    if(ch<a[4]){
+        float sum=simd_sum(dot(y,y));
+        float inv=1.f/sqrt(sum/128.f+as_type<float>(a[5])/128.f);
+        y=(y*inv)*0.08838834764831845f;
+    }
+    *(device float4*)(out+ulong(row)*channels+ch)=y;
+}
+
 // The anchor is always committed. Later recurrent states differ by one rank-one
 // update per head and token. Reapply only the updates selected by rollback.
 inline float4 sm_committed(float4 state, device const float *updates, device const int *control,
@@ -595,6 +622,18 @@ kernel void sm_gate_norm(device float *out,device const float *input,device cons
         out[start+i]=input[start+i]*inv*scale[i]*((a[4] ? 1.f : z)/(1+exp(-z)));
     }
 }
+kernel void sm_gate_norm_half(device half *out,device const float *input,device const float *gate,device const float *scale,
+                              constant uint *a,uint2 g [[threadgroup_position_in_grid]],uint lane [[thread_index_in_simdgroup]]) {
+    float sum=0;
+    uint start=(g.y*a[1]+g.x)*a[0],gate_start=g.y*a[2]+g.x*a[0];
+    for(uint i=lane;i<a[0];i+=32){float v=input[start+i];sum+=v*v;}
+    float inv=rsqrt(simd_sum(sum)/a[0]+as_type<float>(a[3]));
+    for(uint i=lane;i<a[0];i+=32){
+        float z=gate[gate_start+i];
+        float v=input[start+i]*inv*scale[i]*((a[4]?1.f:z)/(1+exp(-z)));
+        out[start+i]=half(clamp(v,-65504.f,65504.f));
+    }
+}
 
 kernel void sm_add_norm(device float *out, device const float *residual, device const float *branch,
                         device const float *scale, constant uint4 &a, uint r [[threadgroup_position_in_grid]],
@@ -735,6 +774,14 @@ kernel void sm_mtp_subset_q6k(device Tile *out, device const MtpQ6Block *weights
     }
 }
 
+kernel void sm_qsa_selected_mask(device half *mask, device const int *selected, constant uint3 &a,
+                                 uint row [[threadgroup_position_in_grid]],uint tid [[thread_index_in_threadgroup]]) {
+    for(uint c=tid;c<a.y;c+=128)mask[ulong(row)*a.y+c]=-INFINITY;
+    threadgroup_barrier(mem_flags::mem_device);
+    for(uint c=tid;c<a.z;c+=128){int id=selected[ulong(row)*a.z+c];
+        if(id>=0&&uint(id)<a.y)mask[ulong(row)*a.y+id]=half(0);}
+}
+
 kernel void sm_hc_activate(device float *out, device const float *both, constant uint *a,
                            uint2 p [[thread_position_in_grid]]) {
     uint rank = a[0], hc = a[1], rows = a[2], stride = a[3], has_inj = a[4];
@@ -790,12 +837,23 @@ kernel void sm_hc_combine_norm(device float *out, device const float *residual, 
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         float4 inv_rms = sh_sum4[0];
+        if (a[7] == 2 && tid < 4)
+            (out + total + total / 2)[size_t(r) * 4 + tid] = inv_rms[tid];
         device const float4 *gm4 = (device const float4 *)gamma;
         device float4 *norm4 = (device float4 *)(out + total + size_t(r) * 4 * 2048);
         for (ushort s = 0; s < 4; ++s) {
             uint off = uint(s) * 512;
-            norm4[off + tid] = (va[s] * inv_rms[s]) * gm4[off + tid];
-            norm4[off + tid + 256] = (vb[s] * inv_rms[s]) * gm4[off + tid + 256];
+            float4 na = (va[s] * inv_rms[s]) * gm4[off + tid];
+            float4 nb = (vb[s] * inv_rms[s]) * gm4[off + tid + 256];
+            if (a[7] != 2) {
+                norm4[off + tid] = na;
+                norm4[off + tid + 256] = nb;
+            }
+            if (a[7] == 2) {
+                device half4 *hp = (device half4 *)(out + total) + size_t(r) * 2048;
+                hp[off + tid] = half4(clamp(na, float4(-65504), float4(65504)));
+                hp[off + tid + 256] = half4(clamp(nb, float4(-65504), float4(65504)));
+            }
         }
         return;
     }
@@ -830,6 +888,13 @@ kernel void sm_hc_combine_norm(device float *out, device const float *residual, 
     float inv_rms = sh_sum[0];
     device const float *gm = gamma + size_t(stream) * hidden;
     device float *norm_out = out + total + base;
+    if (a[7] == 2) {
+        if (tid == 0) (out + total + total / 2)[size_t(r) * hc + stream] = inv_rms;
+        device half *hp = (device half *)(out + total) + base;
+        for (uint i = tid; i < hidden; i += 256)
+            hp[i] = half(clamp((comb_out[i] * inv_rms) * gm[i], -65504.0f, 65504.0f));
+        return;
+    }
     norm_out[tid +    0] = (v0 * inv_rms) * gm[tid +    0];
     norm_out[tid +  256] = (v1 * inv_rms) * gm[tid +  256];
     norm_out[tid +  512] = (v2 * inv_rms) * gm[tid +  512];
@@ -838,6 +903,7 @@ kernel void sm_hc_combine_norm(device float *out, device const float *residual, 
     norm_out[tid + 1280] = (v5 * inv_rms) * gm[tid + 1280];
     norm_out[tid + 1536] = (v6 * inv_rms) * gm[tid + 1536];
     norm_out[tid + 1792] = (v7 * inv_rms) * gm[tid + 1792];
+
 }
 
 kernel void sm_route_top8(device int *out, device const float *logits, constant uint4 &a,
@@ -1860,6 +1926,15 @@ kernel void sm_qsa_sparse_attn_reduce(device float *out, device const float *par
 
 // Pure-register FP32 state GDN prefill scan (4 x hv threadgroups, 8.25 KB threadgroup memory, 1 barrier/token).
 // Each lane (0..31) owns one v-row (rg * 32 + lane); each simdgroup (0..3) owns 8 float4 k-columns (sg * 8 .. sg * 8 + 7).
+
+// SIMD-local FP32 GDN scan: four lanes share a state row, eight rows per
+// SIMD group. Reductions never cross SIMD groups, so synchronization is only
+// needed when staging the next 16 tokens, not in the recurrent token loop.
+// The row partition follows the approach used in Splash's prefill GDN scan;
+// retain Slave's FP32 inputs, head mapping, rollback state and output scaling.
+#ifndef SM_GDN_TB
+#define SM_GDN_TB 16
+#endif
 kernel void sm_gdn_chunk128(device float *out, device const float4 *q, device const float4 *k,
                             device const float *v, device const float *alpha, device const float *beta,
                             device const float *bias, device const float *rate, device float4 *bank,
@@ -1867,14 +1942,16 @@ kernel void sm_gdn_chunk128(device float *out, device const float4 *q, device co
                             uint2 group [[threadgroup_position_in_grid]],
                             uint lane [[thread_index_in_simdgroup]],
                             uint sg [[simdgroup_index_in_threadgroup]]) {
-    constexpr uint TB = 16;
+    constexpr uint TB = SM_GDN_TB;
     uint rg = group.x;
     uint head = group.y;
     uint hk = a[0], hv = a[1], total_tokens = a[2];
     if (rg >= 4 || head >= hv) return;
     uint h = head % hk;
-    uint row = rg * 32 + lane;
-    uint vec_base = sg * 8;
+    uint local_row = sg * 8 + lane / 4;
+    uint row = rg * 32 + local_row;
+    uint vec_base = (lane % 4) * 8;
+    uint tid = sg * 32 + lane;
     uint slot_stride = hv * 128 * 32;
     device float *updates = (device float *)(bank + slot_stride);
 
@@ -1882,7 +1959,6 @@ kernel void sm_gdn_chunk128(device float *out, device const float4 *q, device co
     threadgroup float4 ks[TB][32];
     threadgroup float  vs[TB][32];
     threadgroup float4 gk[TB];
-    threadgroup float2 red[2][4][32];
 
     float b_val = bias[head], r_val = rate[head];
     float4 st[8];
@@ -1903,7 +1979,6 @@ kernel void sm_gdn_chunk128(device float *out, device const float4 *q, device co
             float4 kv = k[size_t(t) * a[4] + h * 32 + lane];
             qs[tt][lane] = qv;
             ks[tt][lane] = kv;
-            vs[tt][lane] = v[size_t(t) * a[7] + head * 128 + row];
             float kq = simd_sum(dot(kv, qv));
             if (lane == 0) {
                 float logit = alpha[size_t(t) * a[5] + head] + b_val;
@@ -1913,11 +1988,12 @@ kernel void sm_gdn_chunk128(device float *out, device const float4 *q, device co
                 gk[tt] = float4(decay, bt, kq, 0.0f);
             }
         }
+        for (uint i = tid; i < nb * 32; i += 128)
+            vs[i / 32][i % 32] = v[size_t(t0 + i / 32) * a[7] + head * 128 + rg * 32 + i % 32];
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         for (uint tt = 0; tt < nb; ++tt) {
             uint t = t0 + tt;
-            uint slot = t & 1u;
             float ka = 0.0f, qa = 0.0f;
 #pragma clang loop unroll(full)
             for (ushort w = 0; w < 8; ++w) {
@@ -1929,13 +2005,14 @@ kernel void sm_gdn_chunk128(device float *out, device const float4 *q, device co
                 qa = fma(s4.x, q4.x, qa); qa = fma(s4.y, q4.y, qa);
                 qa = fma(s4.z, q4.z, qa); qa = fma(s4.w, q4.w, qa);
             }
-            red[slot][sg][lane] = float2(ka, qa);
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            float2 s_tot = (red[slot][0][lane] + red[slot][1][lane]) + (red[slot][2][lane] + red[slot][3][lane]);
+            float2 s_tot(ka, qa);
+#pragma clang loop unroll(full)
+            for (ushort shift = 1; shift < 4; shift <<= 1)
+                s_tot += simd_shuffle_xor(s_tot, shift);
             float4 g_b = gk[tt];
             float decay = g_b.x;
-            float delta = (vs[tt][lane] - decay * s_tot.x) * g_b.y;
-            if (sg == 0) {
+            float delta = (vs[tt][local_row] - decay * s_tot.x) * g_b.y;
+            if (lane % 4 == 0) {
                 out[(size_t(t) * hv + head) * 128 + row] = fma(decay, s_tot.y, delta * g_b.z) * rsqrt(128.0f);
             }
 #pragma clang loop unroll(full)

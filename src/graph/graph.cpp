@@ -1,4 +1,5 @@
 #include "graph.hpp"
+#include "dflash_ops.hpp"
 #ifdef SLAVE_HAS_METAL
 #include "backend/metal/dispatch.h"
 #include "backend/metal/replay.h"
@@ -51,7 +52,7 @@ Memory::Memory(Devices &d, const Weights &w, const Shape &s, int cap, int width,
 #else
             const bool compact = (w.resident_backbone || s.hc > 1) && (!s.experts || s.hc > 1) && width > 1;
 #endif
-            if (compact && d.gpu && capture_final && width > 0 && width < 16 &&
+            if (compact && d.gpu && (capture_final || (s.hc > 1 && !taps.empty())) && width > 0 && width < 16 &&
                 !host_kv && !cb.host_kv && !cb.place && !cb.keep && s.state_dim == 128) {
                 auto *bias = w.find(Weights::layer_name(i, "ssm_dt.bias"));
                 auto *rate = w.find(Weights::layer_name(i, "ssm_a"));
@@ -83,7 +84,7 @@ Memory::Memory(Devices &d, const Weights &w, const Shape &s, int cap, int width,
                 l.index_keys = ggml_new_tensor_2d(a, GGML_TYPE_F16, s.index_dim, ring_cap);
                 l.pooled_index_keys = ggml_new_tensor_2d(a, GGML_TYPE_F16, s.index_dim, max_groups);
             } else {
-                l.k = ggml_new_tensor_2d(a, GGML_TYPE_F16, s.kv_heads * s.head_dim, cap);
+                l.k = ggml_new_tensor_2d(a, GGML_TYPE_F16, s.kv_heads * s.head_dim, w.architecture.dflash2() ? std::min(cap, s.window) : cap);
                 l.v = ggml_dup_tensor(a, l.k);
                 if (!s.ratios.empty() && (cap > s.index_budget || growing) && ratio > 0) {
 #if defined(SLAVE_HAS_CUDA) || defined(SLAVE_HAS_METAL)
@@ -116,7 +117,8 @@ Memory::Memory(Devices &d, const Weights &w, const Shape &s, int cap, int width,
     }
     if (capture_final)
         final_hidden =
-            ggml_new_tensor_2d(fast_arena.get(), GGML_TYPE_F32, s.hidden * s.hc, std::min(std::max(prefill_rows, slots), cap));
+            ggml_new_tensor_2d(fast_arena.get(), GGML_TYPE_F32, s.hidden * s.hc,
+                              std::min(std::max(prefill_rows, slots), cap));
     if (capture_final && w.mtp_vocab_tiles)
         proposal_tiles = ggml_new_tensor_1d(fast_arena.get(), GGML_TYPE_I32, w.mtp_vocab_tiles);
     if (s.first_layer) {
@@ -312,6 +314,8 @@ Plan::Plan(Devices &d, const Weights &m, const Weights &t, const Shape &shape, M
         inject();
     else if (s.first_layer)
         mtp();
+    else if (model.architecture.dflash2())
+        dflash2();
     else if (model.architecture.graph == BlockGraph::HyperConnection)
         qwen4();
     else
@@ -481,7 +485,8 @@ Tensor *Plan::mm(Tensor *w, Tensor *x) {
 #ifdef SLAVE_HAS_METAL
     if (auto it = model.router_words.find(w); it != model.router_words.end())
         w = it->second;
-    if (devices.gpu && (pass == Pass::Prefill || pass == Pass::WarmPrefill)) {
+    if (devices.gpu && (pass == Pass::Prefill || pass == Pass::WarmPrefill ||
+                        (pass == Pass::Inject && model.architecture.dflash2()))) {
         if (auto *out = metal_dense_gemm(c, w, x, prefill_scratch)) {
             ggml_backend_sched_set_tensor_backend(sched, out, devices.fast());
             return out;
@@ -620,8 +625,10 @@ Tensor *Plan::rope(Tensor *x) {
 }
 Tensor *Plan::cache(Tensor *store, Tensor *x) {
     auto *rows = ggml_reshape_2d(c, x, s.head_dim * s.kv_heads, n);
-    auto *updated = ggml_set_rows(c, store, rows, positions);
+    auto *indices = model.architecture.dflash2() ? dflash_positions(c, positions, int(store->ne[1])) : positions;
+    auto *updated = ggml_set_rows(c, store, rows, indices);
     expand(updated);
+    if (model.architecture.dflash2()) return updated;
     return ggml_view_3d(c, updated, s.head_dim, s.kv_heads, window,
                         ggml_row_size(store->type, s.head_dim), store->nb[1], 0);
 }
@@ -656,8 +663,15 @@ Tensor *Plan::attention(int i, Tensor *x) {
         s.heads % s.kv_heads == 0 && (s.heads / s.kv_heads) <= 16) {
         auto *idx_dep = store_index_keys(i, x);
         auto *sel_ids = qsa_select(i, x, idx_dep);
-        auto *a = metal_qsa_sparse_attn(c, q, k, v, sel_ids, 1.f / std::sqrt(float(s.head_dim)));
-        if (a->op_params[6] == SM_QSA_SPARSE_ATTN_REDUCE)
+        Tensor *a = nullptr;
+        if (n >= 256 && window <= 2048) {
+            auto *visible = metal_qsa_selected_mask(c, sel_ids, window);
+            ggml_backend_sched_set_tensor_backend(sched, visible, devices.fast());
+            a = ggml_flash_attn_ext(c, ggml_permute(c, q, 0, 2, 1, 3),
+                ggml_permute(c, k, 0, 2, 1, 3), ggml_permute(c, v, 0, 2, 1, 3), visible,
+                1.f / std::sqrt(float(s.head_dim)), 0, 0);
+        } else a = metal_qsa_sparse_attn(c, q, k, v, sel_ids, 1.f / std::sqrt(float(s.head_dim)), prefill_scratch);
+        if (a->op == GGML_OP_CUSTOM && a->op_params[6] == SM_QSA_SPARSE_ATTN_REDUCE)
             ggml_backend_sched_set_tensor_backend(sched, a->src[0], devices.fast());
         ggml_backend_sched_set_tensor_backend(sched, a, devices.fast());
         a = ggml_reshape_2d(c, a, s.head_dim * s.heads, n);
@@ -790,7 +804,9 @@ Tensor *Plan::linear(int i, Tensor *x) {
         history == 3 && kernel->type == GGML_TYPE_F32 &&
         kernel->buffer && !ggml_backend_buffer_is_host(kernel->buffer) && qkv->nb[0] == sizeof(float) &&
         ggml_is_contiguous(state.conv)) {
-        mixed = metal_conv4(c, qkv, kernel, state.conv, snapshot_index(), slots);
+        conv_normalized = slots == 1 && n >= 32 && d == 128;
+        mixed = metal_conv4(c, qkv, kernel, state.conv, snapshot_index(), slots,
+                            conv_normalized ? 2 * d * hk : 0, s.eps);
         ggml_backend_sched_set_tensor_backend(sched, mixed, devices.fast());
     } else
 #endif
@@ -832,7 +848,8 @@ Tensor *Plan::linear(int i, Tensor *x) {
                            project(i, "ssm_alpha.weight", x, false), project(i, "ssm_beta.weight", x, false),
                            weight(i, "ssm_dt.bias"), weight(i, "ssm_a"),
                            state.updates ? state.updates : state.recurrent,
-                           state.updates ? mem.update_control : snapshot_index(), state.updates ? mem.slots : 0, chunked);
+                           state.updates ? mem.update_control : snapshot_index(), state.updates ? mem.slots : 0, chunked,
+                           prefill_scratch);
         ggml_backend_sched_set_tensor_backend(sched, attn, devices.fast());
     } else
 #endif
@@ -908,7 +925,11 @@ Tensor *Plan::linear(int i, Tensor *x) {
     if (devices.gpu && (pass == Pass::Verify || pass == Pass::Prefill || pass == Pass::WarmPrefill) &&
         weight(i, "ssm_norm.weight")->type == GGML_TYPE_F32 && z->nb[1] == d * sizeof(float) &&
         ggml_is_contiguous(attn)) {
-        auto *out = metal_gate_norm(c, attn, z, weight(i, "ssm_norm.weight"), s.eps, s.hc > 1);
+        auto *ow = weight(i, "ssm_out.weight");
+        const bool packed = n >= 256 && sm_device_has_mpp() &&
+            (pass == Pass::Prefill || pass == Pass::WarmPrefill) && ow->type == GGML_TYPE_Q8_0 &&
+            ggml_is_matrix(ow) && ggml_is_contiguous(ow) && ow->buffer && !ggml_backend_buffer_is_host(ow->buffer);
+        auto *out = metal_gate_norm(c, attn, z, weight(i, "ssm_norm.weight"), s.eps, s.hc > 1, packed);
         ggml_backend_sched_set_tensor_backend(sched, out, devices.fast());
         return project(i, "ssm_out.weight", ggml_reshape_2d(c, out, d * hv, n));
     }
@@ -1278,6 +1299,7 @@ void Plan::build() {
     }
 }
 void Plan::inject() {
+    if (model.architecture.dflash2() && !direct_features) seed_rows = input(GGML_TYPE_I32, n);
     std::vector<Tensor *> views;
     for (int layer : s.taps) {
         if (direct_features) {
@@ -1287,12 +1309,13 @@ void Plan::inject() {
         } else {
             auto *f = source->layers.at(layer).feature;
             if (!f) throw std::runtime_error("DFlash target feature missing");
-            views.push_back(ggml_view_2d(c, f, s.hidden, n, f->nb[1], 0));
+            views.push_back(seed_rows ? ggml_get_rows(c, f, seed_rows) : ggml_view_2d(c, f, s.hidden, n, f->nb[1], 0));
         }
     }
     Tensor *joined = nullptr;
 #ifdef SLAVE_HAS_METAL
-    if (devices.gpu && target.resident_backbone && views.size() >= 2 && views.size() <= 8) {
+    if (devices.gpu && (target.resident_backbone || model.architecture.dflash2()) &&
+        views.size() >= 2 && views.size() <= 8) {
         joined = metal_features(c, views.data(), views.size());
         ggml_backend_sched_set_tensor_backend(sched, joined, devices.fast());
     } else
@@ -1771,7 +1794,9 @@ std::vector<int> Runner::run(Pass p, int pos, int rollback, std::span<const int>
     if (ids.empty() || pos < 0 || size_t(pos) + ids.size() > size_t(memory.capacity) || rollback < 0 ||
         rollback >= memory.slots)
         throw std::runtime_error("Native block outside context bounds");
-    const int hint = ((p == Pass::Prefill || (p == Pass::MtpSeed && ids.size() > 8)) && prefill_window_hint > 1024)
+    const bool dense_prefix = p == Pass::Prefill &&
+                              shape.index_budget > 0 && pos + int(ids.size()) <= shape.index_budget;
+    const int hint = (!dense_prefix && (p == Pass::Prefill || (p == Pass::MtpSeed && ids.size() > 8)) && prefill_window_hint > 1024)
                          ? std::max(pos + int(ids.size()), std::min(memory.capacity, prefill_window_hint))
                          : 0;
     const int end = std::max({pos + int(ids.size()), target.minimum_graph_window, hint});

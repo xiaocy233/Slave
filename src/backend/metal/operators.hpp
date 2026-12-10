@@ -3,7 +3,8 @@
 namespace slave::native {
 ggml_tensor *metal_hc_combine(ggml_context *, ggml_tensor *residual, ggml_tensor *output, ggml_tensor *inject);
 ggml_tensor *metal_hc_combine_norm(ggml_context *, ggml_tensor *residual, ggml_tensor *output, ggml_tensor *inject,
-                                   ggml_tensor *gamma, float eps, ggml_tensor *&combined, ggml_tensor *&normalized);
+                                   ggml_tensor *gamma, float eps, ggml_tensor *&combined, ggml_tensor *&normalized,
+                                   ggml_tensor **packed_normalized = nullptr, bool compact = false);
 ggml_tensor *metal_hc_q8_mix(ggml_context *, ggml_tensor *up, ggml_tensor *lo, ggml_tensor *normalized);
 ggml_tensor *metal_expert_hc_combine(ggml_context *, ggml_tensor *residual, ggml_tensor *down,
                                      ggml_tensor *weights, ggml_tensor *s_down, ggml_tensor *s_gate,
@@ -22,10 +23,12 @@ ggml_tensor *metal_qsa_relu_sum(ggml_context *, ggml_tensor *scores, int groups,
 ggml_tensor *metal_qsa_select_cells(ggml_context *, ggml_tensor *scores, ggml_tensor *positions,
                                     int n_sel, int pool, int top, ggml_tensor *dependency = nullptr);
 ggml_tensor *metal_qsa_sparse_attn(ggml_context *, ggml_tensor *q, ggml_tensor *k_cache, ggml_tensor *v_cache,
-                                   ggml_tensor *sel_ids, float scale);
+                                   ggml_tensor *sel_ids, float scale, ggml_tensor *&scratch);
+ggml_tensor *metal_qsa_selected_mask(ggml_context *, ggml_tensor *sel_ids, int window);
 ggml_tensor *metal_gdn128(ggml_context *c, ggml_tensor *q, ggml_tensor *k, ggml_tensor *v,
                           ggml_tensor *alpha, ggml_tensor *beta, ggml_tensor *bias, ggml_tensor *rate,
-                          ggml_tensor *storage, ggml_tensor *control, int update_slots, bool chunked = false);
+                          ggml_tensor *storage, ggml_tensor *control, int update_slots, bool chunked,
+                          ggml_tensor *&scratch);
 ggml_tensor *metal_restore_gdn(ggml_context *, ggml_tensor *bank, ggml_tensor *updates, ggml_tensor *control, int slots);
 ggml_tensor *metal_mtp_pick(ggml_context *, ggml_tensor *head, ggml_tensor *hidden);
 ggml_tensor *metal_select_tiles(ggml_context *, ggml_tensor *partial, int num_tiles, int rows, int top_k);
@@ -47,10 +50,12 @@ ggml_tensor *metal_expert_sum(ggml_context *, ggml_tensor *down, ggml_tensor *we
                               ggml_tensor *live);
 ggml_tensor *metal_live_ids(ggml_context *, ggml_tensor *ids, ggml_tensor *live);
 ggml_tensor *metal_conv4(ggml_context *, ggml_tensor *qkv, ggml_tensor *kernel, ggml_tensor *bank,
-                         ggml_tensor *back, int slots = -1);
+                         ggml_tensor *back, int slots = -1, int norm_columns = 0, float eps = 0);
 ggml_tensor *metal_gate_norm(ggml_context *, ggml_tensor *attention, ggml_tensor *gate, ggml_tensor *scale,
-                             float eps, bool sigmoid);
+                             float eps, bool sigmoid, bool packed_half = false);
 ggml_tensor *metal_dense_gemm(ggml_context *, ggml_tensor *w, ggml_tensor *x, ggml_tensor *&scratch_slot);
+ggml_tensor *metal_dense_hc_mix(ggml_context *, ggml_tensor *w, ggml_tensor *x, ggml_tensor *normalized,
+                               ggml_tensor *&scratch_slot);
 ggml_tensor *metal_moe_prefill(ggml_context *, ggml_tensor *&scratch_slot,
                                ggml_tensor *x, ggml_tensor *ids, ggml_tensor *weights,
                                ggml_tensor *res_gate, ggml_tensor *res_up, ggml_tensor *res_down,

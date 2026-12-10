@@ -44,7 +44,14 @@ enum slave_metal_op {
     SM_EXPERT_DONE,
     SM_MOE_GU_PREFILL,
     SM_MOE_DN_PREFILL,
-    SM_DENSE_GEMM
+    SM_DENSE_GEMM,
+    SM_QSA_SELECTED_MASK,
+    SM_DFLASH_CONV,
+    SM_DFLASH_POSITIONS,
+    SM_DFLASH_GATHER_KV,
+    SM_DFLASH_MASK,
+    SM_DFLASH_CANDIDATES,
+    SM_DFLASH_SELECT
 };
 #define SLAVE_METAL_TAG 0x534d544c
 static inline bool slave_metal_handles(const struct ggml_tensor *t) {
@@ -76,7 +83,8 @@ struct SmMoePrefillOffsets {
         n_ent = r * t;
         n_blocks = (n_ent + 255u) / 256u;
         max_tiles = (n_ent + 15u) / 16u + ne;
-        max_rows = max_tiles * 16u;
+        // Allow full matrix-tile reads at the final padded expert.
+        max_rows = max_tiles * 16u + 112u;
 
         size_t cur = 0;
         off_hs    = cur; cur += align256(size_t(max_rows) * inner * sizeof(uint16_t));
@@ -108,6 +116,21 @@ struct SmDenseGemmOffsets {
         off_xh = 0;
         off_wh = align256(size_t(M) * K * sizeof(uint16_t));
         scratch_bytes = off_wh + align256(size_t(N) * K * sizeof(uint16_t));
+    }
+};
+
+struct SmQsaGroupOffsets {
+    uint32_t groups, list_stride;
+    size_t off_queries, off_k, off_v, off_scales, scratch_bytes;
+    void init(uint32_t rows, uint32_t window, uint32_t heads, bool quantized = false, uint32_t query_group = 2) {
+        groups = (rows + query_group - 1) / query_group;
+        list_stride = 1 + 2 * ((window + 3) / 4);
+        off_queries = SmDenseGemmOffsets::align256(size_t(groups) * list_stride * sizeof(uint32_t));
+        scratch_bytes = off_queries + SmDenseGemmOffsets::align256(size_t(groups) * heads * query_group * 8 * 256 * sizeof(uint16_t));
+        off_k = scratch_bytes;
+        off_v = off_k + (quantized ? SmDenseGemmOffsets::align256(size_t(window)*heads*256) : 0);
+        off_scales = off_v + (quantized ? SmDenseGemmOffsets::align256(size_t(window)*heads*256) : 0);
+        scratch_bytes = off_scales + (quantized ? SmDenseGemmOffsets::align256(size_t(window)*heads*8) : 0);
     }
 };
 #endif

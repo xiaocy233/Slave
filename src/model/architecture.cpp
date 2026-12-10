@@ -15,6 +15,7 @@ const Architecture architectures[] = {
     {"qwen35moe", BlockGraph::Hybrid, &qwen_experts, true, 4, "post_attention_norm.weight", &qwen_chat},
     {"qwen4exp", BlockGraph::HyperConnection, &qwen_experts, true, 4, "post_attention_norm.weight", &qwen4_chat},
     {"dflash", BlockGraph::FeatureDraft, nullptr, false, 1, "ffn_norm.weight", nullptr},
+    {"dflash2", BlockGraph::FeatureDraft, nullptr, false, 1, "ffn_norm.weight", nullptr},
 };
 } // namespace
 
@@ -57,6 +58,7 @@ Shape::Shape(const Weights &m, bool head_only) {
     eps = m.real(k + "attention.layer_norm_rms_epsilon", 1e-6f);
     base = m.real(k + "rope.freq_base", 10000);
     window = m.number(k + "attention.sliding_window", 0);
+    draft_causal = arch.dflash2() && m.number(k + "attention.causal", 0);
     swa = m.integers(k + "attention.sliding_window_pattern");
     taps = m.integers(k + "target_layers");
     recurrent = m.integers(k + "attention.recurrent_layers");

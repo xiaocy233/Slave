@@ -260,8 +260,25 @@ struct Session::State {
                 if (auto_mtp) width = 6;
 #endif
             } else {
+                const bool df2 = draft_weights->architecture.dflash2();
+                if (df2) {
+                    Shape shape(*draft_weights);
+                    if (draft_weights->number("dflash2.converter_revision", 0) != 1 ||
+                        draft_weights->text("dflash2.target_architecture") != model.architecture.name ||
+                        draft_weights->text("dflash2.target_capture") != "next_layer_mix" ||
+                        model.architecture.graph != BlockGraph::HyperConnection ||
+                        draft_weights->number("dflash2.vocab_size") != vocab.size() ||
+                        shape.hidden != 2048 || shape.heads != 16 || shape.kv_heads != 2 || shape.head_dim != 128 ||
+                        shape.window != 2048 || !shape.draft_causal ||
+                        draft_weights->number("dflash2.selector_rank") != 256 ||
+                        draft_weights->number("dflash2.selector_top_k") != 16)
+                        throw std::runtime_error("Incompatible Qwen4 DFlash2 checkpoint");
+                    for (int tap : shape.taps) if (tap < 0 || tap + 1 >= model.dimensions.target_blocks())
+                        throw std::runtime_error("DFlash2 next-layer capture is outside target layers");
+                } else if (model.architecture.graph == BlockGraph::HyperConnection)
+                    throw std::runtime_error("Qwen4 requires DFlash2 next-layer-mix features");
                 if (o.width < 0 && devices.gpu && (mixed || resident_round(model)))
-                    width = gpu_dflash_width;
+                    width = df2 ? 7 : gpu_dflash_width;
                 taps = draft_weights->integers(draft_weights->architecture.key("target_layers"));
                 mask = draft_weights->number("tokenizer.ggml.mask_token_id");
                 width = std::min(width, draft_weights->number(draft_weights->architecture.key("block_size")) - 1);
@@ -481,7 +498,7 @@ struct Session::State {
                      experts->resident_slots() < model.dimensions.experts &&
                      (model.architecture.graph == BlockGraph::Hybrid || q4_proposal);
 #endif
-        const bool joined_round = devices.gpu && draft && width > 0 && width < 8 &&
+        const bool joined_round = devices.gpu && draft && !(drafter && drafter->architecture.dflash2()) && width > 0 && width < 8 &&
                                   ((!split_active && resident_round(model)) || joined_mtp) &&
                                   !cb.keep && !cb.place && !target->memory.host_buffer &&
                                   !draft->memory.host_buffer;
@@ -830,6 +847,28 @@ slave_result Session::State::append(const std::string &text, int limit, std::str
         const int first_len = std::min(o.prefill_rows, prompt - position);
         target->advise_ple(position, std::span<const int>(history).subspan(position, first_len));
     }
+    auto seed_chunk = [&](int pos, std::span<const int> chunk, bool discard_stage) {
+        constexpr int slice_rows = 256;
+        if (drafter && drafter->architecture.dflash2()) {
+            const int off = std::clamp(prompt - (draft->shape.window - 1) - pos, 0, int(chunk.size()));
+            if (off < int(chunk.size()))
+                draft->run(Pass::Inject, pos + off, 0, chunk.subspan(off), nullptr, nullptr, off);
+        } else if (mtp && int(chunk.size()) > slice_rows) {
+            for (int off = 0; off < int(chunk.size());) {
+                const int rem = int(chunk.size()) - off;
+                int slen = std::min(slice_rows, rem);
+                if (rem > slen && rem - slen <= 8) slen = rem / 2;
+                draft->run(Pass::MtpSeed, pos + off, 0, chunk.subspan(off, slen), nullptr, nullptr, off);
+                off += slen;
+            }
+        } else {
+            draft->run(mtp ? Pass::MtpSeed : Pass::Inject, pos, 0, chunk);
+        }
+        if (discard_stage) {
+            ggml_backend_synchronize(devices.fast());
+            draft->release_prefill_plans();
+        }
+    };
     while (position < prompt) {
         const int chunk_len = std::min(o.prefill_rows, prompt - position);
         auto chunk = std::span<const int>(history).subspan(position, chunk_len);
@@ -861,25 +900,7 @@ slave_result Session::State::append(const std::string &text, int limit, std::str
         // The target conditioning states live in Memory. Once the target's
         // first-token result has returned, its activation arena can be reused.
         if (discard_stage) target->release_prefill_plans();
-        if (draft) {
-            constexpr int kMtpSeedSliceRows = 256;
-            if (mtp && int(chunk.size()) > kMtpSeedSliceRows) {
-                for (int off = 0; off < int(chunk.size());) {
-                    const int rem = int(chunk.size()) - off;
-                    int slen = std::min(kMtpSeedSliceRows, rem);
-                    if (rem > slen && rem - slen <= 8)
-                        slen = rem / 2;
-                    draft->run(Pass::MtpSeed, position + off, 0, chunk.subspan(off, slen), nullptr, nullptr, off);
-                    off += slen;
-                }
-            } else {
-                draft->run(mtp ? Pass::MtpSeed : Pass::Inject, position, 0, chunk);
-            }
-            if (discard_stage) {
-                ggml_backend_synchronize(devices.fast());
-                draft->release_prefill_plans();
-            }
-        }
+        if (draft) seed_chunk(position, chunk, discard_stage);
         position += int(chunk.size());
         rollback = 0;
     }
@@ -1045,6 +1066,9 @@ slave_result Session::State::append(const std::string &text, int limit, std::str
             block.resize(draft_width + 1, mask);
             auto proposal = draft->run(score ? Pass::ProposeScored : Pass::Propose, position, 0, block,
                                        score ? &confidence : nullptr);
+            if (proposal.size() != size_t(draft_width) ||
+                std::any_of(proposal.begin(), proposal.end(), [&](int id) { return id < 0 || id >= vocab.size(); }))
+                throw std::runtime_error("DFlash returned invalid proposal IDs");
             std::copy(proposal.begin(), proposal.end(), block.begin() + 1);
         } else {
             auto proposal = lookup(history, k);
@@ -1137,7 +1161,7 @@ slave_result Session::State::append(const std::string &text, int limit, std::str
     } else {
         last_decode_cpu_assignments = 0;
     }
-    result.mode = mtp ? "mtp" : draft ? "dflash" : width ? "lookup" : "target";
+    result.mode = mtp ? "mtp" : draft ? (drafter && drafter->architecture.dflash2() ? "dflash2" : "dflash") : width ? "lookup" : "target";
     result.prompt_tokens = prompt;
     result.generated = int(history.size()) - prompt;
     result.rounds = rounds;

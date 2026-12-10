@@ -5,9 +5,13 @@ get_target_property(metal_sources ggml-metal SOURCES)
 set(metal_ext "${PROJECT_SOURCE_DIR}/src/backend/metal")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${metal_ext}/round.metal")
 file(READ "${metal_ext}/round.metal" shader)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${metal_ext}/dflash.metal")
+file(READ "${metal_ext}/dflash.metal" dflash_shader)
+file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/slave-dflash-shader.h"
+     CONTENT "static const char slave_dflash_shader[] = R\"MSL(#include <metal_stdlib>\nusing namespace metal;\n${dflash_shader})MSL\";" @ONLY)
 file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/slave-metal-shader.h"
      CONTENT "static const char slave_shader[] = R\"MSL(${shader})MSL\";" @ONLY)
-foreach(name IN ITEMS ggml-metal-common.cpp ggml-metal-device.m ggml-metal-context.m ggml-metal-device.cpp ggml-metal-ops.cpp)
+foreach(name IN ITEMS ggml-metal-common.cpp ggml-metal-device.m ggml-metal-context.m ggml-metal-device.cpp ggml-metal-ops.cpp ggml-metal.cpp)
     file(READ "${metal_dir}/${name}" source)
     if(name STREQUAL "ggml-metal-common.cpp")
         set(m_check [=[bool ggml_mem_ranges_check(ggml_mem_ranges_t mrs, const ggml_tensor * tensor) {
@@ -79,13 +83,14 @@ foreach(name IN ITEMS ggml-metal-common.cpp ggml-metal-device.m ggml-metal-conte
     switch (op->op_params[6]) {
         case SM_EXPERT_BEGIN: return i == 4;
         case SM_CONV4:        return i == 2;
-        case SM_GDN128:
-        case SM_GDN_CHUNK128:     return i == 7;
+        case SM_GDN128:          return i == 7;
+        case SM_GDN_CHUNK128:     return i == 7 || i == 9;
         case SM_PLE_CONV:
         case SM_QSA_WRITE_RING:
         case SM_QSA_POOL_KEYS:    return i == 1;
         case SM_QSA_UPDATE_INDEX: return i == 1 || i == 2;
         case SM_DENSE_GEMM:       return i == 2;
+        case SM_QSA_SPARSE_ATTN:  return i == 4;
         case SM_MOE_GU_PREFILL:   return i == 3;
         case SM_MOE_DN_PREFILL:   return i == 1;
         default:              return false;
@@ -101,6 +106,10 @@ bool ggml_mem_ranges_add(ggml_mem_ranges_t mrs, const ggml_tensor * tensor) {
             }
         }
     }]=])
+    elseif(name STREQUAL "ggml-metal.cpp")
+        # Keep CPU/GPU mailbox updates on separate 128-byte cache lines.
+        set(marker "    return 32;\n\n    GGML_UNUSED(buft);")
+        set(replacement "    return 128;\n\n    GGML_UNUSED(buft);")
     elseif(name STREQUAL "ggml-metal-context.m")
         set(marker "enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph * gf) {")
         set(replacement "#include \"context.inc\"\n${marker}\n    if (!ctx->has_error && slave_metal_plan_graph(ctx,gf)) return GGML_STATUS_SUCCESS;")
@@ -176,6 +185,12 @@ endforeach()
 include("${CMAKE_CURRENT_LIST_DIR}/metal-masked-mv.cmake")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${metal_ext}/prefill_mpp.metal")
 file(READ "${metal_ext}/prefill_mpp.metal" mpp_source)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${metal_ext}/qsa_grouped.metal")
+file(READ "${metal_ext}/qsa_grouped.metal" qsa_grouped_source)
+string(APPEND mpp_source "\n${qsa_grouped_source}")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${metal_ext}/gdn_pipeline.metal")
+file(READ "${metal_ext}/gdn_pipeline.metal" gdn_pipeline_source)
+string(APPEND mpp_source "\n${gdn_pipeline_source}")
 set(mpp_shader "${headers}\n${mpp_source}")
 string(REGEX REPLACE "#(pragma once|include \"(common|dequantize)[.]h\")" "" mpp_shader "${mpp_shader}")
 file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/slave-metal-mpp-shader.h"

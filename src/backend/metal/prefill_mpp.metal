@@ -29,6 +29,8 @@ kernel void sm_coop_layout(device int *out [[buffer(0)]], ushort lane [[thread_i
 template [[host_name("sm_coop_layout_16_64_32")]] kernel decltype(sm_coop_layout<16, 64, 32>) sm_coop_layout<16, 64, 32>;
 template [[host_name("sm_coop_layout_16_32_32")]] kernel decltype(sm_coop_layout<16, 32, 32>) sm_coop_layout<16, 32, 32>;
 template [[host_name("sm_coop_layout_16_16_32")]] kernel decltype(sm_coop_layout<16, 16, 32>) sm_coop_layout<16, 16, 32>;
+template [[host_name("sm_coop_layout_32_16_32")]] kernel decltype(sm_coop_layout<32, 16, 32>) sm_coop_layout<32, 16, 32>;
+template [[host_name("sm_coop_layout_32_32_32")]] kernel decltype(sm_coop_layout<32, 32, 32>) sm_coop_layout<32, 32, 32>;
 
 // ---- 1. QSA Sparse Flash Attention via Metal 4 MPP matmul2d -------------------------------------------------------
 kernel void sm_qsa_flash_mpp(device float *out [[buffer(0)]],
@@ -202,6 +204,9 @@ kernel void sm_qsa_flash_mpp(device float *out [[buffer(0)]],
     }
 }
 
+// Gather sparse KV tiles cooperatively before QK/PV instead of fetching their
+// elements through each matrix accumulator's register layout.
+
 // ---- 2. Dense Prefill GEMM (act_f16 + once-per-chunk dq_f16 + zero-loop dynamic-K matmul2d) ------------------------
 struct SmActF16Args {
     uint K;
@@ -275,10 +280,60 @@ kernel void sm_gemm_f16(device half *A [[buffer(0)]],
     op.run(mA, mB, mY);
 }
 
+template<int TN>
+inline void sm_gemm_tail_tile(device half *x,device half *w,device float *y,
+                              constant SmGemmArgs &a,uint2 g) {
+    tensor<device half,dextents<int32_t,2>,tensor_inline> X(x,dextents<int32_t,2>(a.K,a.M));
+    tensor<device half,dextents<int32_t,2>,tensor_inline> W(w,dextents<int32_t,2>(a.K,a.N));
+    tensor<device float,dextents<int32_t,2>,tensor_inline> Y(y,dextents<int32_t,2>(a.N,a.M));
+    constexpr auto desc=matmul2d_descriptor(128,TN,dynamic_length_v<int>,false,true,false);
+    matmul2d<desc,execution_simdgroups<4>> mm;
+    auto xx=X.slice(0,int(g.y)*128),ww=W.slice(0,int(g.x)*64);
+    auto yy=Y.slice(int(g.x)*64,int(g.y)*128);
+    mm.run(xx,ww,yy);
+}
+// The merged HC down/injection has 260 columns. Its last four columns
+// should not run a padded 64-column matrix tile.
+kernel void sm_gemm_f16_tail(device half *x [[buffer(0)]],device half *w [[buffer(1)]],
+                             device float *y [[buffer(2)]],constant SmGemmArgs &a [[buffer(3)]],
+                             uint2 g [[threadgroup_position_in_grid]]) {
+    if(int(g.x)*64+64<=a.N) sm_gemm_tail_tile<64>(x,w,y,a,g);
+    else sm_gemm_tail_tile<8>(x,w,y,a,g);
+}
+
+
 template [[host_name("sm_gemm_f16_64_64_4")]]   kernel decltype(sm_gemm_f16<64, 64, 4>)   sm_gemm_f16<64, 64, 4>;
 template [[host_name("sm_gemm_f16_128_64_4")]]  kernel decltype(sm_gemm_f16<128, 64, 4>)  sm_gemm_f16<128, 64, 4>;
 template [[host_name("sm_gemm_f16_64_128_4")]]  kernel decltype(sm_gemm_f16<64, 128, 4>)  sm_gemm_f16<64, 128, 4>;
 template [[host_name("sm_gemm_f16_64_32_4")]]   kernel decltype(sm_gemm_f16<64, 32, 4>)   sm_gemm_f16<64, 32, 4>;
+
+// Each SIMD group computes one HC stream; reduce the four gate projections
+// after a single GEMM pass, preserving the FP32 normalization and mix order.
+template<int Rows,int Cols=64>
+kernel void sm_dense_hc_stream(device half *X [[buffer(0)]],device half *W [[buffer(1)]],
+                               device float *Y [[buffer(2)]],constant SmGemmArgs &a [[buffer(3)]],
+                               device const float *normalized [[buffer(4)]],device const float *gamma [[buffer(5)]],
+                               device const float *inv_rms [[buffer(6)]],uint2 tg [[threadgroup_position_in_grid]],
+                               ushort tid [[thread_index_in_threadgroup]],ushort sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float gates[4*Rows*Cols];
+    tensor<device half,dextents<int,2>,tensor_inline> tx(X,dextents<int,2>(a.K,a.M)),tw(W,dextents<int,2>(a.K,a.N));
+    tensor<threadgroup float,dextents<int,2>,tensor_inline> dest(gates+sg*Rows*Cols,dextents<int,2>(Cols,Rows));
+    constexpr auto desc=matmul2d_descriptor(Rows,Cols,dynamic_length_v<int>,false,true,false);
+    matmul2d<desc,execution_simdgroup> mm;
+    auto x=tx.slice(0,int(tg.y)*Rows),w=tw.slice(0,int(sg)*2048+int(tg.x)*Cols);
+    auto g=dest.template slice<Cols,Rows>(0,0);
+    auto projected=mm.template get_destination_cooperative_tensor<decltype(x),decltype(w),float>();
+    mm.run(x,w,projected);projected.store(g);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for(uint i=tid;i<Rows*Cols;i+=128){uint row=tg.y*Rows+i/Cols,col=tg.x*Cols+i%Cols;if(row>=uint(a.M))continue;
+        float sum=0;
+        for(uint s=0;s<4;++s){float norm=normalized[ulong(row)*8192+s*2048+col];
+            if(a.pad)norm=(norm*inv_rms[ulong(row)*4+s])*gamma[s*2048+col];
+            sum=fma(norm,1.f/(1.f+exp(-gates[s*Rows*Cols+i])),sum);}
+        Y[ulong(row)*2048+col]=sum*.25f;
+    }
+}
+template [[host_name("sm_dense_hc_narrow")]] kernel decltype(sm_dense_hc_stream<32,16>) sm_dense_hc_stream<32,16>;
 
 // ---- 3. Grouped Ragged-Tile MoE Prefill (v6 COOP_K4 register-direct Gate+Up & Down) --------------------------------
 struct SmMoePlanArgs {
@@ -469,7 +524,7 @@ template <> struct SmFmt<SMF_Q8_0>    { enum { TAB = 1 }; };
 template <> struct SmFmt<SMF_Q4_K>    { enum { TAB = 1 }; };
 template <> struct SmFmt<SMF_Q5_K>    { enum { TAB = 1 }; };
 template <> struct SmFmt<SMF_Q6_K>    { enum { TAB = 1 }; };
-template <> struct SmFmt<SMF_IQ3_XXS> { enum { TAB = 256 + 32 }; };
+template <> struct SmFmt<SMF_IQ3_XXS> { enum { TAB = 256 }; };
 template <> struct SmFmt<SMF_IQ3_S>   { enum { TAB = 512 }; };
 template <> struct SmFmt<SMF_IQ2_S>   { enum { TAB = 2048 }; };
 template <> struct SmFmt<SMF_IQ4_NL>  { enum { TAB = 256 }; };
@@ -487,12 +542,10 @@ static inline float sm_rdh(device const uchar *p) {
 }
 static inline half4 sm_w4_signed(uint g, uint s, float sc) {
     const uchar4 v = as_type<uchar4>(g);
-    const float4 q = float4((s & 1u) ? -float(v[0]) : float(v[0]),
-                            (s & 2u) ? -float(v[1]) : float(v[1]),
-                            (s & 4u) ? -float(v[2]) : float(v[2]),
-                            (s & 8u) ? -float(v[3]) : float(v[3]));
-    return half4(q * sc);
+    const half4 q = half4(float4(v) * sc);
+    return select(q, -q, bool4(s & 1u, s & 2u, s & 4u, s & 8u));
 }
+static inline uint sm_signs7(uint index) { return index | ((popcount(index) & 1u) << 7); }
 static inline void sm_scale_min_k4(int j, device const uchar *q, thread float &s, thread float &m) {
     if (j < 4) {
         s = float(q[j] & 63);
@@ -510,8 +563,6 @@ static inline float4 sm_nib4(uint v, int hi) {
 template <int F> static inline void sm_load_tab(threadgroup uint *, ushort, ushort) {}
 template <> inline void sm_load_tab<SMF_IQ3_XXS>(threadgroup uint *tab, ushort tid, ushort nth) {
     for (int i = tid; i < 256; i += nth) tab[i] = iq3xxs_grid[i];
-    threadgroup uchar *ks = (threadgroup uchar *)(tab + 256);
-    for (int i = tid; i < 128; i += nth) ks[i] = ksigns_iq2xs[i];
 }
 template <> inline void sm_load_tab<SMF_IQ3_S>(threadgroup uint *tab, ushort tid, ushort nth) {
     for (int i = tid; i < 512; i += nth) tab[i] = iq3s_grid[i];
@@ -594,11 +645,10 @@ template <> struct SmW8<SMF_IQ3_XXS> {
         device const uchar *bl = row + (k >> 8) * 98;
         const int ib = (k & 255) >> 5, l = (k & 31) >> 3, hh = (k & 7) >> 2;
         const uint aux = sm_rd32(bl + 2 + 64 + 4 * ib);
-        threadgroup const uchar *ks = (threadgroup const uchar *)(tab + 256);
         const float sc = sm_rdh(bl) * (0.5f + float(aux >> 28)) * 0.5f;
         device const uchar *qs = bl + 2 + 8 * ib + hh;
-        const uint s0 = uint(ks[(aux >> (7 * l)) & 127]);
-        const uint s1 = uint(ks[(aux >> (7 * (l + 2))) & 127]);
+        const uint s0 = sm_signs7((aux >> (7 * l)) & 127);
+        const uint s1 = sm_signs7((aux >> (7 * (l + 2))) & 127);
         a = sm_w4_signed(tab[qs[2 * l]], hh ? (s0 >> 4) : s0, sc);
         b = sm_w4_signed(tab[qs[2 * l + 4]], hh ? (s1 >> 4) : s1, sc);
     }
@@ -679,110 +729,6 @@ struct SmMoeGuArgs {
     uint  pad;
 };
 
-template <int F, int MS, int TN, int TK, int SG>
-kernel void sm_moe_gu6(device const uchar *W_gate_res [[buffer(0)]],
-                       device const uchar *W_up_res [[buffer(1)]],
-                       device const uchar *W_gate_stg [[buffer(2)]],
-                       device const uchar *W_up_stg [[buffer(3)]],
-                       device const half *XS [[buffer(4)]],
-                       device half *HS [[buffer(5)]],
-                       device const int2 *tiles [[buffer(6)]],
-                       device const int *expert_loc [[buffer(7)]],
-                       constant SmMoeGuArgs &a [[buffer(8)]],
-                       uint3 tg [[threadgroup_position_in_grid]],
-                       ushort sg [[simdgroup_index_in_threadgroup]],
-                       ushort lane [[thread_index_in_simdgroup]],
-                       ushort tid [[thread_index_in_threadgroup]]) {
-    constexpr int TM = 16;
-    threadgroup float ot[SG][TM * TN];
-    threadgroup uint tab[SmFmt<F>::TAB];
-    sm_load_tab<F>(tab, tid, SG * 32);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    const int2 tl = tiles[tg.y];
-    const int e = tl.x & 0xFFFF, nsub = tl.x >> 16, row0 = tl.y, n0 = (int(tg.x) * SG + int(sg)) * TN;
-    const int loc = expert_loc[e];
-    if (loc == -1) {
-        for (int s = 0; s < nsub && s < MS; ++s) {
-            for (int it = lane; it < TM * TN; it += 32) {
-                const int m = it / TN, f = it - m * TN;
-                HS[ulong(row0 + s * 16 + m) * a.n_ff + uint(n0 + f)] = half(0.0h);
-            }
-        }
-        return;
-    }
-
-    device const uchar *g0 = ((loc >= 0) ? (W_gate_res + ulong(loc) * a.res_g_stride)
-                                         : (W_gate_stg + ulong(-2 - loc) * a.stg_g_stride)) + ulong(n0) * a.gu_row;
-    device const uchar *u0 = ((loc >= 0) ? (W_up_res + ulong(loc) * a.res_u_stride)
-                                         : (W_up_stg + ulong(-2 - loc) * a.stg_u_stride)) + ulong(n0) * a.gu_row;
-
-    constexpr auto desc = matmul2d_descriptor(TM, TN, TK, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
-    matmul2d<desc, execution_simdgroup> op;
-    tensor<device half, dextents<int32_t, 2>, tensor_inline> tX((device half *)XS, dextents<int32_t, 2>(a.n_embd, 1 << 30));
-    auto rg = op.template get_right_input_cooperative_tensor<half, half, float>();
-    auto ru = op.template get_right_input_cooperative_tensor<half, half, float>();
-    auto tA = tX.template slice<TK, TM>(0, row0);
-#define SM_MM6_DST op.template get_destination_cooperative_tensor< \
-    __tensor_ops_detail::__remove_addrspace_t<decltype(tA)>, \
-    __tensor_ops_detail::__remove_addrspace_t<decltype(rg)>, float>()
-    auto accg0 = SM_MM6_DST; auto accu0 = SM_MM6_DST;
-    auto accg1 = SM_MM6_DST; auto accu1 = SM_MM6_DST;
-    auto accg2 = SM_MM6_DST; auto accu2 = SM_MM6_DST;
-    auto accg3 = SM_MM6_DST; auto accu3 = SM_MM6_DST;
-#undef SM_MM6_DST
-
-    for (uint16_t i = 0; i < accg0.get_capacity(); ++i) {
-        if (accg0.is_valid_element(i)) {
-            accg0[i] = 0.0f; accu0[i] = 0.0f;
-            if (MS > 1) { accg1[i] = 0.0f; accu1[i] = 0.0f; }
-            if (MS > 2) { accg2[i] = 0.0f; accu2[i] = 0.0f; }
-            if (MS > 3) { accg3[i] = 0.0f; accu3[i] = 0.0f; }
-        }
-    }
-
-    for (int k0 = 0; k0 < int(a.n_embd); k0 += TK) {
-        const uint16_t half_cap = rg.get_capacity() / 2;
-#pragma clang loop unroll(full)
-        for (uint16_t i = 0; i < half_cap; i += 4) {
-            const auto ix = rg.get_multidimensional_index(i);
-            const int k = k0 + ix[0], n = ix[1];
-            half4 wg, wu, wg2, wu2;
-            SmW8<F>::run(g0 + ulong(n) * a.gu_row, k, tab, wg, wg2);
-            SmW8<F>::run(u0 + ulong(n) * a.gu_row, k, tab, wu, wu2);
-            rg[i] = wg.x; rg[i + 1] = wg.y; rg[i + 2] = wg.z; rg[i + 3] = wg.w;
-            ru[i] = wu.x; ru[i + 1] = wu.y; ru[i + 2] = wu.z; ru[i + 3] = wu.w;
-            const uint16_t j = i + half_cap;
-            rg[j] = wg2.x; rg[j + 1] = wg2.y; rg[j + 2] = wg2.z; rg[j + 3] = wg2.w;
-            ru[j] = wu2.x; ru[j + 1] = wu2.y; ru[j + 2] = wu2.z; ru[j + 3] = wu2.w;
-        }
-        tA = tX.template slice<TK, TM>(k0, row0);
-        op.run(tA, rg, accg0); op.run(tA, ru, accu0);
-        if (MS > 1 && nsub > 1) { tA = tX.template slice<TK, TM>(k0, row0 + 16); op.run(tA, rg, accg1); op.run(tA, ru, accu1); }
-        if (MS > 2 && nsub > 2) { tA = tX.template slice<TK, TM>(k0, row0 + 32); op.run(tA, rg, accg2); op.run(tA, ru, accu2); }
-        if (MS > 3 && nsub > 3) { tA = tX.template slice<TK, TM>(k0, row0 + 48); op.run(tA, rg, accg3); op.run(tA, ru, accu3); }
-    }
-
-    tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline> tO(ot[sg], dextents<int32_t, 2>(TN, TM));
-#define SM_MM6_OUT(S, AG, AU) \
-    if (MS > S && nsub > S) { \
-        for (uint16_t i = 0; i < AG.get_capacity(); ++i) \
-            if (AG.is_valid_element(i)) { const float g = AG[i]; AG[i] = (g / (1.0f + exp(-g))) * AU[i]; } \
-        simdgroup_barrier(mem_flags::mem_threadgroup); \
-        AG.store(tO); \
-        simdgroup_barrier(mem_flags::mem_threadgroup); \
-        for (int it = lane; it < TM * TN; it += 32) { \
-            const int m = it / TN, f = it - m * TN; \
-            HS[ulong(row0 + S * 16 + m) * a.n_ff + uint(n0 + f)] = sm_hsat(ot[sg][it]); \
-        } \
-    }
-    SM_MM6_OUT(0, accg0, accu0)
-    SM_MM6_OUT(1, accg1, accu1)
-    SM_MM6_OUT(2, accg2, accu2)
-    SM_MM6_OUT(3, accg3, accu3)
-#undef SM_MM6_OUT
-}
-
 struct SmMoeDnArgs {
     ulong res_d_stride;
     ulong stg_d_stride;
@@ -792,112 +738,229 @@ struct SmMoeDnArgs {
     uint  pad;
 };
 
-template <int F, int MS, int TN, int TK, int SG>
-kernel void sm_moe_down6(device const uchar *W_down_res [[buffer(0)]],
-                         device const uchar *W_down_stg [[buffer(1)]],
-                         device const half *HS [[buffer(2)]],
-                         device half *YE [[buffer(3)]],
-                         device const int2 *tiles [[buffer(4)]],
-                         device const int *expert_loc [[buffer(5)]],
-                         constant SmMoeDnArgs &a [[buffer(6)]],
-                         uint3 tg [[threadgroup_position_in_grid]],
-                         ushort sg [[simdgroup_index_in_threadgroup]],
-                         ushort lane [[thread_index_in_simdgroup]],
-                         ushort tid [[thread_index_in_threadgroup]]) {
-    constexpr int TM = 16;
-    threadgroup float ot[SG][TM * TN];
-    threadgroup uint tab[SmFmt<F>::TAB];
-    sm_load_tab<F>(tab, tid, SG * 32);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    const int2 tl = tiles[tg.y];
-    const int e = tl.x & 0xFFFF, nsub = tl.x >> 16, row0 = tl.y, n0 = (int(tg.x) * SG + int(sg)) * TN;
-    const int loc = expert_loc[e];
-    if (loc == -1) {
-        for (int s = 0; s < nsub && s < MS; ++s) {
-            for (int it = lane; it < TM * TN; it += 32) {
-                const int m = it / TN, d = it - m * TN;
-                YE[ulong(row0 + s * 16 + m) * a.n_embd + uint(n0 + d)] = half(0.0h);
+// Stage a K=32 weight slice in SIMD-local shared memory. This follows Splash's
+// staged-tile organization, while decoding Slave's original GGUF layout and
+// retaining Slave's FP32 accumulators and activation rounding.
+template <int F, int R>
+inline auto sm_moe_staged_acc(device const uchar *w, uint row_bytes, uint K,
+                              device half *x, uint row0, uint n0,
+                              threadgroup half *stage, threadgroup uint *tab,
+                              ushort lane) {
+    tensor<device half, dextents<int32_t, 2>, tensor_inline> tx(x + ulong(row0)*K, dextents<int32_t,2>(K,R));
+    tensor<threadgroup half, dextents<int32_t,2>, tensor_inline> tw(stage,dextents<int32_t,2>(32,32));
+    constexpr auto desc=matmul2d_descriptor(R,32,32,false,true,false,matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc,execution_simdgroup> op;
+    auto a=tx.template slice<32,R>(0,0);
+    auto b=tw.template slice<32,32>(0,0);
+    auto acc=op.template get_destination_cooperative_tensor<decltype(a),decltype(b),float>();
+    for(ushort i=0;i<acc.get_capacity();++i) acc[i]=0.0f;
+    device const uchar *col=w+ulong(n0+lane)*row_bytes;
+    auto block_at=[&](uint k,uint bytes)->device const uchar* {
+        return col+(k>>8)*bytes;
+    };
+    if constexpr (F == SMF_IQ3_XXS || F == SMF_IQ3_S) {
+        tensor<threadgroup half,dextents<int32_t,2>,tensor_inline> tw1(stage+1024,dextents<int32_t,2>(32,32));
+        auto b1=tw1.template slice<32,32>(0,0);
+        uint2 payload;uint aux,high=0;float scale;
+        auto load=[&](uint k){
+            device const uchar *block=block_at(k,F==SMF_IQ3_XXS?98:110);
+            uint ib=(k&255)>>5;
+            payload=uint2(sm_rd32(block+2+8*ib),sm_rd32(block+6+8*ib));
+            if constexpr(F==SMF_IQ3_XXS) {
+                aux=sm_rd32(block+66+4*ib);scale=sm_rdh(block)*(0.5f+float(aux>>28))*0.5f;
+            } else {
+                aux=sm_rd32(block+74+4*ib);high=block[66+ib];
+                scale=sm_rdh(block)*float(1+2*((block[106+(ib>>1)]>>(4*(ib&1)))&15));
             }
+        };
+        load(0);
+        for(uint k=0;k<K;k+=32){
+            const uint slot=((k/32)&1);
+            threadgroup half4 *dst=(threadgroup half4*)(stage+slot*1024+lane*32);
+            uchar4 q0=as_type<uchar4>(payload.x),q1=as_type<uchar4>(payload.y);
+#pragma unroll
+            for(uint j=0;j<8;++j){
+                uint sign,index=j<4?q0[j]:q1[j-4];
+                if constexpr(F==SMF_IQ3_XXS)sign=sm_signs7((aux>>(7*(j/2)))&127);
+                else {sign=(aux>>(8*(j/2)))&255;index|=((high>>j)&1)<<8;}
+                dst[j]=sm_w4_signed(tab[index],(j&1)?sign>>4:sign,scale);
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            if(k+32<K)load(k+32);
+            a=tx.template slice<32,R>(k,0);
+            if(slot)op.run(a,b1,acc);else op.run(a,b,acc);
         }
-        return;
+        return acc;
     }
-
-    device const uchar *w0 = ((loc >= 0) ? (W_down_res + ulong(loc) * a.res_d_stride)
-                                         : (W_down_stg + ulong(-2 - loc) * a.stg_d_stride)) + ulong(n0) * a.d_row;
-
-    constexpr auto desc = matmul2d_descriptor(TM, TN, TK, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
-    matmul2d<desc, execution_simdgroup> op;
-    tensor<device half, dextents<int32_t, 2>, tensor_inline> tH((device half *)HS, dextents<int32_t, 2>(a.n_ff, 1 << 30));
-    auto rw = op.template get_right_input_cooperative_tensor<half, half, float>();
-    auto tA = tH.template slice<TK, TM>(0, row0);
-#define SM_MM6_DST op.template get_destination_cooperative_tensor< \
-    __tensor_ops_detail::__remove_addrspace_t<decltype(tA)>, \
-    __tensor_ops_detail::__remove_addrspace_t<decltype(rw)>, float>()
-    auto acc0 = SM_MM6_DST;
-    auto acc1 = SM_MM6_DST;
-    auto acc2 = SM_MM6_DST;
-    auto acc3 = SM_MM6_DST;
-#undef SM_MM6_DST
-
-    for (uint16_t i = 0; i < acc0.get_capacity(); ++i) {
-        if (acc0.is_valid_element(i)) {
-            acc0[i] = 0.0f;
-            if (MS > 1) acc1[i] = 0.0f;
-            if (MS > 2) acc2[i] = 0.0f;
-            if (MS > 3) acc3[i] = 0.0f;
+    if constexpr (F==SMF_IQ4_XS || F==SMF_Q4_K) {
+        tensor<threadgroup half,dextents<int32_t,2>,tensor_inline> tw1(stage+1024,dextents<int32_t,2>(32,32));
+        auto b1=tw1.template slice<32,32>(0,0);
+        uint4 payload0,payload1;float scale,minimum;uint high=0;
+        auto load=[&](uint k) {
+            device const uchar *block=block_at(k,F==SMF_IQ4_XS?136:144);
+            uint ib=(k&255)/32;
+            device const uchar *codes;
+            if constexpr(F==SMF_IQ4_XS) {
+                uint hi=*(device const ushort*)(block+2);
+                int factor=int((block[4+ib/2]>>(4*(ib&1)))&15)|int(((hi>>(2*ib))&3)<<4);
+                scale=sm_rdh(block)*float(factor-32);codes=block+8+16*ib;
+            } else {
+                float s,m;sm_scale_min_k4(ib,block+4,s,m);
+                scale=sm_rdh(block)*s;minimum=sm_rdh(block+2)*m;high=ib&1;codes=block+16+32*(ib/2);
+                payload1=uint4(sm_rd32(codes+16),sm_rd32(codes+20),sm_rd32(codes+24),sm_rd32(codes+28));
+            }
+            payload0=uint4(sm_rd32(codes),sm_rd32(codes+4),sm_rd32(codes+8),sm_rd32(codes+12));
+        };
+        load(0);
+        for(uint k=0;k<K;k+=32) {
+            uint slot=((k/32)&1);threadgroup half4 *dest=(threadgroup half4*)(stage+slot*1024+lane*32);
+            if constexpr(F==SMF_IQ4_XS) {
+#pragma unroll
+                for(uint j=0;j<4;++j) {
+                    uchar4 bytes=as_type<uchar4>(payload0[j]);float4 lo,hi;
+#pragma unroll
+                    for(uint c=0;c<4;++c){half2 v=as_type<half2>(tab[bytes[c]]);lo[c]=float(v.x);hi[c]=float(v.y);}
+                    dest[j]=half4(lo*scale);dest[j+4]=half4(hi*scale);
+                }
+            } else {
+#pragma unroll
+                for(uint j=0;j<4;++j) {
+                    dest[j]=half4(scale*sm_nib4(payload0[j],high)-minimum);
+                    dest[j+4]=half4(scale*sm_nib4(payload1[j],high)-minimum);
+                }
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            if(k+32<K)load(k+32);
+            a=tx.template slice<32,R>(k,0);
+            if(slot)op.run(a,b1,acc);else op.run(a,b,acc);
         }
+        return acc;
     }
-
-    for (int k0 = 0; k0 < int(a.n_ff); k0 += TK) {
-        const uint16_t half_cap = rw.get_capacity() / 2;
-#pragma clang loop unroll(full)
-        for (uint16_t i = 0; i < half_cap; i += 4) {
-            const auto ix = rw.get_multidimensional_index(i);
-            half4 w, w2;
-            SmW8<F>::run(w0 + ulong(ix[1]) * a.d_row, k0 + ix[0], tab, w, w2);
-            rw[i] = w.x; rw[i + 1] = w.y; rw[i + 2] = w.z; rw[i + 3] = w.w;
-            const uint16_t j = i + half_cap;
-            rw[j] = w2.x; rw[j + 1] = w2.y; rw[j + 2] = w2.z; rw[j + 3] = w2.w;
+    for(uint k=0;k<K;k+=32) {
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+#pragma unroll
+        for(uint j=0;j<4;++j) {
+            half4 v0,v1;
+            SmW8<F>::run(col,k+j*4,tab,v0,v1);
+            *(threadgroup half4*)(stage+lane*32+j*4)=v0;
+            *(threadgroup half4*)(stage+lane*32+j*4+16)=v1;
         }
-        tA = tH.template slice<TK, TM>(k0, row0);
-        op.run(tA, rw, acc0);
-        if (MS > 1 && nsub > 1) { tA = tH.template slice<TK, TM>(k0, row0 + 16); op.run(tA, rw, acc1); }
-        if (MS > 2 && nsub > 2) { tA = tH.template slice<TK, TM>(k0, row0 + 32); op.run(tA, rw, acc2); }
-        if (MS > 3 && nsub > 3) { tA = tH.template slice<TK, TM>(k0, row0 + 48); op.run(tA, rw, acc3); }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        a=tx.template slice<32,R>(k,0);
+        op.run(a,b,acc);
     }
-
-    tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline> tO(ot[sg], dextents<int32_t, 2>(TN, TM));
-#define SM_DN6_OUT(S, ACC) \
-    if (MS > S && nsub > S) { \
-        simdgroup_barrier(mem_flags::mem_threadgroup); \
-        ACC.store(tO); \
-        simdgroup_barrier(mem_flags::mem_threadgroup); \
-        for (int it = lane; it < TM * TN; it += 32) { \
-            const int m = it / TN, d = it - m * TN; \
-            YE[ulong(row0 + S * 16 + m) * a.n_embd + uint(n0 + d)] = sm_hsat(ot[sg][it]); \
-        } \
-    }
-    SM_DN6_OUT(0, acc0)
-    SM_DN6_OUT(1, acc1)
-    SM_DN6_OUT(2, acc2)
-    SM_DN6_OUT(3, acc3)
-#undef SM_DN6_OUT
+    return acc;
 }
 
-#define SM_INST_MOE6(NAME, F) \
-    template [[host_name("sm_moe_gu6_" NAME)]]   kernel decltype(sm_moe_gu6<F, 4, 16, 32, 4>)   sm_moe_gu6<F, 4, 16, 32, 4>; \
-    template [[host_name("sm_moe_down6_" NAME)]] kernel decltype(sm_moe_down6<F, 4, 32, 32, 4>) sm_moe_down6<F, 4, 32, 32, 4>;
+template <int F,int R>
+inline void sm_moe_staged_gu_rows(device const uchar *g,device const uchar *u,
+                                  device half *x,device half *y,
+                                  uint row_bytes,uint K,uint N,uint row0,uint n0,uint rows,
+                                  threadgroup half *stage,threadgroup uint *tab,
+                                  ushort sg,ushort lane) {
+    constexpr int StageStride = 2048;
+    auto acc=sm_moe_staged_acc<F,R>((sg&1)?u:g,row_bytes,K,x,row0,n0,stage+sg*StageStride,tab,lane);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup float *gate=(threadgroup float*)(stage+(sg/2)*StageStride*2);
+    if(!(sg&1)) {
+        tensor<threadgroup float,dextents<int32_t,2>,tensor_inline> out(gate,dextents<int32_t,2>(32,R));
+        acc.store(out);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if(sg&1) {
+        for(ushort i=0;i<acc.get_capacity();++i) if(acc.is_valid_element(i)) {
+            auto ix=acc.get_multidimensional_index(i);
+            if(ix[1]<rows) {
+                float gv=gate[ix[1]*32+ix[0]];
+                y[ulong(row0+ix[1])*N+n0+ix[0]]=sm_hsat((gv/(1.0f+exp(-gv)))*acc[i]);
+            }
+        }
+    }
+}
 
-SM_INST_MOE6("q8_0",    SMF_Q8_0)
-SM_INST_MOE6("q4_K",    SMF_Q4_K)
-SM_INST_MOE6("q5_K",    SMF_Q5_K)
-SM_INST_MOE6("q6_K",    SMF_Q6_K)
-SM_INST_MOE6("iq3_xxs", SMF_IQ3_XXS)
-SM_INST_MOE6("iq4_nl",  SMF_IQ4_NL)
-SM_INST_MOE6("iq3_s",   SMF_IQ3_S)
-SM_INST_MOE6("iq2_s",   SMF_IQ2_S)
-SM_INST_MOE6("iq4_xs",  SMF_IQ4_XS)
+template <int F>
+kernel void sm_moe_gu_staged(device const uchar *R0 [[buffer(0)]],device const uchar *R1 [[buffer(1)]],
+                             device const uchar *S0 [[buffer(2)]],device const uchar *S1 [[buffer(3)]],
+                             device half *X [[buffer(4)]],device half *Y [[buffer(5)]],
+                             device const int2 *tiles [[buffer(6)]],device const int *locs [[buffer(7)]],
+                             constant SmMoeGuArgs &a [[buffer(8)]],
+                             uint2 tg [[threadgroup_position_in_grid]],ushort sg [[simdgroup_index_in_threadgroup]],
+                             ushort lane [[thread_index_in_simdgroup]],ushort tid [[thread_index_in_threadgroup]]) {
+    constexpr int StageStride = 2048, Simds = 4;
+    threadgroup half stage[Simds*StageStride];
+    threadgroup uint tab[SmFmt<F>::TAB];
+    int2 tl=tiles[tg.y];int e=tl.x&65535,loc=locs[e];uint rows=((tl.x>>16)&255)*16;
+    constexpr uint columns=Simds*16,threads=Simds*32;
+    uint n0=tg.x*columns+(sg/2)*32;
+    if(loc==-1) {
+        for(uint i=tid;i<rows*columns;i+=threads) Y[ulong(tl.y+i/columns)*a.n_ff+tg.x*columns+i%columns]=half(0);
+        return;
+    }
+    sm_load_tab<F>(tab,tid,threads);threadgroup_barrier(mem_flags::mem_threadgroup);
+    device const uchar *g=loc>=0?R0+ulong(loc)*a.res_g_stride:S0+ulong(-2-loc)*a.stg_g_stride;
+    device const uchar *u=loc>=0?R1+ulong(loc)*a.res_u_stride:S1+ulong(-2-loc)*a.stg_u_stride;
+#define SM_STAGED_GU(R) \
+    sm_moe_staged_gu_rows<F,R>(g,u,X,Y,a.gu_row,a.n_embd,a.n_ff,tl.y,n0,rows,stage,tab,sg,lane);
+    if(rows<=16) {SM_STAGED_GU(16);} else if(rows<=32) {SM_STAGED_GU(32);} else {SM_STAGED_GU(64);}
+#undef SM_STAGED_GU
+}
+
+template <int F,int R>
+inline void sm_moe_staged_dn_rows(device const uchar *w,device half *x,device half *y,
+                                  uint row_bytes,uint K,uint N,uint row0,uint n0,uint rows,
+                                  threadgroup half *stage,threadgroup uint *tab,ushort lane) {
+    auto acc=sm_moe_staged_acc<F,R>(w,row_bytes,K,x,row0,n0,stage,tab,lane);
+
+    if(rows==R) {
+        for(ushort i=0;i<acc.get_capacity();++i) if(acc.is_valid_element(i)) {
+            auto ix=acc.get_multidimensional_index(i);
+            y[ulong(row0+ix[1])*N+n0+ix[0]]=sm_hsat(acc[i]);
+        }
+    } else {
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        for(ushort i=0;i<acc.get_capacity();++i) if(acc.is_valid_element(i)) {
+            auto ix=acc.get_multidimensional_index(i);stage[ix[1]*32+ix[0]]=sm_hsat(acc[i]);
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        for(uint r=0;r<rows;++r) y[ulong(row0+r)*N+n0+lane]=stage[r*32+lane];
+    }
+
+}
+template <int F>
+kernel void sm_moe_dn_staged(device const uchar *R [[buffer(0)]],device const uchar *S [[buffer(1)]],
+                             device half *X [[buffer(2)]],device half *Y [[buffer(3)]],
+                             device const int2 *tiles [[buffer(4)]],device const int *locs [[buffer(5)]],
+                             constant SmMoeDnArgs &a [[buffer(6)]],
+                             uint2 tg [[threadgroup_position_in_grid]],ushort sg [[simdgroup_index_in_threadgroup]],
+                             ushort lane [[thread_index_in_simdgroup]],ushort tid [[thread_index_in_threadgroup]]) {
+    constexpr int StageStride = 2048, Simds = 4;
+    threadgroup half stage[Simds*StageStride];threadgroup uint tab[SmFmt<F>::TAB];
+    int2 tl=tiles[tg.y];int e=tl.x&65535,loc=locs[e];uint rows=((tl.x>>16)&255)*16,n0=tg.x*(Simds*32)+sg*32;
+    if(loc==-1) {
+        for(uint r=0;r<rows;++r) Y[ulong(tl.y+r)*a.n_embd+n0+lane]=half(0);
+        return;
+    }
+    sm_load_tab<F>(tab,tid,Simds*32);threadgroup_barrier(mem_flags::mem_threadgroup);
+    device const uchar *w=loc>=0?R+ulong(loc)*a.res_d_stride:S+ulong(-2-loc)*a.stg_d_stride;
+#define SM_STAGED_DN(R) \
+    sm_moe_staged_dn_rows<F,R>(w,X,Y,a.d_row,a.n_ff,a.n_embd,tl.y,n0,rows,stage+sg*StageStride,tab,lane);
+    if(rows<=16) {SM_STAGED_DN(16);} else if(rows<=32) {SM_STAGED_DN(32);} else {SM_STAGED_DN(64);}
+#undef SM_STAGED_DN
+}
+
+#define SM_MOE_PREFETCH(F, NAME) \
+    template [[host_name("sm_moe_gu_prefetch_" NAME)]] kernel decltype(sm_moe_gu_staged<F>) sm_moe_gu_staged<F>; \
+    template [[host_name("sm_moe_dn_prefetch_" NAME)]] kernel decltype(sm_moe_dn_staged<F>) sm_moe_dn_staged<F>;
+SM_MOE_PREFETCH(SMF_Q8_0, "q8_0")
+SM_MOE_PREFETCH(SMF_Q4_K, "q4_K")
+SM_MOE_PREFETCH(SMF_Q5_K, "q5_K")
+SM_MOE_PREFETCH(SMF_Q6_K, "q6_K")
+SM_MOE_PREFETCH(SMF_IQ3_XXS, "iq3_xxs")
+SM_MOE_PREFETCH(SMF_IQ4_NL, "iq4_nl")
+SM_MOE_PREFETCH(SMF_IQ3_S, "iq3_s")
+SM_MOE_PREFETCH(SMF_IQ2_S, "iq2_s")
+SM_MOE_PREFETCH(SMF_IQ4_XS, "iq4_xs")
+#undef SM_MOE_PREFETCH
 
 struct SmMoeCombineArgs {
     uint rows;

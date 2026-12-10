@@ -488,7 +488,11 @@ class PrefetchWorker {
     }
 
   public:
-    explicit PrefetchWorker(ShardFiles &f) : files(f), io_pool(6, 0), worker([this] { loop(); }) {}
+    explicit PrefetchWorker(ShardFiles &f) : files(f), io_pool(6, 0) {
+        // The loop locks mtx and reads the queue flags. Start it only after
+        // every member has been initialized (worker is declared before mtx).
+        worker = std::thread([this] { loop(); });
+    }
     ~PrefetchWorker() {
         {
             std::lock_guard lock(mtx);
@@ -571,7 +575,11 @@ MetalSlotLayout slot_layout(const std::vector<ExpertMatrices> &weights, int cap,
         const int slots = init_slots[i];
         if (staging && slots < total) {
             auto &bank = banks[ordinal++ % banks.size()];
-            bank = std::max(bank, BankLayout(buft, weights[i], total - slots).bytes);
+            // A pooled layer may lend up to 48 of its slots during decode.
+            // Price that cold set too: a subsequent prefill must not lose its
+            // staged path merely because the same pool has different owners.
+            const int guaranteed = use_pools ? std::min(slots, std::max(64, slots - 48)) : slots;
+            bank = std::max(bank, BankLayout(buft, weights[i], total - guaranteed).bytes);
         }
         if (!slots) continue;
         if (use_pools && slots < total) {
@@ -703,15 +711,14 @@ class MetalExperts final : public Experts {
 
     // Multi-bank (2 or opportunistic 3-bank) GPU cold-expert prefill staging (zero CPU vec_dot fallback)
     static constexpr int kDualMinChunkRows = metal_min_staged_rows;
-    static constexpr int kMaxStagingBanks = 3;
+    static constexpr int kStagingBanks = 2;
     size_t staging_limit = SIZE_MAX;
     struct StageReq {
         int dyn_ord;
         uint64_t gen;
     };
     Arena staging_arena;
-    Buffer staging_buf[kMaxStagingBanks];
-    int num_staging_banks = 2;
+    Buffer staging_buf[kStagingBanks];
     std::vector<int> dual_dyn_layers;
     bool dual_allocated = false;
     bool dual_chunk_active = false;
@@ -723,8 +730,8 @@ class MetalExperts final : public Experts {
     std::deque<StageReq> stage_queue;
     bool stage_busy = false;
     bool stage_stopping = false;
-    int bank_ready_ord[kMaxStagingBanks]{-1, -1, -1};
-    uint64_t bank_ready_gen[kMaxStagingBanks]{0, 0, 0};
+    int bank_ready_ord[kStagingBanks]{-1, -1};
+    uint64_t bank_ready_gen[kStagingBanks]{0, 0};
     std::exception_ptr stage_failure;
 
     struct ColdSpanLoadCtx {
@@ -782,7 +789,7 @@ class MetalExperts final : public Experts {
             }
 
             lk.lock();
-            const int bank = req.dyn_ord % num_staging_banks;
+            const int bank = req.dyn_ord % kStagingBanks;
             bank_ready_ord[bank] = req.dyn_ord;
             bank_ready_gen[bank] = req.gen;
             stage_busy = false;
@@ -1305,11 +1312,11 @@ class MetalExperts final : public Experts {
 
         const bool gpu_cold = (dj.flags & 32) != 0 && l.dyn_ord >= 0 && l.staging_gate != nullptr;
         if (gpu_cold) {
-            const int next_ord = l.dyn_ord + num_staging_banks - 1;
+            const int next_ord = l.dyn_ord + kStagingBanks - 1;
             if (l.dyn_ord >= 1 && next_ord < int(dual_dyn_layers.size()))
                 enqueue_stage_load(next_ord, dual_chunk_gen);
 
-            const int bank = l.dyn_ord % num_staging_banks;
+            const int bank = l.dyn_ord % kStagingBanks;
             auto wait_bank_ready = [&]() {
                 std::unique_lock slk(stage_mtx);
                 stage_done_cv.wait(slk, [this, bank, ord = l.dyn_ord, gen = dual_chunk_gen] {
@@ -2017,7 +2024,6 @@ class MetalExperts final : public Experts {
         auto *buft = ggml_backend_dev_buffer_type(ggml_backend_get_device(saved_gpu));
         staging_arena = arena(dual_dyn_layers.size() * 4 * ggml_tensor_overhead());
         size_t bank2_bytes[2]{};
-        size_t bank3_bytes[3]{};
         std::vector<std::array<size_t, 3>> offs;
         for (size_t k = 0; k < dual_dyn_layers.size(); ++k) {
             auto &l = *layers[dual_dyn_layers[k]];
@@ -2031,42 +2037,31 @@ class MetalExperts final : public Experts {
             l.staging_up = tensor(weights[1]);
             l.staging_down = tensor(weights[2]);
             bank2_bytes[k % 2] = std::max(bank2_bytes[k % 2], bank.bytes);
-            bank3_bytes[k % 3] = std::max(bank3_bytes[k % 3], bank.bytes);
         }
         const size_t page = getpagesize();
         const size_t total2 = aligned_bytes(bank2_bytes[0], page) + aligned_bytes(bank2_bytes[1], page);
         // Borrowing between layers can change the cold set on a later append.
         if (total2 > staging_limit) {
-            end_prefill();
-            return;
-        }
-
-        num_staging_banks = 2;
-        if (dual_dyn_layers.size() >= 3) {
-            size_t free_now = 0, device_total = 0;
+            size_t free_now=0, device_total=0;
             ggml_backend_dev_memory(ggml_backend_get_device(saved_gpu), &free_now, &device_total);
-            const size_t committed_now = saved_budget.committed(free_now);
-            const size_t eff_limit = startup_proven_limit ? std::max(startup_proven_limit, saved_budget.limit > (size_t{768} << 20) ? (saved_budget.limit - (size_t{512} << 20)) : 0) : saved_budget.limit;
-            const size_t cap_limit = saved_budget.user_specified ? saved_budget.limit : std::min(saved_budget.limit, eff_limit);
-            const size_t budget_rem = cap_limit > committed_now ? (cap_limit - committed_now) : 0;
-            const size_t total3 = aligned_bytes(bank3_bytes[0], page) + aligned_bytes(bank3_bytes[1], page) +
-                                  aligned_bytes(bank3_bytes[2], page);
-            if (add_bytes(add_bytes(total3, prefill_graph_bytes), size_t{192} << 20) <= budget_rem)
-                num_staging_banks = 3;
+            const size_t committed=saved_budget.committed(free_now);
+            const size_t remaining=saved_budget.limit-std::min(saved_budget.limit,committed);
+            const size_t required=add_bytes(add_bytes(total2,prefill_graph_bytes),size_t{192}<<20);
+            if(required>remaining) {
+                std::fprintf(stderr,"Metal prefill staging disabled: need=%zu initial=%zu remaining=%zu graph=%zu (bytes)\n",
+                             total2,staging_limit,remaining,prefill_graph_bytes);
+                end_prefill();
+                return;
+            }
+            std::fprintf(stderr,"Metal prefill staging resized within budget: initial=%zu actual=%zu remaining=%zu (bytes)\n",
+                         staging_limit,total2,remaining);
         }
 
-        const size_t *chosen_bytes = (num_staging_banks == 3) ? bank3_bytes : bank2_bytes;
-        for (int b = 0; b < num_staging_banks; ++b) {
+        const size_t *chosen_bytes = bank2_bytes;
+        for (int b = 0; b < kStagingBanks; ++b) {
             if (!chosen_bytes[b]) continue;
             staging_buf[b].reset(ggml_backend_buft_alloc_buffer(buft, chosen_bytes[b]));
             if (!staging_buf[b]) {
-                if (num_staging_banks == 3) {
-                    for (int rb = 0; rb < 3; ++rb) staging_buf[rb].reset();
-                    num_staging_banks = 2;
-                    chosen_bytes = bank2_bytes;
-                    b = -1;
-                    continue;
-                }
                 end_prefill();
                 return;
             }
@@ -2075,7 +2070,7 @@ class MetalExperts final : public Experts {
 
         for (size_t k = 0; k < dual_dyn_layers.size(); ++k) {
             auto &l = *layers[dual_dyn_layers[k]];
-            const int b = int(k % size_t(num_staging_banks));
+            const int b = int(k % size_t(kStagingBanks));
             char *base = static_cast<char *>(ggml_backend_buffer_get_base(staging_buf[b].get()));
             if (ggml_backend_tensor_alloc(staging_buf[b].get(), l.staging_gate, base + offs[k][0]) != GGML_STATUS_SUCCESS ||
                 ggml_backend_tensor_alloc(staging_buf[b].get(), l.staging_up,   base + offs[k][1]) != GGML_STATUS_SUCCESS ||
@@ -2093,7 +2088,7 @@ class MetalExperts final : public Experts {
         {
             std::lock_guard slk(stage_mtx);
             stage_failure = {};
-            for (int b = 0; b < kMaxStagingBanks; ++b)
+            for (int b = 0; b < kStagingBanks; ++b)
                 bank_ready_ord[b] = -1;
         }
         if (!dual_allocated || chunk_rows < kDualMinChunkRows) {
@@ -2102,7 +2097,7 @@ class MetalExperts final : public Experts {
         }
         dual_chunk_active = true;
         ++dual_chunk_gen;
-        for (int b = 0; b < num_staging_banks && b < int(dual_dyn_layers.size()); ++b)
+        for (int b = 0; b < kStagingBanks && b < int(dual_dyn_layers.size()); ++b)
             enqueue_stage_load(b, dual_chunk_gen);
     }
 
@@ -2133,10 +2128,9 @@ class MetalExperts final : public Experts {
                 l->sync_gpu_lookup();
             }
         }
-        pool.run(kMaxStagingBanks, [](void *opaque, size_t b) {
+        pool.run(kStagingBanks, [](void *opaque, size_t b) {
             static_cast<MetalExperts *>(opaque)->staging_buf[b].reset();
         }, this);
-        num_staging_banks = 2;
         staging_arena.reset();
     }
 
@@ -2425,6 +2419,7 @@ class MetalExperts final : public Experts {
         if (next_cap >= cap) return 0;
         const int saved = cap;
         if (!slot_pools.empty()) {
+            ggml_backend_synchronize(saved_gpu);
             const int delta_per_layer = cap - next_cap;
             for (auto &sp_ptr : slot_pools) {
                 auto &sp = *sp_ptr;
@@ -2433,6 +2428,57 @@ class MetalExperts final : public Experts {
                 const int min_pool = int(sp.member_layers.size()) * floor;
                 const int new_slots = std::max(min_pool, sp.slots_count - int(sp.member_layers.size()) * delta_per_layer);
                 if (new_slots >= sp.slots_count) continue;
+                // Preserve each layer's share before keeping additional hot
+                // experts. Cutting the physical tail can discard most of one
+                // layer after cross-layer borrowing and inflate its cold bank.
+                std::vector<int> ranked;
+                for (int s = 0; s < sp.slots_count; ++s)
+                    if (sp.owners[s].layer >= 0) ranked.push_back(s);
+                std::sort(ranked.begin(), ranked.end(), [&](int a, int b) {
+                    const auto oa = sp.owners[a], ob = sp.owners[b];
+                    const auto &la = *layers[oa.layer], &lb = *layers[ob.layer];
+                    if (la.frequency[oa.expert] != lb.frequency[ob.expert])
+                        return la.frequency[oa.expert] > lb.frequency[ob.expert];
+                    if (la.last_use[oa.expert] != lb.last_use[ob.expert])
+                        return la.last_use[oa.expert] > lb.last_use[ob.expert];
+                    return a < b;
+                });
+                std::vector<uint8_t> keep(sp.slots_count, 0);
+                std::vector<int> per_layer(layers.size(), 0);
+                int kept = 0;
+                const int share = new_slots / int(sp.member_layers.size());
+                for (int s : ranked) {
+                    const int li = sp.owners[s].layer;
+                    if (per_layer[li] >= share) continue;
+                    keep[s] = 1; ++per_layer[li]; ++kept;
+                }
+                for (int s : ranked) {
+                    if (kept >= new_slots) break;
+                    if (!keep[s]) { keep[s] = 1; ++kept; }
+                }
+                for (int s = 0; s < sp.slots_count; ++s) {
+                    const auto ow = sp.owners[s];
+                    if (ow.layer < 0 || keep[s]) continue;
+                    auto &l = *layers[ow.layer];
+                    l.lookup[ow.expert] = -1;
+                    --l.owned_slots;
+                    sp.owners[s] = {-1, -1};
+                }
+                int hole = 0;
+                for (int s = new_slots; s < sp.slots_count; ++s) {
+                    if (!keep[s]) continue;
+                    while (hole < new_slots && sp.owners[hole].layer >= 0) ++hole;
+                    if (hole == new_slots) throw std::runtime_error("Invalid expert pool compaction");
+                    const auto ow = sp.owners[s];
+                    for (auto *matrix : {sp.gate_res, sp.up_res, sp.down_res}) {
+                        auto *data = static_cast<char *>(matrix->data);
+                        std::memcpy(data + size_t(hole) * matrix->nb[2],
+                                    data + size_t(s) * matrix->nb[2], matrix->nb[2]);
+                    }
+                    sp.owners[hole] = ow;
+                    sp.owners[s] = {-1, -1};
+                    layers[ow.layer]->lookup[ow.expert] = hole;
+                }
                 for (int s = new_slots; s < sp.slots_count; ++s) {
                     const SlotOwner ow = sp.owners[s];
                     if (ow.layer >= 0) {

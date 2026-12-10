@@ -105,6 +105,7 @@ class Plan {
     Tensor *linear(int, Tensor *);
     Tensor *ffn(int, Tensor *, Tensor **shared = nullptr, Tensor **shared_gate = nullptr);
     void build();
+    void dflash2();
     void check_single_split(Pass p) const;
     void inject();
     Tensor *mtp(Tensor *conditioning = nullptr);

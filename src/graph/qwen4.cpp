@@ -90,11 +90,18 @@ Tensor *Plan::mix(Tensor *&x, int i, std::string name, Tensor **inject, Tensor *
     auto *merged = i >= 0 ? model.find(model.layer_name(i + s.first_layer, (name + "_down_inject.weight").c_str())) : nullptr;
     Tensor *normalized = pre_normalized, *packed = nullptr, *lo = nullptr, *injection = nullptr;
 #ifdef SLAVE_HAS_METAL
+    Tensor *half_normalized = nullptr;
     if (!normalized && devices.gpu && !mem.host_buffer && inject && s.hidden == 2048 && s.hc == 4 &&
         gamma->type == GGML_TYPE_F32 && ggml_is_contiguous(gamma) &&
         x->op == GGML_OP_CUSTOM && x->op_params[6] == SM_HC_COMBINE &&
         ggml_is_contiguous(x->src[0]) && x->src[1]->nb[0] == sizeof(float) && x->src[2]->nb[0] == sizeof(float)) {
-        auto *cn = metal_hc_combine_norm(c, x->src[0], x->src[1], x->src[2], gamma, s.eps, x, normalized);
+        auto *up_weight = w("up");
+        const bool compact = sm_device_has_mpp() && rows >= 256 &&
+            (pass == Pass::Prefill || pass == Pass::WarmPrefill) &&
+            up_weight->ne[0] == 256 && up_weight->ne[1] == 8192 && up_weight->type == GGML_TYPE_Q8_0 &&
+            up_weight->buffer && !ggml_backend_buffer_is_host(up_weight->buffer) && ggml_is_contiguous(up_weight);
+        auto *cn = metal_hc_combine_norm(c, x->src[0], x->src[1], x->src[2], gamma, s.eps, x, normalized,
+                                        &half_normalized, compact);
         ggml_backend_sched_set_tensor_backend(sched, cn, devices.fast());
     }
 #endif
@@ -122,6 +129,9 @@ Tensor *Plan::mix(Tensor *&x, int i, std::string name, Tensor **inject, Tensor *
 #endif
     if (!normalized) normalized = norm(x, gamma);
     auto *flattened = ggml_reshape_2d(c, normalized, s.hidden * s.hc, rows);
+#ifdef SLAVE_HAS_METAL
+    if (half_normalized) flattened = half_normalized;
+#endif
     Tensor *low = nullptr;
     if (merged) {
         const int rank = int(w("up")->ne[0]);
@@ -199,6 +209,14 @@ Tensor *Plan::mix(Tensor *&x, int i, std::string name, Tensor **inject, Tensor *
         ggml_backend_sched_set_tensor_backend(sched, a, devices.fast());
         ggml_backend_sched_set_tensor_backend(sched, out, devices.fast());
         return out;
+    }
+#endif
+#ifdef SLAVE_HAS_METAL
+    if (devices.gpu && !mem.host_buffer && (pass == Pass::Prefill || pass == Pass::WarmPrefill)) {
+        if (auto *out = metal_dense_hc_mix(c, up, lo, normalized, prefill_scratch)) {
+            ggml_backend_sched_set_tensor_backend(sched, out, devices.fast());
+            return out;
+        }
     }
 #endif
     auto *gate = ggml_reshape_3d(c, mm(up, lo), s.hidden, s.hc, rows);
@@ -589,6 +607,11 @@ void Plan::qwen4() {
             x = ple(i, x, ple_emb ? ple_emb : ple_embedding(x, ple_pending));
         Tensor *inj = nullptr;
         auto *a = mix(x, i, "hc_attn", &inj, next_norm);
+        // Qwen4 DFlash2 was trained on the next layer's normalized HC attention mix.
+        if (i > 0 && mem.layers[i - 1].feature) {
+            auto *f = mem.layers[i - 1].feature;
+            expand(ggml_cpy(c, a, ggml_view_2d(c, f, s.hidden, n, f->nb[1], 0)));
+        }
         next_norm = nullptr;
         x = combine(x, s.recurrent[i] ? linear(i, a) : attention(i, a), inj);
         auto *f = mix(x, i, "hc_ffn", &inj);
