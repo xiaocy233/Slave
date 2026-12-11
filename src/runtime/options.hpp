@@ -21,6 +21,7 @@ struct GenerationOptions {
     std::optional<size_t> available_memory; // bytes available before loading model weights
     bool cpu_kv = false, chat = false, thinking = false;
     bool no_online_tune = false;
+    bool memory_report = false, draft_full_vocab = false;
     bool threads_explicit = false;
     bool expert_threads_explicit = false;
     bool prefetch_explicit = false;

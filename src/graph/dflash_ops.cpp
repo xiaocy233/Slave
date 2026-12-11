@@ -1,4 +1,5 @@
 #include "dflash_ops.hpp"
+#include "dflash_tree.hpp"
 #include "backend/metal/dispatch.h"
 #include <algorithm>
 #include <cmath>
@@ -54,9 +55,13 @@ void evaluate(ggml_tensor *out, int ith, int nth, void *) {
         const int old = std::min(pos, out->op_params[7] - 1);
         auto *dst = static_cast<ggml_fp16_t *>(out->data);
         for (int row = ith; row < out->ne[1]; row += nth) {
+            // Each query advances the sliding window, even though the gathered
+            // ring starts at the anchor's oldest visible position.
+            const int first = std::max(0, old + row + 1 - out->op_params[7]);
             const int last = old + (out->op_params[8] ? row : int(out->ne[1]) - 1);
             for (int col = 0; col < out->ne[0]; ++col)
-                dst[row * out->ne[0] + col] = col <= last ? ggml_fp16_t(0) : ggml_fp16_t(0xfc00);
+                dst[row * out->ne[0] + col] = col <= last && (col >= old || col >= first)
+                    ? ggml_fp16_t(0) : ggml_fp16_t(0xfc00);
         }
     } else if (kind == SM_DFLASH_CANDIDATES) {
         const int vocab = out->op_params[7], shards = out->op_params[8];
@@ -67,7 +72,8 @@ void evaluate(ggml_tensor *out, int ith, int nth, void *) {
             const auto *logits = reinterpret_cast<const float *>(static_cast<const char *>(a->data) + row * a->nb[1]);
             std::vector<Pair> values;
             for (int id = shard * width; id < std::min((shard + 1) * width, vocab); ++id)
-                if (std::isfinite(logits[id])) values.emplace_back(logits[id], id);
+                if (std::isfinite(logits[id])) values.emplace_back(logits[id],
+                    id < out->op_params[10] ? id : out->op_params[11] + id - out->op_params[10]);
             const int count = std::min(candidates, int(values.size()));
             std::partial_sort(values.begin(), values.begin() + count, values.end(), better);
             float *result = dst + job * 2 * candidates;
@@ -130,6 +136,24 @@ ggml_tensor *operation(ggml_context *c, slave_metal_op kind, ggml_type type, int
 }
 } // namespace
 
+ggml_tensor *dflash_tree(ggml_context *c, ggml_tensor *logits, ggml_tensor *hidden,
+                        ggml_tensor *pred, ggml_tensor *succ, ggml_tensor *request) {
+#ifndef SLAVE_HAS_METAL
+    throw std::runtime_error("DFlash tree selection currently requires Metal");
+#endif
+    GGML_ASSERT(logits->type == GGML_TYPE_F32 && logits->ne[1] == 7 && ggml_is_contiguous(logits));
+    GGML_ASSERT(hidden->type == GGML_TYPE_F32 && hidden->ne[0] == 256 && hidden->ne[1] == 7);
+    GGML_ASSERT(pred->type == GGML_TYPE_BF16 && succ->type == GGML_TYPE_BF16);
+    GGML_ASSERT(ggml_is_contiguous(hidden) && ggml_is_contiguous(pred) && ggml_is_contiguous(succ));
+    GGML_ASSERT(ggml_nbytes(request) == sizeof(DFlashTreeRequest));
+    auto *out = operation(c, SM_DFLASH_TREE, GGML_TYPE_I32, DFlashTreeWorkspace{}.bytes / 4, 1,
+                          {logits, hidden, pred, succ, request});
+#ifdef SLAVE_HAS_METAL
+    out->op_params[7] = int(sm_dflash_selector_shards());
+#endif
+    return out;
+}
+
 ggml_tensor *dflash_conv(ggml_context *c, ggml_tensor *x, ggml_tensor *dynamic,
                          ggml_tensor *base, ggml_tensor *residual, bool finish) {
     GGML_ASSERT(x->type == GGML_TYPE_F32 && dynamic->type == GGML_TYPE_F32 && base->type == GGML_TYPE_F32);
@@ -158,11 +182,16 @@ ggml_tensor *dflash_mask(ggml_context *c, ggml_tensor *positions, int columns, i
     t->op_params[7] = sliding; t->op_params[8] = causal;
     return t;
 }
-ggml_tensor *dflash_candidates(ggml_context *c, ggml_tensor *logits, int vocabulary, int shards) {
-    GGML_ASSERT(vocabulary >= candidates && vocabulary <= logits->ne[0] && logits->type == GGML_TYPE_F32);
+ggml_tensor *dflash_candidates(ggml_context *c, ggml_tensor *logits, int vocabulary, int shards,
+                              int leading, int trailing) {
+    if (!leading && !trailing) leading = trailing = vocabulary;
+    GGML_ASSERT(leading >= 0 && leading <= trailing && trailing <= vocabulary && shards > 0);
+    const int columns = leading + vocabulary - trailing;
+    GGML_ASSERT(columns >= candidates && columns <= logits->ne[0] && logits->type == GGML_TYPE_F32);
     auto *t = operation(c, SM_DFLASH_CANDIDATES, GGML_TYPE_F32, shards * 2 * candidates, logits->ne[1], {logits});
-    t->op_params[7] = vocabulary; t->op_params[8] = shards;
+    t->op_params[7] = columns; t->op_params[8] = shards;
     t->op_params[9] = int(logits->nb[1] / sizeof(float));
+    t->op_params[10] = leading; t->op_params[11] = trailing;
     return t;
 }
 ggml_tensor *dflash_select(ggml_context *c, ggml_tensor *partial, ggml_tensor *hidden,

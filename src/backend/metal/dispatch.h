@@ -51,9 +51,29 @@ enum slave_metal_op {
     SM_DFLASH_GATHER_KV,
     SM_DFLASH_MASK,
     SM_DFLASH_CANDIDATES,
-    SM_DFLASH_SELECT
+    SM_DFLASH_SELECT,
+    SM_DFLASH_TREE,
+    SM_TREE_MASK,
+    SM_TREE_COMMIT,
+    SM_TREE_INDEX_SCORES,
+    SM_TREE_CELLS,
+    SM_DFLASH_PACK_BF16,
+    SM_DFLASH_PROJECT_BF16,
+    SM_DFLASH_RING_ATTN,
+    SM_DFLASH_PROJECT_AF4,
+    SM_DENSE_PROJECT_PLANES,
+    SM_EXPERT_MERGE_JOBS,
+    SM_GDN_TREE_GATE,
+    SM_HC_PLANES_MIX,
+    SM_QSA_CACHE_Q8,
+    SM_ROUTER_BF16_F32,
+    SM_TREE_COMMIT_BATCH,
+    SM_GDN_TREE_CONV_GATE,
+    SM_DFLASH_FEATURE_PACK
 };
 #define SLAVE_METAL_TAG 0x534d544c
+#define SLAVE_EXPERT_PLANE_TAG 0x53504c31
+static inline bool sm_expert_plane_tensor(const struct ggml_tensor*t){return t && t->op_params[15]==SLAVE_EXPERT_PLANE_TAG;}
 static inline bool slave_metal_handles(const struct ggml_tensor *t) {
     return t->op == GGML_OP_CUSTOM && t->op_params[14] == SLAVE_METAL_TAG;
 }
@@ -66,6 +86,9 @@ void slave_metal_encode(struct ggml_metal_encoder *, const struct ggml_tensor *,
                         const struct ggml_metal_buffer_id *);
 bool sm_device_has_mpp(void);
 bool sm_device_has_mpp_k4(void);
+bool sm_device_has_dflash_mpp(void);
+bool sm_device_has_dflash_ring(void);
+unsigned sm_dflash_selector_shards(void);
 #ifdef __cplusplus
 }
 
@@ -119,6 +142,15 @@ struct SmDenseGemmOffsets {
     }
 };
 
+struct SmDFlashRingOffsets {
+    static constexpr size_t output_bytes = 8 * 2048 * sizeof(float);
+    static constexpr size_t queries = output_bytes;
+    static constexpr size_t keys = queries + 8 * 2048 * sizeof(uint16_t);
+    static constexpr size_t values = keys + 8 * 256 * sizeof(uint16_t);
+    static constexpr size_t partials = values + 8 * 256 * sizeof(uint16_t);
+    static constexpr size_t bytes = partials + 4 * 4 * (32 * 128 + 2 * 32) * sizeof(float);
+};
+
 struct SmQsaGroupOffsets {
     uint32_t groups, list_stride;
     size_t off_queries, off_k, off_v, off_scales, scratch_bytes;
@@ -133,4 +165,7 @@ struct SmQsaGroupOffsets {
         scratch_bytes = off_scales + (quantized ? SmDenseGemmOffsets::align256(size_t(window)*heads*8) : 0);
     }
 };
+#endif
+
+#ifdef __cplusplus
 #endif

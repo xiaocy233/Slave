@@ -5,6 +5,7 @@
 #include <cstring>
 #include <cmath>
 #include "graph/spec_ops.hpp"
+#include "model/expert_planes.hpp"
 #include <algorithm>
 namespace slave::native {
 static void require_metal(ggml_tensor *, int, int, void *) { GGML_ABORT("Metal operation assigned to CPU"); }
@@ -46,9 +47,61 @@ static ggml_tensor *op(ggml_context *c, slave_metal_op kind, ggml_type type, int
     t->op_params[14] = SLAVE_METAL_TAG;
     return t;
 }
+static constexpr int hc_packed_tag=0x48435031;
+static bool hc_pack_enabled(int rows){
+    const char *v=std::getenv("SLAVE_HC_BF16_PACK");
+    return rows>=1 && rows<=8 && v && std::atoi(v)>0;
+}
+static void hc_pack_mark(ggml_tensor*t,int packed_words,int source_words){
+    t->op_params[12]=hc_packed_tag;t->op_params[13]=packed_words;t->op_params[15]=source_words;
+}
+ggml_tensor *metal_hc_prepacked_bf16(ggml_context*c,ggml_tensor*x){
+    if(!x || x->type!=GGML_TYPE_F32 || !ggml_is_matrix(x) || !ggml_is_contiguous(x) || x->ne[1]>8)return nullptr;
+    auto *root=x;size_t offset=0;
+    while(root->view_src){offset+=root->view_offs;root=root->view_src;}
+    if(root->op!=GGML_OP_CUSTOM || root->op_params[12]!=hc_packed_tag ||
+       offset!=size_t(root->op_params[15])*4)return nullptr;
+    auto *view=ggml_view_2d(c,root,x->ne[0]/2,16,x->ne[0]*2,size_t(root->op_params[13])*4);
+    view->type=GGML_TYPE_BF16;view->ne[0]=x->ne[0];view->nb[0]=2;
+    return view;
+}
 ggml_tensor *metal_hc_combine(ggml_context *c, ggml_tensor *residual, ggml_tensor *output, ggml_tensor *inject) {
     return op(c, SM_HC_COMBINE, GGML_TYPE_F32, residual->ne[0], residual->ne[1], residual->ne[2],
               {residual, output, inject});
+}
+ggml_tensor *metal_tree_mask(ggml_context *c, ggml_tensor *positions, ggml_tensor *tree,
+                            int window, int sliding, ggml_tensor *base) {
+    auto *t = op(c, SM_TREE_MASK, GGML_TYPE_F16, window, positions->ne[0], 1, {positions, tree});
+    t->src[2] = base;
+    t->op_params[7] = sliding;
+    return t;
+}
+ggml_tensor *metal_tree_index_scores(ggml_context *c, ggml_tensor *scores, ggml_tensor *query,
+    ggml_tensor *current, ggml_tensor *ring, ggml_tensor *norm, ggml_tensor *positions, ggml_tensor *tree,
+    int ratio, int rot_dims, float eps, float rope_base) {
+    GGML_ASSERT(query->ne[0] == 128 && query->type == GGML_TYPE_F32 && current->ne[0] == 128);
+    auto *t = op(c, SM_TREE_INDEX_SCORES, GGML_TYPE_F32, scores->ne[0], scores->ne[1], 1,
+        {scores, query, current, ring, norm, positions, tree});
+    t->op_params[7] = ratio; t->op_params[8] = rot_dims;
+    const float theta = std::pow(rope_base, -2.f / float(rot_dims));
+    std::memcpy(t->op_params + 9, &eps, 4); std::memcpy(t->op_params + 10, &theta, 4);
+    return t;
+}
+ggml_tensor *metal_tree_cells(ggml_context *c, ggml_tensor *selected, ggml_tensor *positions, ggml_tensor *tree) {
+    return op(c, SM_TREE_CELLS, GGML_TYPE_I32, selected->ne[0], selected->ne[1], 1,
+              {selected, positions, tree});
+}
+ggml_tensor *metal_tree_commit(ggml_context *c, ggml_tensor *storage, ggml_tensor *control,
+                              int kind, int columns, int start, int slots) {
+    GGML_ASSERT(storage->type == GGML_TYPE_F32 || storage->type == GGML_TYPE_F16 || storage->type == GGML_TYPE_I8);
+    auto *t = op(c, SM_TREE_COMMIT, GGML_TYPE_I32, 1, 1, 1, {storage, control});
+    t->op_params[7] = kind; t->op_params[8] = columns;
+    t->op_params[9] = start; t->op_params[10] = slots;
+    return t;
+}
+ggml_tensor *metal_tree_commit_batch(ggml_context *c, ggml_tensor *storage, ggml_tensor *control, ggml_tensor *descriptors) {
+    GGML_ASSERT(storage->type==GGML_TYPE_I8 && descriptors->type==GGML_TYPE_I32 && descriptors->ne[0]==8);
+    return op(c,SM_TREE_COMMIT_BATCH,GGML_TYPE_I32,1,1,1,{storage,control,descriptors});
 }
 ggml_tensor *metal_hc_combine_norm(ggml_context *c, ggml_tensor *residual, ggml_tensor *output, ggml_tensor *inject,
                                    ggml_tensor *gamma, float eps, ggml_tensor *&combined, ggml_tensor *&normalized,
@@ -56,7 +109,8 @@ ggml_tensor *metal_hc_combine_norm(ggml_context *c, ggml_tensor *residual, ggml_
     const int64_t hidden = residual->ne[0], hc = residual->ne[1], rows = residual->ne[2];
     const int64_t total = hidden * hc * rows;
     compact = compact && packed_normalized && rows >= 256 && hidden == 2048 && hc == 4;
-    const int64_t storage = compact ? total + total / 2 + hc * rows : 2 * total;
+    const bool pack=hc_pack_enabled(rows) && hidden==2048 && hc==4;
+    const int64_t storage = compact ? total + total / 2 + hc * rows : 2 * total+(pack?hidden*hc*8:0);
     auto *t = op(c, SM_HC_COMBINE_NORM, GGML_TYPE_F32, storage, 1, 1,
                  {residual, output, inject, gamma});
     t->op_params[7] = int(hidden);
@@ -64,6 +118,7 @@ ggml_tensor *metal_hc_combine_norm(ggml_context *c, ggml_tensor *residual, ggml_
     t->op_params[9] = int(rows);
     std::memcpy(t->op_params + 10, &eps, sizeof(float));
     t->op_params[11] = compact ? 2 : 0;
+    if(pack)hc_pack_mark(t,2*total,total);
     combined = ggml_view_3d(c, t, hidden, hc, rows, hidden * sizeof(float), hidden * hc * sizeof(float), 0);
     normalized = compact ? nullptr : ggml_view_3d(c, t, hidden, hc, rows, hidden * sizeof(float),
                                                    hidden * hc * sizeof(float), size_t(total) * sizeof(float));
@@ -93,12 +148,14 @@ ggml_tensor *metal_expert_hc_combine(ggml_context *c, ggml_tensor *residual, ggm
     const int64_t hidden = residual->ne[0], hc = residual->ne[1], rows = residual->ne[2];
     const int64_t total = hidden * hc * rows;
     const bool has_norm = gamma != nullptr;
-    auto *t = has_norm ? op(c, SM_EXPERT_HC_COMBINE, GGML_TYPE_F32, 2 * total, 1, 1,
+    const bool pack=has_norm && hc_pack_enabled(rows) && hidden==2048 && hc==4;
+    auto *t = has_norm ? op(c, SM_EXPERT_HC_COMBINE, GGML_TYPE_F32, 2 * total+(pack?hidden*hc*8:0), 1, 1,
                             {residual, down, weights, s_down, s_gate, inject, gamma})
                        : op(c, SM_EXPERT_HC_COMBINE, GGML_TYPE_F32, total, 1, 1,
                             {residual, down, weights, s_down, s_gate, inject});
     t->op_params[7] = int(rows);
     t->op_params[8] = has_norm ? 1 : 0;
+    if(pack)hc_pack_mark(t,2*total,total);
     std::memcpy(t->op_params + 9, &eps, sizeof(float));
     combined = ggml_view_3d(c, t, hidden, hc, rows, hidden * sizeof(float), hidden * hc * sizeof(float), 0);
     normalized = has_norm ? ggml_view_3d(c, t, hidden, hc, rows, hidden * sizeof(float),
@@ -110,7 +167,27 @@ ggml_tensor *metal_hc_activate(ggml_context *c, ggml_tensor *both, int rank, int
                                ggml_tensor *&lo, ggml_tensor **inject) {
     const int rows = int(both->ne[1]);
     const int has_inj = inject != nullptr;
-    auto *t = op(c, SM_HC_ACTIVATE, GGML_TYPE_F32, int64_t(rank + (has_inj ? hc : 0)) * rows, 1, 1, {both});
+    const int64_t total=int64_t(rank+(has_inj?hc:0))*rows;
+    const bool pack=hc_pack_enabled(rows);
+    const char *fused = std::getenv("SLAVE_HC_DOWN_EPILOGUE");
+    const bool project = fused && std::atoi(fused)>0 && rank==256 && hc==4 &&
+        rows>=1 && rows<=8 && both->op==GGML_OP_CUSTOM &&
+        both->op_params[6]==SM_DENSE_PROJECT_PLANES && both->op_params[10]==4 &&
+        both->ne[0]==rank+hc && both->op_params[9]==0;
+    if (project) {
+        // The split-K reducer already visits each projection element. Apply
+        // the identical activation there and write the existing packed ABI.
+        auto *t=op(c,SM_DENSE_PROJECT_PLANES,GGML_TYPE_F32,total+(pack?rank*8:0),1,1,
+                   {both->src[0],both->src[1],both->src[2],both->src[3]});
+        std::memcpy(t->op_params,both->op_params,sizeof(t->op_params));
+        t->op_params[11]=rows|(has_inj<<16);
+        if(pack)hc_pack_mark(t,total,0);
+        lo=ggml_view_2d(c,t,rank,rows,rank*sizeof(float),0);
+        if(inject)*inject=ggml_view_2d(c,t,hc,rows,hc*sizeof(float),size_t(rank)*rows*sizeof(float));
+        return t;
+    }
+    auto *t = op(c, SM_HC_ACTIVATE, GGML_TYPE_F32, total+(pack?rank*8:0), 1, 1, {both});
+    if(pack)hc_pack_mark(t,total,0);
     t->op_params[7] = rank;
     t->op_params[8] = hc;
     t->op_params[9] = rows;
@@ -126,11 +203,13 @@ ggml_tensor *metal_ple_iq4(ggml_context *c, ggml_tensor *packed, ggml_tensor *de
     return op(c, SM_PLE_IQ4, GGML_TYPE_F32, packed->ne[0], packed->ne[1], 1, {packed});
 }
 ggml_tensor *metal_ple_conv(ggml_context *c, ggml_tensor *normed, ggml_tensor *state, ggml_tensor *snapshot,
-                            ggml_tensor *kernel, ggml_tensor *gated, ggml_tensor *x, int ngram, int slots) {
+                            ggml_tensor *kernel, ggml_tensor *gated, ggml_tensor *x, int ngram, int slots,
+                            ggml_tensor *tree) {
     auto *t = op(c, SM_PLE_CONV, GGML_TYPE_F32, x->ne[0], x->ne[1], x->ne[2],
                  {normed, state, snapshot, kernel, gated, x});
     t->op_params[7] = ngram;
     t->op_params[8] = slots;
+    t->src[6] = tree;
     return t;
 }
 ggml_tensor *metal_qsa_mask(ggml_context *c, ggml_tensor *scores, ggml_tensor *positions, int window, int pool, int top,
@@ -175,12 +254,32 @@ ggml_tensor *metal_qsa_select_cells(ggml_context *c, ggml_tensor *scores, ggml_t
     return t;
 }
 static ggml_tensor *ensure_prefill_scratch(ggml_context *, ggml_tensor *&, size_t);
+ggml_tensor *metal_qsa_cache_q8(ggml_context *c,ggml_tensor *k,ggml_tensor *v,ggml_tensor *positions,ggml_tensor *qk,ggml_tensor *qv,ggml_tensor *scales){
+    GGML_ASSERT(k->type==GGML_TYPE_F16&&v->type==GGML_TYPE_F16&&k->ne[0]==256);
+    GGML_ASSERT(qk->type==GGML_TYPE_I8&&qv->type==GGML_TYPE_I8&&scales->type==GGML_TYPE_F32);
+    return op(c,SM_QSA_CACHE_Q8,GGML_TYPE_I32,1,1,1,{k,v,positions,qk,qv,scales});
+}
 ggml_tensor *metal_qsa_selected_mask(ggml_context *c, ggml_tensor *sel_ids, int window) {
     return op(c, SM_QSA_SELECTED_MASK, GGML_TYPE_F16, window, sel_ids->ne[1], 1, {sel_ids});
 }
 ggml_tensor *metal_qsa_sparse_attn(ggml_context *c, ggml_tensor *q, ggml_tensor *k_cache, ggml_tensor *v_cache,
-                                   ggml_tensor *sel_ids, float scale, ggml_tensor *&scratch_slot) {
+                                   ggml_tensor *sel_ids, float scale, ggml_tensor *&scratch_slot,ggml_tensor *kv_scales,ggml_tensor *cache_dependency) {
     const int rows = int(q->ne[2]);
+    const char*group_decode=std::getenv("SLAVE_QSA_GROUP_DECODE");
+    if(rows<=8 && (kv_scales || (group_decode && *group_decode!='0')) && sm_device_has_mpp() &&
+       q->ne[0]==256 && q->ne[1]==k_cache->ne[1]*8 && k_cache->ne[2]<=24576){
+        constexpr int splits=32;
+        auto*partial=op(c,SM_QSA_SPARSE_ATTN_SPLITK,GGML_TYPE_F32,258*q->ne[1],splits,rows,{q,k_cache,v_cache,sel_ids});
+        std::memcpy(partial->op_params+7,&scale,sizeof(scale));partial->op_params[8]=splits;partial->op_params[9]=1;
+        SmQsaGroupOffsets lay;lay.init(rows,k_cache->ne[2],k_cache->ne[1],false,8);
+        partial->src[4]=ensure_prefill_scratch(c,scratch_slot,lay.scratch_bytes);
+        if(kv_scales){GGML_ASSERT(k_cache->type==GGML_TYPE_I8&&v_cache->type==GGML_TYPE_I8);partial->src[5]=kv_scales;partial->src[6]=cache_dependency;partial->op_params[10]=1;}
+        auto*reduced=op(c,SM_QSA_SPARSE_ATTN_REDUCE,GGML_TYPE_F32,q->ne[0],q->ne[1],rows,{partial});
+        reduced->op_params[7]=splits;
+        const char *packed=std::getenv("SLAVE_QSA_PACKED_PARTIALS");
+        if(kv_scales && packed && std::atoi(packed)>0){partial->op_params[11]=1;reduced->op_params[8]=1;}
+        return reduced;
+    }
     if (rows <= 8) {
         const int tiles = (int(sel_ids->ne[0]) + 31) / 32;
         const int target = rows == 1 ? 16 : (rows <= 4 ? 8 : 4);
@@ -216,16 +315,50 @@ ggml_tensor *metal_qsa_sparse_attn(ggml_context *c, ggml_tensor *q, ggml_tensor 
 ggml_tensor *metal_gdn128(ggml_context *c, ggml_tensor *q, ggml_tensor *k, ggml_tensor *v,
                           ggml_tensor *alpha, ggml_tensor *beta, ggml_tensor *bias, ggml_tensor *rate,
                           ggml_tensor *storage, ggml_tensor *control, int update_slots, bool chunked,
-                          ggml_tensor *&scratch_slot) {
+                          ggml_tensor *&scratch_slot, ggml_tensor *tree) {
     auto *node = op(c, chunked ? SM_GDN_CHUNK128 : SM_GDN128, GGML_TYPE_F32, v->ne[0], v->ne[1], v->ne[2],
                     {q, k, v, alpha, beta, bias, rate, storage, control});
     node->op_params[7] = update_slots;
+    if (tree) {
+        GGML_ASSERT(!chunked && update_slots > 0 && v->ne[2] <= 8);
+        node->src[9] = tree;
+    }
     if (chunked && v->ne[2] >= 256 && sm_device_has_mpp()) {
         const size_t packet_bytes = size_t((v->ne[2]+15)/16)*v->ne[1]*9344;
         node->src[9] = ensure_prefill_scratch(c, scratch_slot, packet_bytes);
         node->op_params[8] = 1;
     }
     return node;
+}
+ggml_tensor *metal_gdn_tree_gate(ggml_context *c,ggml_tensor *mixed,ggml_tensor *alpha,ggml_tensor *beta,
+    ggml_tensor *bias,ggml_tensor *rate,ggml_tensor *bank,ggml_tensor *control,int slots,
+    ggml_tensor *tree,ggml_tensor *gate,ggml_tensor *scale,int hk,float eps,bool sigmoid) {
+    GGML_ASSERT(mixed->type==GGML_TYPE_F32 && ggml_is_matrix(mixed) && mixed->ne[0]==128*(2*hk+gate->ne[1]));
+    GGML_ASSERT(tree && slots>0 && mixed->ne[1]<=8 && gate->ne[0]==128);
+    auto*t=op(c,SM_GDN_TREE_GATE,GGML_TYPE_F32,128,gate->ne[1],mixed->ne[1],
+        {mixed,alpha,beta,bias,rate,bank,control,tree,gate});
+    t->src[9]=scale;
+    t->op_params[7]=slots;t->op_params[8]=hk;
+    memcpy(t->op_params+9,&eps,4);t->op_params[10]=sigmoid;
+    return t;
+}
+ggml_tensor *metal_gdn_tree_conv_gate(ggml_context*c,ggml_tensor*old) {
+    const char*env=std::getenv("SLAVE_GDN_CONV_FUSION");
+    if(!env || std::atoi(env)<=0 || old->op_params[6]!=SM_GDN_TREE_GATE)return nullptr;
+    auto*mixed=old->src[0];
+    if(mixed->op!=GGML_OP_CUSTOM || mixed->op_params[6]!=SM_CONV4 ||
+       !mixed->src[4] || !mixed->op_params[8] || !mixed->op_params[10])return nullptr;
+    auto*qkv=mixed->src[0],*alpha=old->src[1],*beta=old->src[2],*gate=old->src[8];
+    auto*packed=qkv->view_src,*ba=beta->view_src;
+    const int hv=old->ne[1],hk=old->op_params[8],ch=128*(2*hk+hv);
+    if(!packed || !ba || alpha->view_src!=ba || gate->view_src!=packed ||
+       qkv->view_offs!=0 || beta->view_offs!=0 || alpha->view_offs!=size_t(hv)*4 ||
+       gate->view_offs!=size_t(ch)*4 || packed->ne[0]!=ch+128*hv || ba->ne[0]!=2*hv ||
+       packed->type!=GGML_TYPE_F32 || ba->type!=GGML_TYPE_F32)return nullptr;
+    auto*t=op(c,SM_GDN_TREE_CONV_GATE,GGML_TYPE_F32,128,hv,old->ne[2],
+        {packed,ba,mixed->src[2],old->src[3],old->src[4],old->src[5],old->src[6],old->src[7],mixed->src[1]});
+    t->src[9]=old->src[9];std::memcpy(t->op_params+7,old->op_params+7,4*sizeof(int));
+    return t;
 }
 ggml_tensor *metal_restore_gdn(ggml_context *c, ggml_tensor *bank, ggml_tensor *updates, ggml_tensor *control,
                                int slots) {
@@ -287,6 +420,31 @@ ggml_tensor *metal_route_top8(ggml_context *c, ggml_tensor *logits, ggml_tensor 
     jobs = dedup ? ggml_view_2d(c, route, 2, 32, 2 * sizeof(int), 16 * rows * sizeof(int)) : nullptr;
     return route;
 }
+// Keep the existing CPU four-row descriptor ABI, but coalesce its two
+// groups once before projections. The GPU result is reused by gate/up/down.
+static ggml_tensor* expert_merge_jobs(ggml_context*c,ggml_tensor*jobs,int rows,int hidden,int ffn,ggml_tensor*dependency=nullptr){
+    const char*merge=std::getenv("SLAVE_EXPERT_MERGE_ROWS");
+    const char*direct=std::getenv("SLAVE_EXPERT_DIRECT_INPUT");
+    const char*indirect=std::getenv("SLAVE_EXPERT_INDIRECT");
+    const bool compact=indirect&&std::atoi(indirect)>0;
+    if(!jobs||rows<1||rows>8||(!compact&&rows<=4)||!merge||std::atoi(merge)<=0||!direct||std::atoi(direct)<=0)return jobs;
+    const int count=int(jobs->ne[1]);
+    const char *column=std::getenv("SLAVE_EXPERT_COLUMN_SPLIT"),*grouped=std::getenv("SLAVE_EXPERT_GROUPED_MID");
+    const bool partitioned=compact && column && std::atoi(column)>0 && grouped && std::atoi(grouped)>0;
+    auto*t=dependency?op(c,SM_EXPERT_MERGE_JOBS,GGML_TYPE_I32,4,count+(compact?(partitioned?7:3):0),1,{jobs,dependency})
+                      :op(c,SM_EXPERT_MERGE_JOBS,GGML_TYPE_I32,4,count+(compact?(partitioned?7:3):0),1,{jobs});
+    t->op_params[11]=partitioned;
+    t->op_params[7]=rows;
+    t->op_params[8]=compact;
+    t->op_params[9]=hidden;
+    t->op_params[10]=ffn;
+    return t;
+}
+static bool expert_grouped_output(ggml_tensor *jobs) {
+    const char *enabled=std::getenv("SLAVE_EXPERT_GROUPED_MID");
+    return enabled && std::atoi(enabled)>0 && jobs && jobs->op==GGML_OP_CUSTOM &&
+        jobs->op_params[6]==SM_EXPERT_MERGE_JOBS && jobs->op_params[8];
+}
 ggml_tensor *metal_gate_up(ggml_context *c, ggml_tensor *gate, ggml_tensor *up, ggml_tensor *x,
                            ggml_tensor *ids, ggml_tensor *live, ggml_tensor *jobs) {
     if (gate->type != up->type || !ggml_are_same_shape(gate, up) || !ggml_is_contiguous(gate) ||
@@ -304,24 +462,53 @@ ggml_tensor *metal_gate_up(ggml_context *c, ggml_tensor *gate, ggml_tensor *up, 
     default:
         return nullptr;
     }
+    const bool planes=sm_expert_plane_tensor(gate);
+    if(planes){
+        if(live){ids=metal_live_ids(c,ids,live);live=nullptr;}
+        if(auto *mixed=metal_hc_expert_half(c,x)) x=mixed;
+        if(x->type!=GGML_TYPE_F16){
+            const char*direct=std::getenv("SLAVE_EXPERT_DIRECT_INPUT");
+            if(direct&&std::atoi(direct)>0&&x->ne[1]<8)x=ggml_pad(c,x,0,8-x->ne[1],0,0);
+            x=ggml_cast(c,x,GGML_TYPE_F16);
+        }
+    }
     if (!ggml_is_contiguous(ids))
         ids = ggml_cont(c, ids);
     if (jobs && !live) {
-        auto *t = op(c, SM_GATE_UP, GGML_TYPE_F32, gate->ne[1], ids->ne[0], ids->ne[1],
+        if(planes)jobs=expert_merge_jobs(c,jobs,int(ids->ne[1]),int(gate->ne[0]),int(gate->ne[1]));
+        auto *t = op(c, SM_GATE_UP, planes?GGML_TYPE_F16:GGML_TYPE_F32, gate->ne[1], ids->ne[0], ids->ne[1],
                      {x, ids, gate, up, jobs});
-        t->op_params[7] = 2;
+        t->op_params[7] = ids->ne[1] > 4 ? 4 : 2;
+        t->op_params[8] = planes;
+        t->op_params[9] = planes&&jobs->ne[0]==4;
+        if(planes && expert_grouped_output(jobs)) {
+            // One contiguous eight-row slab per compact expert descriptor,
+            // as Splash's grouped expert output. Down reads it directly.
+            t->ne[3]=8;
+            t->op_params[11]=1;
+        }
         return t;
     }
     auto args = {x, ids, gate, up, live};
-    return live ? op(c, SM_GATE_UP, GGML_TYPE_F32, gate->ne[1], ids->ne[0], ids->ne[1], args)
-                : op(c, SM_GATE_UP, GGML_TYPE_F32, gate->ne[1], ids->ne[0], ids->ne[1], {x, ids, gate, up});
+    auto*t = live ? op(c, SM_GATE_UP, planes?GGML_TYPE_F16:GGML_TYPE_F32, gate->ne[1], ids->ne[0], ids->ne[1], args)
+                : op(c, SM_GATE_UP, planes?GGML_TYPE_F16:GGML_TYPE_F32, gate->ne[1], ids->ne[0], ids->ne[1], {x, ids, gate, up});
+    t->op_params[8]=planes;return t;
 }
 ggml_tensor *metal_gate_up_inplace(ggml_context *c, ggml_tensor *mid, ggml_tensor *gate, ggml_tensor *up,
                                    ggml_tensor *x, ggml_tensor *ids, ggml_tensor *jobs, ggml_tensor *dep) {
     if (!mid || !jobs || gate->type != up->type || !ggml_are_same_shape(gate, up) || !ggml_is_contiguous(gate) ||
         !ggml_is_contiguous(up) || !ggml_is_contiguous(x) || x->ne[0] % 256)
         return nullptr;
+    const bool planes=sm_expert_plane_tensor(gate);if(planes)if(x->type!=GGML_TYPE_F16){
+            const char*direct=std::getenv("SLAVE_EXPERT_DIRECT_INPUT");
+            if(direct&&std::atoi(direct)>0&&x->ne[1]<8)x=ggml_pad(c,x,0,8-x->ne[1],0,0);
+            x=ggml_cast(c,x,GGML_TYPE_F16);
+        }
     auto *t = ggml_custom_inplace(c, mid, nullptr, 0, require_metal, 1, nullptr);
+    if(planes)jobs=expert_merge_jobs(c,jobs,int(ids->ne[1]),int(gate->ne[0]),int(gate->ne[1]),dep);
+    t->op_params[8]=planes;
+    t->op_params[9]=planes&&jobs->ne[0]==4;
+    t->op_params[11]=mid->op_params[11];
     t->src[0] = x;
     t->src[1] = ids;
     t->src[2] = gate;
@@ -330,15 +517,14 @@ ggml_tensor *metal_gate_up_inplace(ggml_context *c, ggml_tensor *mid, ggml_tenso
     t->src[5] = mid;
     t->src[6] = dep;
     t->op_params[6] = SM_GATE_UP;
-    t->op_params[7] = 3;
+    t->op_params[7] = ids->ne[1] > 4 ? 5 : 3;
     t->op_params[14] = SLAVE_METAL_TAG;
     return t;
 }
 ggml_tensor *metal_down_exps(ggml_context *c, ggml_tensor *down, ggml_tensor *mid, ggml_tensor *ids_or_jobs,
-                             bool dedup) {
+                             bool dedup, ggml_tensor **scratch_slot) {
     if (!ids_or_jobs || !ggml_is_contiguous(down) || !ggml_is_contiguous(mid) || mid->ne[0] % 256 != 0 ||
-        mid->ne[1] != 8 || (dedup ? mid->ne[2] != 4 :
-            (mid->ne[2] < 1 || mid->ne[2] > 4)))
+        mid->ne[1] != 8 || (mid->ne[2] < 1 || mid->ne[2] > 8))
         return nullptr;
     switch (down->type) {
     case GGML_TYPE_IQ2_S:
@@ -354,22 +540,44 @@ ggml_tensor *metal_down_exps(ggml_context *c, ggml_tensor *down, ggml_tensor *mi
     }
     if (!dedup && !ggml_is_contiguous(ids_or_jobs))
         ids_or_jobs = ggml_cont(c, ids_or_jobs);
+    const bool planes=sm_expert_plane_tensor(down);if(planes&&mid->type!=GGML_TYPE_F16)mid=ggml_cast(c,mid,GGML_TYPE_F16);
+    const bool merged=planes&&mid->op==GGML_OP_CUSTOM&&mid->op_params[6]==SM_GATE_UP&&mid->op_params[9];
+    if(merged)ids_or_jobs=mid->src[4];
     auto *t = op(c, SM_DOWN_EXPS, GGML_TYPE_F32, down->ne[1], mid->ne[1], mid->ne[2], {mid, down, ids_or_jobs});
-    t->op_params[7] = dedup ? 2 : 0;
+    t->op_params[8]=planes;t->op_params[9]=merged;
+    const bool grouped=merged && mid->op_params[11];
+    t->op_params[11]=grouped;
+    t->op_params[7] = dedup ? (mid->ne[2] > 4 ? 4 : 2) : 0;
+    const char*direct=std::getenv("SLAVE_EXPERT_DIRECT_INPUT");
+    if(planes&&!grouped&&direct&&std::atoi(direct)>0){
+        ggml_tensor*local=nullptr;
+        t->src[4]=ensure_prefill_scratch(c,scratch_slot?*scratch_slot:local,size_t(mid->ne[2])*8*8*mid->ne[0]*2);
+    }
     return t;
 }
 ggml_tensor *metal_down_exps_inplace(ggml_context *c, ggml_tensor *out, ggml_tensor *down, ggml_tensor *mid,
-                                     ggml_tensor *jobs) {
+                                     ggml_tensor *jobs, ggml_tensor **scratch_slot) {
     if (!out || !jobs || !ggml_is_contiguous(down) || !ggml_is_contiguous(mid) || mid->ne[0] % 256 != 0 ||
-        mid->ne[1] != 8 || mid->ne[2] != 4)
+        mid->ne[1] != 8 || (mid->ne[2] < 1 || mid->ne[2] > 8))
         return nullptr;
+    const bool planes=sm_expert_plane_tensor(down);if(planes&&mid->type!=GGML_TYPE_F16)mid=ggml_cast(c,mid,GGML_TYPE_F16);
+    const bool merged=planes&&mid->op==GGML_OP_CUSTOM&&mid->op_params[6]==SM_GATE_UP&&mid->op_params[9];
+    if(merged)jobs=mid->src[4];
     auto *t = ggml_custom_inplace(c, out, nullptr, 0, require_metal, 1, nullptr);
+    t->op_params[8]=planes;t->op_params[9]=merged;
+    const bool grouped=merged && mid->op_params[11];
+    t->op_params[11]=grouped;
     t->src[0] = mid;
     t->src[1] = down;
     t->src[2] = jobs;
     t->src[3] = out;
     t->op_params[6] = SM_DOWN_EXPS;
-    t->op_params[7] = 3;
+    t->op_params[7] = mid->ne[2] > 4 ? 5 : 3;
+    const char*direct=std::getenv("SLAVE_EXPERT_DIRECT_INPUT");
+    if(planes&&!grouped&&direct&&std::atoi(direct)>0){
+        ggml_tensor*local=nullptr;
+        t->src[4]=ensure_prefill_scratch(c,scratch_slot?*scratch_slot:local,size_t(mid->ne[2])*8*8*mid->ne[0]*2);
+    }
     t->op_params[14] = SLAVE_METAL_TAG;
     return t;
 }
@@ -383,11 +591,17 @@ ggml_tensor *metal_expert_sum(ggml_context *c, ggml_tensor *down, ggml_tensor *w
                 : op(c, SM_EXPERT_SUM, GGML_TYPE_F32, down->ne[0], down->ne[2], 1, {down, weights, shared});
 }
 ggml_tensor *metal_conv4(ggml_context *c, ggml_tensor *qkv, ggml_tensor *kernel, ggml_tensor *bank,
-                         ggml_tensor *back, int slots, int norm_columns, float eps) {
+                         ggml_tensor *back, int slots, int norm_columns, float eps, ggml_tensor *tree) {
     auto *t = op(c, SM_CONV4, GGML_TYPE_F32, qkv->ne[0], qkv->ne[1], 1, {qkv, kernel, bank, back});
     t->op_params[7] = slots > 0 ? slots : int(qkv->ne[1]);
     t->op_params[8] = norm_columns;
     memcpy(t->op_params + 9, &eps, sizeof(eps));
+    if (tree) {
+        GGML_ASSERT(qkv->ne[1] <= 8 && qkv->ne[0] % 128 == 0);
+        t->src[4] = tree;
+        const char*env=std::getenv("SLAVE_GDN_CONV_FUSION");
+        t->op_params[10]=env && std::atoi(env)>0 && bank->ne[1]==9 && norm_columns>0;
+    }
     return t;
 }
 ggml_tensor *metal_gate_norm(ggml_context *c, ggml_tensor *attn, ggml_tensor *gate, ggml_tensor *scale,
@@ -445,6 +659,120 @@ static ggml_tensor *ensure_prefill_scratch(ggml_context *c, ggml_tensor *&slot, 
     return slot;
 }
 
+ggml_tensor *metal_router_bf16_f32(ggml_context *c, ggml_tensor *w, ggml_tensor *x) {
+    if (!w || !x || w->type!=GGML_TYPE_BF16 || x->type!=GGML_TYPE_F32 ||
+        !ggml_is_matrix(w) || !ggml_is_matrix(x) || !ggml_is_contiguous(w) ||
+        w->ne[0]!=x->ne[0] || w->ne[0]%64 || x->ne[1]<1 || x->ne[1]>8 ||
+        x->nb[0]!=sizeof(float) || x->nb[1]%16 || x->view_offs%16 || !sm_device_has_dflash_mpp()) return nullptr;
+    return op(c,SM_ROUTER_BF16_F32,GGML_TYPE_F32,w->ne[1],x->ne[1],1,{w,x});
+}
+
+ggml_tensor *metal_dflash_project(ggml_context *c, ggml_tensor *w, ggml_tensor *x) {
+    if (!w || !x || w->type != GGML_TYPE_BF16 || x->type != GGML_TYPE_F32 ||
+        !ggml_is_matrix(w) || !ggml_is_matrix(x) || !ggml_is_contiguous(w) ||
+        !w->buffer || ggml_backend_buffer_is_host(w->buffer) ||
+        w->ne[0] != x->ne[0] || w->ne[0] < 256 || w->ne[0] % 32 ||
+        x->ne[1] < 2 || x->ne[1] > 16 || x->nb[0] != sizeof(float) ||
+        x->nb[1] % sizeof(float) || !sm_device_has_dflash_mpp())
+        return nullptr;
+    auto *packed = op(c, SM_DFLASH_PACK_BF16, GGML_TYPE_BF16, x->ne[0], 16, 1, {x});
+    ggml_set_name(packed, "dflash_mpp.pack_bf16");
+    auto *out = op(c, SM_DFLASH_PROJECT_BF16, GGML_TYPE_F32, w->ne[1], x->ne[1], 1, {w, packed});
+    ggml_format_name(out, "dflash_mpp.%s", w->name);
+    return out;
+}
+
+ggml_tensor *metal_dense_project_planes(ggml_context *c, ggml_tensor *w, ggml_tensor *x,
+    ggml_type type, int full_columns, int column_offset, int columns, ggml_tensor *&scratch_slot) {
+    if (!w || !x || w->type!=GGML_TYPE_I8 || !ggml_is_matrix(x) || x->ne[0]%256 || x->ne[1]<1 ||
+        (type!=GGML_TYPE_Q8_0 && type!=GGML_TYPE_Q6_K) || column_offset<0 || column_offset%32 || columns<1 ||
+        column_offset+columns>full_columns || !sm_device_has_dflash_mpp()) return nullptr;
+    const int K=int(x->ne[0]), M=int(x->ne[1]);
+    if(M>=256 && (x->type==GGML_TYPE_F32 || (x->type==GGML_TYPE_F16 && ggml_is_contiguous(x))) &&
+        x->nb[0]==ggml_type_size(x->type) && x->nb[1]%(4*ggml_type_size(x->type))==0) {
+        SmDenseGemmOffsets lay;lay.init(M,columns,K);
+        auto *scratch=ensure_prefill_scratch(c,scratch_slot,lay.scratch_bytes);
+        auto *out=op(c,SM_DENSE_GEMM,GGML_TYPE_F32,columns,M,1,{w,x,scratch});
+        out->op_params[7]=M;out->op_params[8]=columns;out->op_params[9]=K;
+        out->op_params[12]=int(type)+1;out->op_params[13]=full_columns;out->op_params[15]=column_offset;
+        return out;
+    }
+    if(x->type!=GGML_TYPE_F32 || x->nb[0]!=4 || x->nb[1]%4) return nullptr;
+    auto *packed=metal_hc_prepacked_bf16(c,x);
+    if(!packed){packed=op(c,SM_DFLASH_PACK_BF16,GGML_TYPE_BF16,K,(M+15)/16*16,1,{x});
+        ggml_set_name(packed,"dense_planes.pack_bf16");}
+    const char *split_env=std::getenv("SLAVE_HC_DOWN_PLANES");
+    const bool split=split_env && std::atoi(split_env)>0 && type==GGML_TYPE_Q8_0 &&
+        K==8192 && columns<=320 && M<=8;
+    auto *partials=split?ggml_new_tensor_1d(c,GGML_TYPE_F32,int64_t(columns)*M*4):nullptr;
+    auto *out=op(c,SM_DENSE_PROJECT_PLANES,GGML_TYPE_F32,columns,M,1,{w,packed,partials});
+    out->op_params[7]=int(type);out->op_params[8]=full_columns;out->op_params[9]=column_offset;
+    out->op_params[10]=split?4:1;
+    return out;
+}
+
+ggml_tensor *metal_dflash_project_affine(ggml_context *c, ggml_tensor *w, ggml_tensor *x, int64_t columns) {
+    if (!w || !x || w->type!=GGML_TYPE_I8 || x->type!=GGML_TYPE_F32 ||
+        !ggml_is_matrix(x) || x->ne[0]%64 || x->ne[1]<1 || x->ne[1]>2048 ||
+        x->nb[0]!=sizeof(float) || x->nb[1]%sizeof(float) || !sm_device_has_dflash_mpp()) return nullptr;
+    ggml_tensor *packed=nullptr;
+    const char *feature_pack=std::getenv("SLAVE_DFLASH_FEATURE_PACK");
+    if(feature_pack && std::atoi(feature_pack)>0 && slave_metal_handles(x) && x->op_params[6]==SM_FEATURES){
+        const int count=x->op_params[7];
+        ggml_tensor *sources[9]{};ggml_tensor *indices=nullptr;
+        bool valid=count>=2&&count<=8;
+        const bool indexed=valid&&x->src[0]->op==GGML_OP_GET_ROWS;
+        const int64_t width=valid?x->src[0]->ne[0]:0;
+        for(int i=0;i<count&&valid;++i){
+            auto*f=x->src[i];
+            valid=f&&f->ne[0]==width&&f->ne[1]==x->ne[1]&&ggml_is_matrix(f);
+            if(indexed){
+                valid=valid&&f->op==GGML_OP_GET_ROWS&&f->src[1]->type==GGML_TYPE_I32&&ggml_is_contiguous(f->src[1]);
+                if(!valid)break;
+                if(i==0)indices=f->src[1];
+                valid=f->src[1]==indices;
+                f=f->src[0];
+            }
+            valid=valid&&f->type==GGML_TYPE_F32&&ggml_is_matrix(f)&&f->nb[0]==4&&f->nb[1]%4==0;
+            sources[i]=f;
+        }
+        if(valid){
+            sources[count]=indices;
+            packed=ggml_custom_4d(c,GGML_TYPE_BF16,x->ne[0],(x->ne[1]+15)/16*16,1,1,
+                                  sources,count+(indices?1:0),require_metal,1,nullptr);
+            packed->op_params[6]=SM_DFLASH_FEATURE_PACK;packed->op_params[7]=count;
+            packed->op_params[8]=x->ne[1];packed->op_params[9]=indexed;
+            packed->op_params[14]=SLAVE_METAL_TAG;
+        }
+    }
+    if(!packed)packed=op(c,SM_DFLASH_PACK_BF16,GGML_TYPE_BF16,x->ne[0],(x->ne[1]+15)/16*16,1,{x});
+    ggml_set_name(packed,"dflash_mpp.pack_bf16");
+    auto *out=op(c,SM_DFLASH_PROJECT_AF4,GGML_TYPE_F32,columns,x->ne[1],1,{w,packed});
+    const char *context=std::getenv("SLAVE_DFLASH_AF4_CONTEXT_REUSE");
+    if(x->ne[1]>64 && x->ne[0]>=10240 && context && std::atoi(context)>0)out->op_params[7]=64;
+    ggml_format_name(out,"dflash_af4.%s",w->name);
+    return out;
+}
+
+ggml_tensor *metal_dflash_attention(ggml_context *c, ggml_tensor *q, ggml_tensor *k, ggml_tensor *v,
+                                   ggml_tensor *ring_k, ggml_tensor *ring_v, ggml_tensor *positions) {
+    if (q->type != GGML_TYPE_F32 || k->type != GGML_TYPE_F32 || v->type != GGML_TYPE_F32 ||
+        !ggml_is_contiguous(q) || !ggml_is_contiguous(k) || v->nb[0] != sizeof(float) || v->nb[1] % sizeof(float) ||
+        q->ne[0] != 128 || q->ne[1] != 16 || q->ne[2] != 8 || q->ne[3] != 1 ||
+        k->ne[0] != 128 || k->ne[1] != 2 || k->ne[2] != 8 || k->ne[3] != 1 ||
+        !ggml_is_matrix(v) || v->ne[0] != 256 || v->ne[1] != 8 ||
+        ring_k->type != GGML_TYPE_F16 || ring_v->type != GGML_TYPE_F16 ||
+        !ggml_is_matrix(ring_k) || !ggml_are_same_shape(ring_k,ring_v) ||
+        !ggml_is_contiguous(ring_k) || !ggml_is_contiguous(ring_v) ||
+        ring_k->ne[0] != 256 || ring_k->ne[1] <= 0 || ring_k->ne[1] > 2048 || ring_k->ne[1] % 128 ||
+        positions->type != GGML_TYPE_I32 || ggml_nelements(positions) != 8 ||
+        !sm_device_has_dflash_ring()) return nullptr;
+    auto *work = op(c, SM_DFLASH_RING_ATTN, GGML_TYPE_F32, SmDFlashRingOffsets::bytes / 4, 1, 1,
+                    {q, k, v, ring_k, ring_v, positions});
+    ggml_set_name(work, "dflash.ring_attention");
+    return ggml_view_2d(c, work, 2048, 8, 2048 * sizeof(float), 0);
+}
+
 ggml_tensor *metal_dense_gemm(ggml_context *c, ggml_tensor *w, ggml_tensor *x, ggml_tensor *&scratch_slot) {
     if (!sm_device_has_mpp() || !w || !x || !ggml_is_matrix(w) || !ggml_is_matrix(x) ||
         w->ne[0] != x->ne[0] || !w->buffer || ggml_backend_buffer_is_host(w->buffer) ||
@@ -478,8 +806,30 @@ ggml_tensor *metal_dense_gemm(ggml_context *c, ggml_tensor *w, ggml_tensor *x, g
     return out;
 }
 
+ggml_tensor *metal_hc_expert_half(ggml_context *c,ggml_tensor *x){
+    if(!x || x->op!=GGML_OP_VIEW || !x->src[0])return nullptr;
+    auto *root=x->src[0];
+    if(root->op!=GGML_OP_CUSTOM || root->op_params[6]!=SM_HC_PLANES_MIX || !root->op_params[8])return nullptr;
+    auto *view=ggml_view_2d(c,root,1024,8,2048*sizeof(uint16_t),size_t(root->op_params[7])*2048*sizeof(float));
+    view->type=GGML_TYPE_F16;view->ne[0]=2048;view->nb[0]=sizeof(uint16_t);
+    return view;
+}
+ggml_tensor *metal_hc_planes_mix(ggml_context *c,ggml_tensor *plane,ggml_tensor *x,ggml_tensor *normalized,bool pack_expert){
+    GGML_ASSERT(x->type==GGML_TYPE_F32 && x->ne[0]==256 && x->ne[1]>=1 && x->ne[1]<=8);
+    GGML_ASSERT(plane->type==GGML_TYPE_I8 && normalized->type==GGML_TYPE_F32 && ggml_is_contiguous(normalized));
+    auto *packed=metal_hc_prepacked_bf16(c,x);
+    if(!packed)packed=op(c,SM_DFLASH_PACK_BF16,GGML_TYPE_BF16,256,16,1,{x});
+    const bool pack=hc_pack_enabled(x->ne[1]);
+    if(!pack_expert && !pack)return op(c,SM_HC_PLANES_MIX,GGML_TYPE_F32,2048,x->ne[1],1,{plane,packed,normalized});
+    const int words=2048*x->ne[1]+(pack_expert?8192:0);
+    auto *out=op(c,SM_HC_PLANES_MIX,GGML_TYPE_F32,words+(pack?16384:0),1,1,{plane,packed,normalized});
+    out->op_params[7]=x->ne[1];out->op_params[8]=pack_expert;
+    if(pack)hc_pack_mark(out,words,0);
+    return ggml_view_2d(c,out,2048,x->ne[1],2048*sizeof(float),0);
+}
+
 ggml_tensor *metal_dense_hc_mix(ggml_context *c, ggml_tensor *w, ggml_tensor *x, ggml_tensor *normalized,
-                               ggml_tensor *&scratch_slot) {
+                               ggml_tensor *&scratch_slot,ggml_tensor *plane) {
     auto *producer = normalized ? normalized->view_src : nullptr;
     const bool compact = normalized && normalized->type == GGML_TYPE_F16 && producer &&
                          producer->op == GGML_OP_CUSTOM && producer->op_params[6] == SM_HC_COMBINE_NORM &&
@@ -488,8 +838,10 @@ ggml_tensor *metal_dense_hc_mix(ggml_context *c, ggml_tensor *w, ggml_tensor *x,
         normalized->ne[0] != 2048 || normalized->ne[1] != 4 || normalized->ne[2] != x->ne[1] ||
         w->ne[1] != 8192 || w->ne[0] != 256)
         return nullptr;
-    auto *out = metal_dense_gemm(c, w, x, scratch_slot);
-    if (!out) return nullptr;
+    if(plane && x->ne[1]<256)return nullptr;
+    auto *out = plane?metal_dense_project_planes(c,plane,x,w->type,w->ne[1],0,w->ne[1],scratch_slot)
+                    :metal_dense_gemm(c, w, x, scratch_slot);
+    if (!out || out->op_params[6]!=SM_DENSE_GEMM) return nullptr;
     out->ne[0] /= 4;
     for (int i = 1; i < GGML_MAX_DIMS; ++i) out->nb[i] /= 4;
     if (compact) {
@@ -531,7 +883,7 @@ ggml_tensor *metal_moe_prefill(ggml_context *c, ggml_tensor *&scratch_slot,
         return nullptr;
 
     const int64_t hidden = x->ne[0], rows = x->ne[1], top = ids->ne[0], inner = eff_rg->ne[1];
-    if (rows < 256 || top != 8 || ids->ne[1] != rows || weights->ne[0] != top || weights->ne[1] != rows ||
+    if (rows < (sm_expert_plane_tensor(eff_rg) ? 1 : 256) || top != 8 || ids->ne[1] != rows || weights->ne[0] != top || weights->ne[1] != rows ||
         hidden % 256 != 0 || inner % 64 != 0 || inner % 32 != 0 ||
         eff_rg->ne[0] != hidden || eff_rd->ne[0] != inner || eff_rd->ne[1] != hidden ||
         x->type != GGML_TYPE_F32 || x->nb[0] != sizeof(float) || (x->nb[1] % (4 * sizeof(float))) != 0 ||

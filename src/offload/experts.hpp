@@ -37,7 +37,7 @@ class Experts {
     virtual bool supports_shared_join(int) const { return false; }
     virtual bool supports_direct_routed(int, int) const { return false; }
     virtual Tensor *direct_routed(ggml_context *, ggml_backend_sched_t, ggml_backend_t, ggml_cgraph *,
-                                  Tensor *, Tensor *, Tensor *, Tensor *) {
+                                  Tensor *, Tensor *, Tensor *, Tensor *, Tensor *&) {
         return nullptr;
     }
     virtual Tensor *finish(ggml_context *, Tensor *routed, Tensor *shared) = 0;
@@ -60,6 +60,7 @@ class Experts {
     virtual void stats(slave_result &) const = 0;
     virtual void place(const slave_callbacks &, int round) = 0;
     virtual void live_rows(int count) = 0;
+    virtual void decode_io(bool) {}
     virtual bool supports_autotune() const { return false; }
     virtual void set_tuning_policy(int prefetch, int cpu_cap, bool fixed_policy, bool tunable_graph) {
         (void)prefetch;

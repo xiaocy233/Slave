@@ -1,9 +1,87 @@
 #include "graph.hpp"
 #include "dflash_ops.hpp"
+#include "dflash_policy.hpp"
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
+#ifdef SLAVE_HAS_METAL
+#include "backend/metal/operators.hpp"
+#endif
 
 namespace slave::native {
+void Plan::commit_tree() {
+#ifdef SLAVE_HAS_METAL
+    tree_commit_control = input(GGML_TYPE_I32, 4 + n);
+    const char *batched_env=std::getenv("SLAVE_DFLASH_COMMIT_BATCH");
+    const bool batched=batched_env && std::atoi(batched_env)>0 && mem.fast_buffer && !mem.host_buffer;
+    auto *state_base=batched?static_cast<char *>(ggml_backend_buffer_get_base(mem.fast_buffer.get())):nullptr;
+    const size_t state_bytes=batched?ggml_backend_buffer_get_size(mem.fast_buffer.get()):0;
+    auto add = [&](Tensor *storage, int kind, int columns, int start = 0, int slots = 0) {
+        if(batched && storage->buffer==mem.fast_buffer.get()) {
+            const size_t offset=static_cast<char *>(storage->data)-state_base;
+            if(offset>state_bytes || ggml_nbytes(storage)>state_bytes-offset)
+                throw std::runtime_error("Tree state lies outside its buffer");
+            const uint32_t type=storage->type==GGML_TYPE_I8?2:storage->type==GGML_TYPE_F16?1:0;
+            for(int col=0;col<columns;col+=256) {
+                const uint32_t descriptor[]={uint32_t(offset),uint32_t(uint64_t(offset)>>32),uint32_t(kind),
+                    uint32_t(columns),uint32_t(start),uint32_t(slots),type,uint32_t(col)};
+                tree_commit_descriptors.insert(tree_commit_descriptors.end(),std::begin(descriptor),std::end(descriptor));
+            }
+            return;
+        }
+        auto *node = metal_tree_commit(c, storage, tree_commit_control, kind, columns, start, slots);
+        ggml_backend_sched_set_tensor_backend(sched, node, devices.fast());
+        expand(node);
+    };
+    for (int i = 0; i < s.layers; ++i) {
+        auto &l = mem.layers[i];
+        if (l.k) { add(l.k, 1, int(l.k->ne[0])); add(l.v, 1, int(l.v->ne[0])); }
+        if(l.qsa_qk){add(l.qsa_qk,1,int(l.qsa_qk->ne[0]));add(l.qsa_qv,1,int(l.qsa_qv->ne[0]));add(l.qsa_scales,1,int(l.qsa_scales->ne[0]));}
+        if (l.conv) add(l.conv, l.conv->ne[1]>mem.slots?4:2, int(l.conv->ne[0]));
+        if (l.ple) add(l.ple, 2, int(l.ple->ne[0]));
+        if (l.updates) add(l.updates, 3, s.v_groups * (2 * s.state_dim + 4),
+                          s.v_groups * s.state_dim * s.state_dim, mem.slots);
+        else if (l.recurrent) throw std::runtime_error("Tree verification requires compact GDN records");
+        if (l.feature) add(l.feature, 0, int(l.feature->ne[0]));
+    }
+    if(!tree_commit_descriptors.empty()) {
+        auto *storage=ggml_new_tensor_1d(c,GGML_TYPE_I8,state_bytes);
+        storage->buffer=mem.fast_buffer.get();storage->data=state_base;
+        tree_commit_table=input(GGML_TYPE_I32,8,int(tree_commit_descriptors.size()/8));
+        auto *node=metal_tree_commit_batch(c,storage,tree_commit_control,tree_commit_table);
+        ggml_backend_sched_set_tensor_backend(sched,tree_commit_table,devices.fast());
+        ggml_backend_sched_set_tensor_backend(sched,node,devices.fast());
+        expand(node);
+    }
+    for(int i=0;i<s.layers;++i) {
+        auto &l=mem.layers[i];
+        if (l.tree_index_keys) {
+            auto *path = ggml_view_1d(c, tree_commit_control, n, 4 * sizeof(int));
+            auto *raw = ggml_get_rows(c, l.tree_index_keys, path);
+            auto *update = metal_qsa_update_index_keys(c, raw, l.index_keys, l.pooled_index_keys,
+                weight(i, "indexer.k_norm.weight"), positions, s.ratios[i+s.first_layer], s.rot, s.eps, s.base);
+            ggml_backend_sched_set_tensor_backend(sched, update, devices.fast());
+            expand(update);
+        }
+    }
+#else
+    throw std::runtime_error("Tree commit requires Metal");
+#endif
+}
+void Runner::commit_tree(int pos, std::span<const int> path) {
+    if (path.empty() || path.front() != 0 || path.size() > 8)
+        throw std::invalid_argument("Invalid tree acceptance path");
+    for (size_t i = 1; i < path.size(); ++i)
+        if (path[i] <= path[i - 1] || path[i] >= int(memory.tree_result.live.rows) ||
+            memory.tree_result.rows[path[i]].parent != path[i-1])
+            throw std::invalid_argument("Acceptance path is not a connected tree path");
+    run(Pass::CommitTree, pos, 0, path);
+#ifdef SLAVE_HAS_METAL
+    memory.update_rows = int(path.size());
+#endif
+    for (size_t i = 0; i < path.size() && !memory.token_history.empty(); ++i)
+        memory.token_history[pos+i] = int(memory.tree_result.tokens[path[i]]);
+}
 void Plan::dflash2() {
     if (!ids) ids = input(GGML_TYPE_I32, n);
     auto *x = token_rows(target.get("token_embd.weight"));
@@ -18,17 +96,37 @@ void Plan::dflash2() {
         auto *dynamic = project(i, "attention_conv.weight", normed);
         auto *base = weight(i, "attention_conv.base_kernel");
         auto *input = dflash_conv(c, normed, dynamic, base, x, false);
-        auto *q = rope(norm(ggml_reshape_3d(c, project(i, "attn_q.weight", input), s.head_dim, s.heads, n), weight(i, "attn_q_norm.weight")));
-        auto *k = rope(norm(ggml_reshape_3d(c, project(i, "attn_k.weight", input), s.head_dim, s.kv_heads, n), weight(i, "attn_k_norm.weight")));
-        auto *v = project(i, "attn_v.weight", input);
-        k = dflash_gather_kv(c, mem.layers[i].k, ggml_cont_2d(c, k, s.head_dim * s.kv_heads, n), positions, span, s.window);
-        v = dflash_gather_kv(c, mem.layers[i].v, v, positions, span, s.window);
-        k = ggml_reshape_3d(c, k, s.head_dim, s.kv_heads, span);
-        v = ggml_reshape_3d(c, v, s.head_dim, s.kv_heads, span);
-        auto *attn = ggml_flash_attn_ext(c, ggml_permute(c, q, 0, 2, 1, 3),
-            ggml_permute(c, k, 0, 2, 1, 3), ggml_permute(c, v, 0, 2, 1, 3), visible,
-            1.f / std::sqrt(float(s.head_dim)), 0, 0);
-        ggml_prec_set_acc(attn, GGML_PREC_F32);
+        const char *strided_env = std::getenv("SLAVE_DFLASH_STRIDED_QKV");
+        const bool strided = devices.gpu && n == 8 && strided_env && std::atoi(strided_env) > 0;
+        // The joined projection already holds Q/K/V in each token row.
+        // RMS normalization accepts a row stride, and ring packing can read
+        // V in place; copying each projection adds no useful computation.
+        auto heads = [&](const char *name, int count) {
+            auto *full = project(i, name, input, !strided);
+            return ggml_view_3d(c, full, s.head_dim, count, n,
+                                s.head_dim * sizeof(float), full->nb[1], 0);
+        };
+        auto *q = rope(norm(heads("attn_q.weight", s.heads), weight(i, "attn_q_norm.weight")));
+        auto *k = rope(norm(heads("attn_k.weight", s.kv_heads), weight(i, "attn_k_norm.weight")));
+        auto *v = project(i, "attn_v.weight", input, !strided);
+        Tensor *attn = nullptr;
+#ifdef SLAVE_HAS_METAL
+        const char *ring = std::getenv("SLAVE_DFLASH_RING_ATTN");
+        if (devices.gpu && s.draft_causal && s.window == 2048 && ring && std::atoi(ring) > 0) {
+            attn = metal_dflash_attention(c, q, k, v, mem.layers[i].k, mem.layers[i].v, positions);
+            if (attn) ggml_backend_sched_set_tensor_backend(sched, attn->view_src, devices.fast());
+        }
+#endif
+        if (!attn) {
+            k = dflash_gather_kv(c, mem.layers[i].k, ggml_cont_2d(c, k, s.head_dim * s.kv_heads, n), positions, span, s.window);
+            v = dflash_gather_kv(c, mem.layers[i].v, ggml_is_contiguous(v) ? v : ggml_cont(c, v), positions, span, s.window);
+            k = ggml_reshape_3d(c, k, s.head_dim, s.kv_heads, span);
+            v = ggml_reshape_3d(c, v, s.head_dim, s.kv_heads, span);
+            attn = ggml_flash_attn_ext(c, ggml_permute(c, q, 0, 2, 1, 3),
+                ggml_permute(c, k, 0, 2, 1, 3), ggml_permute(c, v, 0, 2, 1, 3), visible,
+                1.f / std::sqrt(float(s.head_dim)), 0, 0);
+            ggml_prec_set_acc(attn, GGML_PREC_F32);
+        }
         auto *branch = project(i, "attn_output.weight", ggml_reshape_2d(c, attn, s.head_dim * s.heads, n));
         x = dflash_conv(c, branch, dynamic, base, x, true);
         normed = norm(x, weight(i, "ffn_norm.weight"));
@@ -41,9 +139,30 @@ void Plan::dflash2() {
     x = norm(x, model.get("output_norm.weight"));
     x = ggml_view_2d(c, x, s.hidden, n - 1, x->nb[1], x->nb[1]);
     auto *head = target.output_weight();
-    auto *logits = mm(head, x);
+    Tensor *logits = nullptr;
+    if (dflash_subset) {
+        GGML_ASSERT(head->ne[1] == DFlashVocabulary::vocabulary);
+        auto *leading = ggml_view_2d(c, head, head->ne[0], DFlashVocabulary::leading, head->nb[1], 0);
+        auto *trailing = ggml_view_2d(c, head, head->ne[0], head->ne[1] - DFlashVocabulary::trailing,
+                                     head->nb[1], DFlashVocabulary::trailing * head->nb[1]);
+        logits = ggml_concat(c, mm(leading, x), mm(trailing, x), 0);
+    } else {
+        logits = mm(head, x);
+    }
     auto *hidden = mm(model.get("selector.weight"), x);
-    auto *partial = dflash_candidates(c, logits, model.number("dflash2.vocab_size"));
+    if (tree_proposal) {
+        GGML_ASSERT(n == 8);
+        tree_config = input(GGML_TYPE_I32, sizeof(DFlashTreeRequest) / 4);
+        auto *selected = dflash_tree(c, logits, hidden, model.get("selector.predecessor"),
+                                     model.get("selector.successor"), tree_config);
+        ggml_backend_sched_set_tensor_backend(sched, selected, devices.fast());
+        picks = ggml_view_1d(c, selected, sizeof(DFlashTreeResult) / 4, 0);
+        ggml_set_output(picks);
+        expand(picks);
+        return;
+    }
+    auto *partial = dflash_candidates(c, logits, model.number("dflash2.vocab_size"), 64,
+        dflash_subset ? DFlashVocabulary::leading : 0, dflash_subset ? DFlashVocabulary::trailing : 0);
     dflash_select(c, partial, hidden, model.get("selector.predecessor"), model.get("selector.successor"),
         ids, model.number("dflash2.vocab_size"), model.real("dflash2.logit_softcap", 0), picks, confidence);
     ggml_set_output(picks);

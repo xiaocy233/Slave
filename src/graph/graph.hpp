@@ -3,6 +3,7 @@
 #include "offload/experts.hpp"
 #include "offload/kv_ssd.hpp"
 #include "execution_limits.hpp"
+#include "dflash_tree.hpp"
 #include <array>
 #include <functional>
 #include <map>
@@ -13,6 +14,8 @@ namespace slave::native {
 struct LayerState {
     Tensor *k = nullptr, *v = nullptr, *conv = nullptr, *recurrent = nullptr, *feature = nullptr;
     Tensor *ple = nullptr, *index_keys = nullptr, *pooled_index_keys = nullptr;
+    Tensor *tree_index_keys = nullptr;
+    Tensor *qsa_qk=nullptr,*qsa_qv=nullptr,*qsa_scales=nullptr;
 #if defined(SLAVE_HAS_METAL) || defined(SLAVE_HAS_CUDA)
     Tensor *updates = nullptr;
 #endif
@@ -33,6 +36,8 @@ struct Memory {
     Tensor *final_hidden = nullptr, *pending = nullptr, *chain = nullptr;
     Tensor *proposal_tiles = nullptr;
     int capacity, slots;
+    DFlashTreeRequest tree_request{};
+    DFlashTreeResult tree_result{};
 #if defined(SLAVE_HAS_METAL) || defined(SLAVE_HAS_CUDA)
     Tensor *update_control = nullptr;
     int update_rows = 0, read_half = 0;
@@ -44,7 +49,7 @@ struct Memory {
     void copy_to(Memory &, int live_positions) const;
     void reset();
 };
-enum class Pass { Prefill, Verify, Propose, ProposeScored, Inject, MtpSeed, MtpFirst, MtpNext, DraftVerify, VerifyKnown, MtpPropose, MtpChain, WarmPrefill };
+enum class Pass { Prefill, Verify, Propose, ProposeScored, Inject, MtpSeed, MtpFirst, MtpNext, DraftVerify, VerifyKnown, MtpPropose, MtpChain, WarmPrefill, ProposeSubset, ProposeSubsetScored, ProposeTree, ProposeTreeSubset, VerifyTree, CommitTree };
 struct DraftContext {
     const Weights &model;
     const Shape &shape;
@@ -58,6 +63,11 @@ class Plan {
     const Memory *source;
     Experts *split;
     Pass pass;
+    bool dflash_subset = false;
+    bool tree_proposal = false, tree_verification = false;
+    Tensor *tree_config = nullptr, *tree_rows = nullptr, *physical_positions = nullptr, *tree_commit_control = nullptr;
+    Tensor *tree_commit_table = nullptr;
+    std::vector<uint32_t> tree_commit_descriptors;
     int n, window, max_nodes;
     int independent_queries = -1;
     Arena arena_;
@@ -84,6 +94,9 @@ class Plan {
     std::shared_ptr<PleGraphLookup> ple_graph_lookup;
     std::vector<int> ple_indices;
     std::vector<float> ple_values;
+    Tensor *embedding_rows = nullptr, *embedding_indices = nullptr;
+    const Tensor *embedding_source = nullptr;
+    std::vector<char> embedding_values;
     std::vector<int32_t> position_values;
     std::unordered_map<Tensor *, Tensor *> ggml_q8;
     std::map<std::pair<Tensor *, Tensor *>, Tensor *> joint_outputs;
@@ -106,6 +119,7 @@ class Plan {
     Tensor *ffn(int, Tensor *, Tensor **shared = nullptr, Tensor **shared_gate = nullptr);
     void build();
     void dflash2();
+    void commit_tree();
     void check_single_split(Pass p) const;
     void inject();
     Tensor *mtp(Tensor *conditioning = nullptr);
@@ -168,6 +182,7 @@ class Runner {
 
   public:
     int builds = 0, runs = 0;
+    double build_milliseconds = 0;
     ~Runner();
     void start_recording(int pos, int rows, Runner &draft);
     void finish_recording();
@@ -182,6 +197,7 @@ class Runner {
     void set_experts(Experts *ex) { split = ex; }
     size_t measure_graph(Pass, int rows, Experts *ex = nullptr, Runner *proposal = nullptr);
     void commit_mtp(Runner &draft, int accepted_rows);
+    void commit_tree(int pos, std::span<const int> path);
     Runner(Devices &, Weights &, Weights &, int cap, int width, bool cpu_kv, const slave_callbacks &,
            std::span<const int> taps, const Memory *source = nullptr, Experts *split = nullptr,
            bool capture_final = false, int prefill_rows = prefill_chunk, bool growing = false,

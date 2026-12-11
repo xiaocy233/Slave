@@ -166,6 +166,8 @@ int gguf_command(int argc, char **argv) {
                    "                         default: embedded MTP when present, otherwise history "
                    "lookup\n"
                    "  --draft-tokens N       maximum proposals per round, 0..15 (0: target only)\n"
+                   "  --draft-full-vocab     disable DFlash2's recent-text vocabulary subset\n"
+                   "  --memory-report        log Metal allocations at startup and during generation\n"
                    "  --tokens N --ctx N     generation limit and context capacity (defaults: 32, 512)\n"
                    "  --ubatch N             prompt rows per physical batch (1..2048, default: 128)\n"
                    "  --thinking             enable reasoning in the chat template\n"
@@ -203,6 +205,14 @@ int gguf_command(int argc, char **argv) {
         }
         if (key == "--json") {
             json_stdout = true;
+            continue;
+        }
+        if (key == "--memory-report") {
+            o.memory_report = true;
+            continue;
+        }
+        if (key == "--draft-full-vocab") {
+            o.draft_full_vocab = true;
             continue;
         }
         if (key == "--cpu-kv") {

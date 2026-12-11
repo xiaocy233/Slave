@@ -91,7 +91,7 @@ kernel void sm_gdn_pipeline_recur(device float *out,device const float4 *q,devic
     device float *updates=(device float*)(bank+hv*128*32);
     for(ushort i=0;i<state.get_capacity();++i)if(state.is_valid_element(i)){
         auto ix=state.get_multidimensional_index(i);uint row=rg*32+ix[1],col=ix[0],off=(head*128+row)*32+col/4;
-        float4 s=a[8]?gdn_committed(bank[off],updates,control,a[8],hv,head,row,col/4):bank[uint(*control)*hv*128*32+off];
+        float4 s=a[9]?bank[off]:a[8]?gdn_committed(bank[off],updates,control,a[8],hv,head,row,col/4):bank[uint(*control)*hv*128*32+off];
         state[i]=s[col%4];
     }
     for(uint chunk=0;chunk<chunks;++chunk){

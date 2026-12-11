@@ -1,17 +1,47 @@
 #import <Metal/Metal.h>
+#include <IOKit/IOKitLib.h>
 #include "ggml-metal-device.h"
 #include "dispatch.h"
+#include "ggml-backend.h"
 #include "replay.h"
 #include "slave-metal-shader.h"
 #include "slave-dflash-shader.h"
+#include "slave-dflash-tree-shader.h"
+#include "../../graph/dflash_tree.hpp"
 #include "slave-metal-mpp-shader.h"
 #include <mutex>
 #include <unordered_map>
+#include <vector>
+#include <string>
+#include <cmath>
 
 extern "C" void *slave_metal_native_encoder(ggml_metal_encoder_t);
+
 static id<MTLComputePipelineState> g_conv4_prefill_pso = nil;
+static id<MTLComputePipelineState> g_qsa8_pso = nil,g_qsa_packed_reduce_pso=nil, g_gdn_transform_pso=nil,g_gdn_tape_pso=nil,g_gdn_tape_gate_pso=nil,g_gdn_tape_pipeline_pso=nil,g_gdn_conv_gate_pso=nil,g_qsa_cache_q8_pso=nil;
 static id<MTLComputePipelineState> g_conv4_save_pso = nil;
 static id<MTLComputePipelineState> g_conv4_norm_pso = nil, g_gate_norm_half_pso = nil;
+static id<MTLComputePipelineState> g_conv4_tree_norm_pso = nil;
+static id<MTLComputePipelineState> g_conv4_tree_pso = nil, g_gdn_tree_pso = nil, g_ple_tree_pso = nil;
+
+static id<MTLComputePipelineState> tree_pipeline(id<MTLDevice> device, int stage) {
+    static id<MTLComputePipelineState> states[9];
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSError *error = nil;
+        id<MTLLibrary> library = [device newLibraryWithSource:@(slave_dflash_tree_shader) options:nil error:&error];
+        if (!library) GGML_ABORT("%s", error.localizedDescription.UTF8String);
+        NSArray *names = @[@"draft_select_top16_sharded", @"draft_select_edges", @"draft_select_tree", @"draft_verify_rows", @"sm_tree_mask", @"sm_tree_commit", @"sm_tree_index_scores", @"sm_tree_cells", @"sm_tree_commit_batch"];
+        for (NSUInteger i = 0; i < names.count; ++i) {
+            id<MTLFunction> fn = [library newFunctionWithName:names[i]];
+            states[i] = sm_make_pipeline(device, fn, &error);
+            [fn release];
+            if (!states[i]) GGML_ABORT("%s", error.localizedDescription.UTF8String);
+        }
+        [library release];
+    });
+    return states[stage];
+}
 
 static id<MTLComputePipelineState> pipeline(id<MTLDevice> device, int op) {
     static id<MTLComputePipelineState> states[SM_DFLASH_SELECT + 1];
@@ -56,6 +86,42 @@ static id<MTLComputePipelineState> pipeline(id<MTLDevice> device, int op) {
           [function release];
           if (!states[i])
               GGML_ABORT("%s", error.localizedDescription.UTF8String);
+      }
+      {
+          id<MTLFunction> fq = [library newFunctionWithName:@"sm_qsa_sparse_attn_splitk8"];
+          g_qsa8_pso=sm_make_pipeline(device,fq,&error);[fq release];
+          if(!g_qsa8_pso) GGML_ABORT("%s",error.localizedDescription.UTF8String);
+          id<MTLFunction> fqr=[library newFunctionWithName:@"sm_qsa_sparse_attn_reduce_packed"];
+          g_qsa_packed_reduce_pso=sm_make_pipeline(device,fqr,&error);[fqr release];
+          if(!g_qsa_packed_reduce_pso) GGML_ABORT("%s",error.localizedDescription.UTF8String);
+          id<MTLFunction> ft = [library newFunctionWithName:@"sm_conv4_tree"];
+          id<MTLFunction> fg = [library newFunctionWithName:@"sm_gdn_tree128"];
+          id<MTLFunction> fgt = [library newFunctionWithName:@"sm_gdn_tree_transform128"];
+          g_gdn_transform_pso=sm_make_pipeline(device,fgt,&error);[fgt release];
+          if(!g_gdn_transform_pso) GGML_ABORT("%s",error.localizedDescription.UTF8String);
+          id<MTLFunction> ftt=[library newFunctionWithName:@"sm_gdn_tree_tape128"];
+          g_gdn_tape_pso=sm_make_pipeline(device,ftt,&error);[ftt release];
+          if(!g_gdn_tape_pso) GGML_ABORT("%s",error.localizedDescription.UTF8String);
+          id<MTLFunction> ftg=[library newFunctionWithName:@"sm_gdn_tree_tape_gate128"];
+          g_gdn_tape_gate_pso=sm_make_pipeline(device,ftg,&error);[ftg release];
+          if(!g_gdn_tape_gate_pso) GGML_ABORT("%s",error.localizedDescription.UTF8String);
+          id<MTLFunction> ftp=[library newFunctionWithName:@"sm_gdn_tree_tape_gate_pipeline128"];
+          g_gdn_tape_pipeline_pso=sm_make_pipeline(device,ftp,&error);[ftp release];
+          if(!g_gdn_tape_pipeline_pso) GGML_ABORT("%s",error.localizedDescription.UTF8String);
+          id<MTLFunction> fcg=[library newFunctionWithName:@"sm_gdn_tree_conv_gate128"];
+          g_gdn_conv_gate_pso=sm_make_pipeline(device,fcg,&error);[fcg release];
+          if(!g_gdn_conv_gate_pso) GGML_ABORT("%s",error.localizedDescription.UTF8String);
+          id<MTLFunction> fq8=[library newFunctionWithName:@"sm_qsa_cache_q8"];
+          g_qsa_cache_q8_pso=sm_make_pipeline(device,fq8,&error);[fq8 release];
+          if(!g_qsa_cache_q8_pso)GGML_ABORT("%s",error.localizedDescription.UTF8String);
+          id<MTLFunction> fp = [library newFunctionWithName:@"sm_ple_tree"];
+          g_conv4_tree_pso = sm_make_pipeline(device, ft, &error);
+          id<MTLFunction> ftn=[library newFunctionWithName:@"sm_conv4_tree_norm"];
+          g_conv4_tree_norm_pso=sm_make_pipeline(device,ftn,&error);[ftn release];
+          g_gdn_tree_pso = sm_make_pipeline(device, fg, &error);
+          g_ple_tree_pso = sm_make_pipeline(device, fp, &error);
+          [ft release]; [fg release]; [fp release];
+          if (!g_conv4_tree_norm_pso || !g_conv4_tree_pso || !g_gdn_tree_pso || !g_ple_tree_pso) GGML_ABORT("%s", error.localizedDescription.UTF8String);
       }
       {
           id<MTLFunction> fn_pre = [library newFunctionWithName:@"sm_conv4_prefill"];
@@ -103,6 +169,11 @@ struct MppPipelines {
     id<MTLComputePipelineState> gemm_64_32 = nil;
     id<MTLComputePipelineState> gemm_tail = nil;
     id<MTLComputePipelineState> dense_hc_narrow = nil;
+    id<MTLComputePipelineState> dflash_pack_bf16 = nil, dflash_project_bf16 = nil, dflash_project_af4 = nil, dflash_project_af4_m64 = nil, dflash_feature_pack = nil;
+    id<MTLComputePipelineState> router_bf16_f32 = nil;
+    id<MTLComputePipelineState> project_q6_planes=nil, project_q8_planes=nil, project_q8_column=nil, project_q8_planes_k4=nil,project_planes_reduce4=nil, hc_planes_mix=nil, unpack_q6_planes=nil, unpack_q8_planes=nil;
+    id<MTLComputePipelineState> dflash_ring_pack = nil, dflash_ring_split = nil, dflash_ring_reduce = nil;
+    id<MTLComputePipelineState> qsa_decode_lists8=nil,qsa_decode_queries8=nil,qsa_decode_group8=nil,qsa_decode_group8q8=nil,qsa_decode_group8q8_packed=nil;
     id<MTLComputePipelineState> moe_clear = nil;
     id<MTLComputePipelineState> moe_hist = nil;
     id<MTLComputePipelineState> moe_scan6 = nil;
@@ -111,6 +182,15 @@ struct MppPipelines {
     id<MTLComputePipelineState> moe_combine = nil;
     id<MTLComputePipelineState> moe_gu6[GGML_TYPE_COUNT]{};
     id<MTLComputePipelineState> moe_down6[GGML_TYPE_COUNT]{};
+    id<MTLComputePipelineState> plane_gate_direct[GGML_TYPE_COUNT]={},plane_down_direct[GGML_TYPE_COUNT]={};
+    id<MTLComputePipelineState> plane_gate_pair[GGML_TYPE_COUNT]{},plane_down_pair[GGML_TYPE_COUNT]{};
+    id<MTLComputePipelineState> plane_gate_column_pair[GGML_TYPE_COUNT]{},plane_down_column_pair[GGML_TYPE_COUNT]{};
+    id<MTLComputePipelineState> plane_gate_direct_staged[GGML_TYPE_COUNT]={},plane_down_direct_staged[GGML_TYPE_COUNT]={};
+    id<MTLComputePipelineState> plane_gate[GGML_TYPE_COUNT]{},plane_down[GGML_TYPE_COUNT]{},plane_pack_down=nil,plane_merge_jobs=nil,plane_compact_jobs=nil;
+    id<MTLComputePipelineState> plane_gate_merged[GGML_TYPE_COUNT]{},plane_down_merged[GGML_TYPE_COUNT]{};
+    id<MTLComputePipelineState> plane_gate_column[GGML_TYPE_COUNT]{},plane_down_column[GGML_TYPE_COUNT]{};
+    id<MTLComputePipelineState> plane_gate_staged[GGML_TYPE_COUNT]{},plane_down_staged[GGML_TYPE_COUNT]{};
+    id<MTLComputePipelineState> plane_gu_prefill[GGML_TYPE_COUNT]{},plane_dn_prefill[GGML_TYPE_COUNT]{};
 };
 
 static const MppPipelines &mpp_state(id<MTLDevice> dev_hint = nil) {
@@ -233,6 +313,24 @@ static const MppPipelines &mpp_state(id<MTLDevice> dev_hint = nil) {
           m.gemm_64_32  = make_pso(@"sm_gemm_f16_64_32_4");
           m.gemm_tail = make_pso(@"sm_gemm_f16_tail");
           m.dense_hc_narrow = make_pso(@"sm_dense_hc_narrow");
+          m.dflash_pack_bf16 = make_pso(@"sm_dflash_pack_bf16");
+          m.dflash_project_bf16 = make_pso(@"sm_dflash_project_bf16");
+          m.router_bf16_f32 = make_pso(@"sm_router_bf16_f32");
+          m.dflash_project_af4 = make_pso(@"sm_dflash_project_af4");
+          m.dflash_project_af4_m64 = make_pso(@"sm_dflash_project_af4_m64");
+          m.dflash_feature_pack = make_pso(@"sm_dflash_feature_pack");
+          m.hc_planes_mix=make_pso(@"sm_hc_planes_mix");
+          m.project_q6_planes=make_pso(@"sm_project_q6_planes");m.project_q8_planes=make_pso(@"sm_project_q8_planes");
+          m.project_q8_column=make_pso(@"sm_project_q8_column");m.project_q8_planes_k4=make_pso(@"sm_project_q8_planes_k4");m.project_planes_reduce4=make_pso(@"sm_project_planes_reduce4");
+          m.unpack_q6_planes=make_pso(@"sm_unpack_q6_planes");m.unpack_q8_planes=make_pso(@"sm_unpack_q8_planes");
+          m.dflash_ring_pack = make_pso(@"sm_dflash_ring_pack");
+          m.dflash_ring_split = make_pso(@"sm_dflash_ring_split");
+          m.dflash_ring_reduce = make_pso(@"sm_dflash_ring_reduce");
+          m.qsa_decode_lists8=make_pso(@"sm_qsa_decode_lists8");
+          m.qsa_decode_queries8=make_pso(@"sm_qsa_decode_queries8");
+          m.qsa_decode_group8=make_pso(@"sm_qsa_decode_group8");
+          m.qsa_decode_group8q8=make_pso(@"sm_qsa_decode_group8q8");
+          m.qsa_decode_group8q8_packed=make_pso(@"sm_qsa_decode_group8q8_packed");
           m.gdn_prepare = make_pso(@"sm_gdn_pipeline_prepare");
           m.gdn_recur = make_pso(@"sm_gdn_pipeline_recur");
 
@@ -263,6 +361,42 @@ static const MppPipelines &mpp_state(id<MTLDevice> dev_hint = nil) {
                   m.moe_gu6[f.t]   = make_pso([NSString stringWithFormat:@"sm_moe_gu_prefetch_%@", f.s]);
                   m.moe_down6[f.t] = make_pso([NSString stringWithFormat:@"sm_moe_dn_prefetch_%@", f.s]);
                   if (!m.moe_gu6[f.t] || !m.moe_down6[f.t]) moe_ok = false;
+                  if(f.t==GGML_TYPE_IQ3_XXS||f.t==GGML_TYPE_IQ3_S||f.t==GGML_TYPE_IQ2_S||f.t==GGML_TYPE_IQ4_XS||f.t==GGML_TYPE_Q4_K||f.t==GGML_TYPE_Q5_K){
+                    m.plane_gate[f.t]=make_pso([NSString stringWithFormat:@"sm_expert_planes_gate_%@",f.s]);
+                    m.plane_down[f.t]=make_pso([NSString stringWithFormat:@"sm_expert_planes_down_%@",f.s]);
+                    if(!m.plane_pack_down)m.plane_pack_down=make_pso(@"sm_expert_planes_pack_down");
+                    if(!m.plane_merge_jobs)m.plane_merge_jobs=make_pso(@"sm_expert_merge_jobs");
+                    if(!m.plane_compact_jobs)m.plane_compact_jobs=make_pso(@"sm_expert_compact_jobs");
+                    m.plane_gate_merged[f.t]=make_pso([NSString stringWithFormat:@"sm_expert_planes_gate_merged_%@",f.s]);
+                    m.plane_down_merged[f.t]=make_pso([NSString stringWithFormat:@"sm_expert_planes_down_merged_%@",f.s]);
+                    if(const char*special=std::getenv("SLAVE_EXPERT_DIRECT_SPECIALIZE");special&&std::atoi(special)>0){
+                        m.plane_gate_direct[f.t]=make_pso([NSString stringWithFormat:@"sm_expert_planes_gate_direct_%@",f.s]);
+                        m.plane_down_direct[f.t]=make_pso([NSString stringWithFormat:@"sm_expert_planes_down_direct_%@",f.s]);
+                        m.plane_gate_direct_staged[f.t]=make_pso([NSString stringWithFormat:@"sm_expert_planes_gate_direct_staged_%@",f.s]);
+                        m.plane_down_direct_staged[f.t]=make_pso([NSString stringWithFormat:@"sm_expert_planes_down_direct_staged_%@",f.s]);
+                        fprintf(stderr,"SLAVE_DIRECT_SPECIALIZE %s tg_bytes=%lu/%lu\n",f.s.UTF8String,
+                            (unsigned long)m.plane_gate_merged[f.t].staticThreadgroupMemoryLength,
+                            (unsigned long)m.plane_gate_direct[f.t].staticThreadgroupMemoryLength);
+                    }
+                    if(const char *pairs=std::getenv("SLAVE_EXPERT_ROW_PIPELINE");pairs&&std::atoi(pairs)>0){
+                        m.plane_gate_pair[f.t]=make_pso([NSString stringWithFormat:@"sm_expert_planes_gate_pair_%@",f.s]);
+                        m.plane_down_pair[f.t]=make_pso([NSString stringWithFormat:@"sm_expert_planes_down_pair_%@",f.s]);
+                        m.plane_gate_column_pair[f.t]=make_pso([NSString stringWithFormat:@"sm_expert_planes_gate_column_pair_%@",f.s]);
+                        m.plane_down_column_pair[f.t]=make_pso([NSString stringWithFormat:@"sm_expert_planes_down_column_pair_%@",f.s]);
+                    }
+                    if(const char *columns=std::getenv("SLAVE_EXPERT_COLUMN_SPLIT");columns&&std::atoi(columns)>0){
+                        m.plane_gate_column[f.t]=make_pso([NSString stringWithFormat:@"sm_expert_planes_gate_column_%@",f.s]);
+                        m.plane_down_column[f.t]=make_pso([NSString stringWithFormat:@"sm_expert_planes_down_column_%@",f.s]);
+                        m.plane_gate_staged[f.t]=make_pso([NSString stringWithFormat:@"sm_expert_planes_gate_staged_%@",f.s]);
+                        m.plane_down_staged[f.t]=make_pso([NSString stringWithFormat:@"sm_expert_planes_down_staged_%@",f.s]);
+                        fprintf(stderr,"SLAVE_COLUMN_SPLIT %s tg_bytes=%lu/%lu/%lu\n",f.s.UTF8String,
+                            (unsigned long)m.plane_gate_merged[f.t].staticThreadgroupMemoryLength,
+                            (unsigned long)m.plane_gate_column[f.t].staticThreadgroupMemoryLength,
+                            (unsigned long)m.plane_gate_staged[f.t].staticThreadgroupMemoryLength);
+                    }
+                    m.plane_gu_prefill[f.t]=make_pso([NSString stringWithFormat:@"sm_moe_gu_planes_%@",f.s]);
+                    m.plane_dn_prefill[f.t]=make_pso([NSString stringWithFormat:@"sm_moe_dn_planes_%@",f.s]);
+                  }
               }
               m.coop_k4 = moe_ok;
           }
@@ -282,6 +416,49 @@ extern "C" bool sm_device_has_mpp_k4(void) {
     const auto &m = mpp_state();
     return m.supported && m.coop_k4;
 }
+extern "C" bool sm_device_has_dflash_mpp(void) {
+    const auto &m = mpp_state();
+    return m.dflash_pack_bf16 && m.dflash_project_bf16;
+}
+extern "C" bool sm_device_has_dflash_ring(void) {
+    const auto &m = mpp_state();
+    return m.dflash_ring_pack && m.dflash_ring_split && m.dflash_ring_reduce;
+}
+// Same discovery as Splash MetalBackend::gpuCoreCountForDevice. No GPU work
+// is submitted to choose the selector's grid.
+extern "C" unsigned sm_dflash_selector_shards(void) {
+    static const unsigned shards = [] {
+        id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+        uint32_t cores = 0;
+        const auto read = [&](io_registry_entry_t entry) {
+            if (!entry) return false;
+            CFTypeRef value = IORegistryEntryCreateCFProperty(entry, CFSTR("gpu-core-count"), kCFAllocatorDefault, 0);
+            if (value) {
+                int64_t number = 0;
+                if (CFGetTypeID(value) == CFNumberGetTypeID() &&
+                    CFNumberGetValue(static_cast<CFNumberRef>(value), kCFNumberSInt64Type, &number) &&
+                    number > 0 && number <= 4096) cores = uint32_t(number);
+                CFRelease(value);
+            }
+            return cores != 0;
+        };
+        io_registry_entry_t entry = device ? IOServiceGetMatchingService(kIOMainPortDefault,
+                                                     IORegistryEntryIDMatching(device.registryID)) : 0;
+        for (int depth = 0; entry && depth < 4 && !read(entry); ++depth) {
+            io_registry_entry_t parent = 0;
+            if (IORegistryEntryGetParentEntry(entry, kIOServicePlane, &parent) != KERN_SUCCESS) parent = 0;
+            IOObjectRelease(entry); entry = parent;
+        }
+        if (entry) IOObjectRelease(entry);
+        if (!cores) {
+            entry = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOAccelerator"));
+            if (entry) { read(entry); IOObjectRelease(entry); }
+        }
+        [device release];
+        return slave::native::dflash_selector_shards(cores);
+    }();
+    return shards;
+}
 static void encode_expert(ggml_metal_encoder_t, const ggml_tensor *, const ggml_metal_buffer_id *);
 static void maybe_encode_ple_wait(ggml_metal_encoder_t, const void *);
 extern "C" void slave_metal_encode(ggml_metal_encoder_t encoder, const ggml_tensor *t,
@@ -297,13 +474,329 @@ extern "C" void slave_metal_encode(ggml_metal_encoder_t encoder, const ggml_tens
         maybe_encode_ple_wait(encoder, t->src[0]->data);
     id<MTLComputeCommandEncoder> enc = (id<MTLComputeCommandEncoder>)slave_metal_native_encoder(encoder);
 
+    if(op==SM_QSA_CACHE_Q8){
+        (void)pipeline(enc.device,SM_GDN128);
+        [enc setComputePipelineState:g_qsa_cache_q8_pso];
+        const auto*k=t->src[0],*v=t->src[1];
+        const uint32_t a[]={uint32_t(k->ne[1]),uint32_t(t->src[3]->ne[1]),uint32_t(k->nb[1]/2),uint32_t(k->nb[2]/2),uint32_t(v->nb[1]/2),uint32_t(v->nb[2]/2)};
+        for(int i=0;i<7;++i)[enc setBuffer:(id<MTLBuffer>)b[i].metal offset:b[i].offs atIndex:i];
+        [enc setBytes:a length:sizeof(a) atIndex:7];
+        [enc dispatchThreadgroups:MTLSizeMake(t->src[2]->ne[0],k->ne[1],1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
+        return;
+    }
+    if(op==SM_GDN_TREE_CONV_GATE){
+        (void)pipeline(enc.device,SM_GDN128);
+        [enc setComputePipelineState:g_gdn_conv_gate_pso];
+        const uint32_t hk=t->op_params[8],hv=t->ne[1],stride=t->src[0]->nb[1]/4,ch=128*(2*hk+hv);
+        const uint32_t a[]={hk,hv,uint32_t(t->ne[2]),stride/4,stride/4,
+            uint32_t(t->src[1]->nb[1]/4),uint32_t(t->src[1]->nb[1]/4),stride,
+            uint32_t(t->op_params[7]),0,stride,uint32_t(t->op_params[9]),uint32_t(t->op_params[10])};
+        [enc setBuffer:(id<MTLBuffer>)b[0].metal offset:b[0].offs atIndex:0];
+        for(int i=1;i<=3;++i)[enc setBuffer:(id<MTLBuffer>)b[1].metal offset:b[1].offs atIndex:i];
+        [enc setBuffer:(id<MTLBuffer>)b[2].metal offset:b[2].offs+hv*4 atIndex:4];
+        [enc setBuffer:(id<MTLBuffer>)b[2].metal offset:b[2].offs atIndex:5];
+        for(int i=4;i<=7;++i)[enc setBuffer:(id<MTLBuffer>)b[i].metal offset:b[i].offs atIndex:i+2];
+        [enc setBytes:a length:sizeof(a) atIndex:10];
+        [enc setBuffer:(id<MTLBuffer>)b[8].metal offset:b[8].offs atIndex:11];
+        [enc setBuffer:(id<MTLBuffer>)b[1].metal offset:b[1].offs+ch*4 atIndex:12];
+        [enc setBuffer:(id<MTLBuffer>)b[10].metal offset:b[10].offs atIndex:13];
+        [enc setBuffer:(id<MTLBuffer>)b[3].metal offset:b[3].offs atIndex:14];
+        [enc setBuffer:(id<MTLBuffer>)b[9].metal offset:b[9].offs atIndex:15];
+        [enc dispatchThreadgroups:MTLSizeMake(1,hv,1) threadsPerThreadgroup:MTLSizeMake(32,8,1)];
+        return;
+    }
+    if(op==SM_GDN_TREE_GATE){
+        (void)pipeline(enc.device,SM_GDN128); // initialize the fused round pipelines
+        const char*pipeline=getenv("SLAVE_GDN_STATE_PIPELINE");
+        [enc setComputePipelineState:(pipeline&&atoi(pipeline)>0)?g_gdn_tape_pipeline_pso:g_gdn_tape_gate_pso];
+        const uint32_t hk=t->op_params[8],hv=t->ne[1],stride=t->src[0]->nb[1]/4;
+        const uint32_t a[]={hk,hv,uint32_t(t->ne[2]),stride/4,stride/4,
+            uint32_t(t->src[1]->nb[1]/4),uint32_t(t->src[2]->nb[1]/4),stride,
+            uint32_t(t->op_params[7]),0,uint32_t(t->src[8]->nb[2]/4),
+            uint32_t(t->op_params[9]),uint32_t(t->op_params[10])};
+        [enc setBuffer:(id<MTLBuffer>)b[0].metal offset:b[0].offs atIndex:0];
+        for(int i=0;i<3;++i)
+            [enc setBuffer:(id<MTLBuffer>)b[1].metal offset:b[1].offs+size_t(i)*hk*128*4 atIndex:i+1];
+        for(int i=2;i<=7;++i)
+            [enc setBuffer:(id<MTLBuffer>)b[i].metal offset:b[i].offs atIndex:i+2];
+        [enc setBytes:a length:sizeof(a) atIndex:10];
+        for(int i=8;i<=10;++i)
+            [enc setBuffer:(id<MTLBuffer>)b[i].metal offset:b[i].offs atIndex:i+3];
+        [enc dispatchThreadgroups:MTLSizeMake(1,hv,1) threadsPerThreadgroup:MTLSizeMake(32,8,1)];
+        return;
+    }
+    if(op==SM_EXPERT_MERGE_JOBS){
+        const auto&m=mpp_state(enc.device);const bool compact=t->op_params[8];
+        const uint32_t count=t->src[0]->ne[1];
+        [enc setComputePipelineState:compact?m.plane_compact_jobs:m.plane_merge_jobs];
+        [enc setBuffer:(id<MTLBuffer>)b[1].metal offset:b[1].offs atIndex:0];
+        [enc setBuffer:(id<MTLBuffer>)b[0].metal offset:b[0].offs atIndex:1];
+        if(compact){
+            const uint32_t a[]={count,uint32_t(t->op_params[7]),uint32_t((t->op_params[10]+31)/32),
+                uint32_t((t->op_params[9]+63)/64),uint32_t((t->op_params[10]+255)/256),uint32_t(t->op_params[11])};
+            [enc setBytes:a length:sizeof(a) atIndex:2];
+            [enc dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(64,1,1)];
+        }else{
+            [enc setBytes:&count length:sizeof(count) atIndex:2];
+            [enc dispatchThreads:MTLSizeMake(count,1,1) threadsPerThreadgroup:MTLSizeMake(64,1,1)];
+        }
+        return;
+    }
+    if((op==SM_GATE_UP||op==SM_DOWN_EXPS)&&t->op_params[8]){
+        const bool gate=op==SM_GATE_UP;const auto&m=mpp_state(enc.device);
+        const auto*w=t->src[gate?2:1];const uint32_t K=t->src[0]->ne[0],N=t->ne[0],rows=t->ne[2];
+        const char*direct=std::getenv("SLAVE_EXPERT_DIRECT_INPUT");
+        const bool grouped=t->op_params[11];
+        uint32_t a[]={K,N,rows,rows*8,uint32_t(w->nb[2]),uint32_t(t->op_params[7]),
+            uint32_t(direct&&std::atoi(direct)>0&&(gate?t->src[0]->ne[1]>=8:grouped||t->src[4]!=nullptr)),uint32_t(t->op_params[9]),uint32_t(grouped),0};
+        const auto*jobs=t->src[gate?4:2];
+        const bool indirect=t->op_params[9]&&jobs->op==GGML_OP_CUSTOM&&jobs->op_params[6]==SM_EXPERT_MERGE_JOBS&&jobs->op_params[8];
+        const bool partitioned=indirect && jobs->op_params[11];
+        const auto&job_buffer=b[gate?5:3];
+        const NSUInteger grid_offset=job_buffer.offs+size_t(rows)*8*4*sizeof(int);
+        auto pso=t->op_params[9]?(gate?m.plane_gate_merged[w->type]:m.plane_down_merged[w->type]):(gate?m.plane_gate[w->type]:m.plane_down[w->type]);GGML_ASSERT(pso);
+        if(!gate&&a[6]&&!grouped){
+            [enc setComputePipelineState:m.plane_pack_down];
+            [enc setBuffer:(id<MTLBuffer>)b[1].metal offset:b[1].offs atIndex:0];
+            [enc setBuffer:(id<MTLBuffer>)b[3].metal offset:b[3].offs atIndex:1];
+            [enc setBuffer:(id<MTLBuffer>)b[5].metal offset:b[5].offs atIndex:2];
+            [enc setBytes:a length:sizeof(a) atIndex:3];
+            if(indirect)[enc dispatchThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)job_buffer.metal indirectBufferOffset:grid_offset+32 threadsPerThreadgroup:MTLSizeMake(256,1,1)];
+            else [enc dispatchThreadgroups:MTLSizeMake((K+255)/256,rows*8,1) threadsPerThreadgroup:MTLSizeMake(256,1,1)];
+            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        }
+        const char *column_flag=std::getenv("SLAVE_EXPERT_COLUMN_SPLIT");
+        auto column_pso=gate?m.plane_gate_column[w->type]:m.plane_down_column[w->type];
+        auto staged_pso=gate?m.plane_gate_staged[w->type]:m.plane_down_staged[w->type];
+        // Real-weight alternating timings support the split down projections
+        // and IQ3_S gate; IQ3_XXS/IQ4_XS gate retained their original kernel.
+        const char*special=std::getenv("SLAVE_EXPERT_DIRECT_SPECIALIZE");
+        if(t->op_params[9]&&a[6]&&special&&std::atoi(special)>0&&m.plane_gate_direct[w->type]){
+            pso=gate?m.plane_gate_direct[w->type]:m.plane_down_direct[w->type];
+            staged_pso=gate?m.plane_gate_direct_staged[w->type]:m.plane_down_direct_staged[w->type];
+        }
+        const bool measured_shape=!gate || w->type==GGML_TYPE_IQ3_S;
+        const bool separate=measured_shape && indirect && grouped && column_pso && staged_pso && column_flag && std::atoi(column_flag)>0;
+        const char *pairs=std::getenv("SLAVE_EXPERT_ROW_PIPELINE");
+        if(t->op_params[9]&&a[6]&&pairs&&std::atoi(pairs)>0&&m.plane_gate_pair[w->type]){
+            pso=gate?m.plane_gate_pair[w->type]:m.plane_down_pair[w->type];
+            column_pso=gate?m.plane_gate_column_pair[w->type]:m.plane_down_column_pair[w->type];
+        }
+        [enc setComputePipelineState:separate?column_pso:pso];
+        const int sources[]={0,1,gate?3:2,gate?4:2,gate?5:3};
+        for(int i=0;i<5;++i)[enc setBuffer:(id<MTLBuffer>)b[sources[i]].metal offset:b[sources[i]].offs atIndex:i];
+        [enc setBytes:a length:sizeof(a) atIndex:5];
+        const int packed=(!gate&&a[6]&&!grouped)?5:1;
+        [enc setBuffer:(id<MTLBuffer>)b[packed].metal offset:b[packed].offs atIndex:6];
+        if(indirect)[enc dispatchThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)job_buffer.metal indirectBufferOffset:grid_offset+(separate&&partitioned?(gate?48:64):(gate?0:16)) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
+        else [enc dispatchThreadgroups:MTLSizeMake(gate?(N+31)/32:(N+63)/64,rows*8,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
+        if(separate){
+            // The two kernels write disjoint expert jobs; the following graph
+            // dependency provides the consumer barrier.
+            [enc setComputePipelineState:staged_pso];
+            a[9]=partitioned;[enc setBytes:a length:sizeof(a) atIndex:5];
+            [enc dispatchThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)job_buffer.metal indirectBufferOffset:grid_offset+(partitioned?(gate?80:96):(gate?0:16)) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
+        }
+        return;
+    }
+    if (op == SM_DFLASH_RING_ATTN) {
+        const auto &m = mpp_state(enc.device);
+        const uint32_t a[]{uint32_t(t->src[3]->ne[1]),uint32_t(t->src[3]->ne[0]),1,
+            uint32_t(SmDFlashRingOffsets::queries),uint32_t(SmDFlashRingOffsets::keys),
+            uint32_t(SmDFlashRingOffsets::values),uint32_t(SmDFlashRingOffsets::partials),
+            uint32_t(t->src[2]->nb[1] / sizeof(float))};
+        const auto bind = [&](int index, int source) {
+            [enc setBuffer:(id<MTLBuffer>)b[source].metal offset:b[source].offs atIndex:index];
+        };
+        [enc setComputePipelineState:m.dflash_ring_pack];
+        bind(0,0);bind(1,1);bind(2,2);bind(3,3);
+        [enc setBytes:a length:sizeof(a) atIndex:4];
+        [enc dispatchThreads:MTLSizeMake(8*2048,1,1) threadsPerThreadgroup:MTLSizeMake(256,1,1)];
+        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        [enc setComputePipelineState:m.dflash_ring_split];
+        bind(0,0);bind(1,4);bind(2,5);bind(3,6);
+        [enc setBytes:a length:sizeof(a) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(4,4,1) threadsPerThreadgroup:MTLSizeMake(256,1,1)];
+        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        [enc setComputePipelineState:m.dflash_ring_reduce];
+        bind(0,0);[enc setBytes:a length:sizeof(a) atIndex:1];
+        [enc dispatchThreadgroups:MTLSizeMake(4,1,1) threadsPerThreadgroup:MTLSizeMake(256,1,1)];
+        return;
+    }
+
+    if(op==SM_DFLASH_FEATURE_PACK){
+        const auto&m=mpp_state(enc.device);
+        const uint32_t count=t->op_params[7];
+        uint32_t a[12]={uint32_t(t->src[0]->ne[0]),count,uint32_t(t->op_params[8]),uint32_t(t->op_params[9])};
+        [enc setComputePipelineState:m.dflash_feature_pack];
+        for(int i=0;i<=8;++i){
+            auto buf=b[i<=count?i:1];
+            [enc setBuffer:(id<MTLBuffer>)buf.metal offset:buf.offs atIndex:i];
+            if(i&&i<=count)a[3+i]=t->src[i-1]->nb[1]/4;
+        }
+        const auto idx=b[a[3]?count+1:1];
+        [enc setBuffer:(id<MTLBuffer>)idx.metal offset:idx.offs atIndex:9];
+        [enc setBytes:a length:sizeof(a) atIndex:10];
+        [enc dispatchThreads:MTLSizeMake(a[0],count,t->ne[1]) threadsPerThreadgroup:MTLSizeMake(MIN(256,a[0]),1,1)];
+        return;
+    }
+    if (op == SM_DFLASH_PACK_BF16) {
+        const auto &m = mpp_state(enc.device);
+        const auto *x = t->src[0];
+        const uint32_t a[]{uint32_t(x->ne[0]), uint32_t(x->ne[1]), uint32_t(x->nb[1] / sizeof(float)), uint32_t(t->ne[1])};
+        [enc setComputePipelineState:m.dflash_pack_bf16];
+        [enc setBuffer:(id<MTLBuffer>)b[1].metal offset:b[1].offs atIndex:0];
+        [enc setBuffer:(id<MTLBuffer>)b[0].metal offset:b[0].offs atIndex:1];
+        [enc setBytes:a length:sizeof(a) atIndex:2];
+        [enc dispatchThreads:MTLSizeMake(a[0], a[3], 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        return;
+    }
+    if(op==SM_HC_PLANES_MIX){
+        const auto&m=mpp_state(enc.device);const uint32_t a[]={uint32_t(t->op_params[8]||t->op_params[12]?t->op_params[7]:t->ne[1]),uint32_t(t->op_params[8]),uint32_t(t->op_params[12]?t->op_params[13]:0)};
+        [enc setComputePipelineState:m.hc_planes_mix];
+        const int order[]={2,1,0,3};
+        for(int i=0;i<4;++i)[enc setBuffer:(id<MTLBuffer>)b[order[i]].metal offset:b[order[i]].offs atIndex:i];
+        [enc setBytes:a length:sizeof(a) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(64,1,1) threadsPerThreadgroup:MTLSizeMake(256,1,1)];
+        return;
+    }
+    if (op==SM_DENSE_PROJECT_PLANES) {
+        const auto &m=mpp_state(enc.device);
+        const bool hc_epilogue=t->op_params[11]!=0;
+        uint32_t a[]={uint32_t(t->src[1]->ne[0]),uint32_t(hc_epilogue?260:t->ne[0]),
+                      uint32_t(hc_epilogue?(t->op_params[11]&65535):t->ne[1]),
+                      uint32_t(t->op_params[8]),uint32_t(t->op_params[9]),uint32_t(hc_epilogue),
+                      uint32_t(t->op_params[11]>>16),uint32_t(hc_epilogue&&t->op_params[12]?t->op_params[13]:0)};
+        const bool split=t->op_params[10]==4;
+        const bool column=a[2]<=2 && t->op_params[7]==GGML_TYPE_Q8_0 &&
+            ((a[0]==4096&&a[1]==2048)||(a[0]==2048&&a[1]==8192));
+        [enc setComputePipelineState:column?m.project_q8_column:split?m.project_q8_planes_k4:(t->op_params[7]==GGML_TYPE_Q6_K?m.project_q6_planes:m.project_q8_planes)];
+        [enc setBuffer:(id<MTLBuffer>)b[2].metal offset:b[2].offs atIndex:0];
+        [enc setBuffer:(id<MTLBuffer>)b[1].metal offset:b[1].offs atIndex:1];
+        auto out=split?b[3]:b[0];
+        [enc setBuffer:(id<MTLBuffer>)out.metal offset:out.offs atIndex:2];
+        [enc setBytes:a length:sizeof(a) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake((a[1]+31)/32,(a[2]+15)/16,split?4:1) threadsPerThreadgroup:MTLSizeMake(256,1,1)];
+        if(split){
+            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            [enc setComputePipelineState:m.project_planes_reduce4];
+            [enc setBuffer:(id<MTLBuffer>)b[3].metal offset:b[3].offs atIndex:0];
+            [enc setBuffer:(id<MTLBuffer>)b[0].metal offset:b[0].offs atIndex:1];
+            const uint32_t reduce[]={a[1]*a[2],uint32_t(hc_epilogue),a[2],uint32_t(t->op_params[11]>>16),uint32_t(hc_epilogue&&t->op_params[12]?t->op_params[13]:0)};
+            [enc setBytes:reduce length:sizeof(reduce) atIndex:2];
+            [enc dispatchThreads:MTLSizeMake(reduce[0],1,1) threadsPerThreadgroup:MTLSizeMake(256,1,1)];
+        }
+        return;
+    }
+    if (op == SM_ROUTER_BF16_F32) {
+        const auto &m=mpp_state(enc.device);
+        const uint32_t a[]={uint32_t(t->src[0]->ne[0]),uint32_t(t->ne[0]),uint32_t(t->ne[1]),uint32_t(t->src[1]->nb[1]/4)};
+        [enc setComputePipelineState:m.router_bf16_f32];
+        [enc setBuffer:(id<MTLBuffer>)b[2].metal offset:b[2].offs atIndex:0];
+        [enc setBuffer:(id<MTLBuffer>)b[1].metal offset:b[1].offs atIndex:1];
+        [enc setBuffer:(id<MTLBuffer>)b[0].metal offset:b[0].offs atIndex:2];
+        [enc setBytes:a length:sizeof(a) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake((a[1]+7)/8,1,1) threadsPerThreadgroup:MTLSizeMake(256,1,1)];
+        return;
+    }
+    if (op == SM_DFLASH_PROJECT_BF16 || op == SM_DFLASH_PROJECT_AF4) {
+        const auto &m = mpp_state(enc.device);
+        const uint32_t a[]{uint32_t(t->src[1]->ne[0]), uint32_t(t->ne[0]), uint32_t(t->ne[1])};
+        const bool context=op==SM_DFLASH_PROJECT_AF4 && t->op_params[7]==64;
+        [enc setComputePipelineState:context ? m.dflash_project_af4_m64 : op==SM_DFLASH_PROJECT_AF4 ? m.dflash_project_af4 : m.dflash_project_bf16];
+        [enc setBuffer:(id<MTLBuffer>)b[2].metal offset:b[2].offs atIndex:0];
+        [enc setBuffer:(id<MTLBuffer>)b[1].metal offset:b[1].offs atIndex:1];
+        [enc setBuffer:(id<MTLBuffer>)b[0].metal offset:b[0].offs atIndex:2];
+        [enc setBytes:a length:sizeof(a) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake((a[1] + 31) / 32, context ? (a[2]+63)/64 : op==SM_DFLASH_PROJECT_AF4 ? (a[2]+15)/16 : 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        return;
+    }
+
+    if (op == SM_TREE_INDEX_SCORES) {
+        [enc setComputePipelineState:tree_pipeline(enc.device, 6)];
+        for (int i=0; i<8; ++i) [enc setBuffer:(id<MTLBuffer>)b[i].metal offset:b[i].offs atIndex:i];
+        uint32_t a[]={uint32_t(t->ne[0]),uint32_t(t->src[1]->ne[1]),uint32_t(t->src[3]->ne[1]),
+            uint32_t(t->op_params[7]),uint32_t(t->op_params[8]),uint32_t(t->op_params[9]),uint32_t(t->op_params[10]),
+            uint32_t(t->src[1]->nb[1]/4),uint32_t(t->src[1]->nb[2]/4),uint32_t(t->src[2]->nb[1]/4)};
+        [enc setBytes:a length:sizeof(a) atIndex:8];
+        [enc dispatchThreadgroups:MTLSizeMake(t->ne[1],1,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
+        return;
+    }
+    if (op == SM_TREE_CELLS) {
+        [enc setComputePipelineState:tree_pipeline(enc.device, 7)];
+        for (int i=0; i<4; ++i) [enc setBuffer:(id<MTLBuffer>)b[i].metal offset:b[i].offs atIndex:i];
+        uint32_t a[]={uint32_t(t->ne[0]),uint32_t(t->ne[1])};
+        [enc setBytes:a length:sizeof(a) atIndex:4];
+        [enc dispatchThreads:MTLSizeMake(t->ne[0],t->ne[1],1) threadsPerThreadgroup:MTLSizeMake(256,1,1)];
+        return;
+    }
+    if (op == SM_TREE_COMMIT_BATCH) {
+        [enc setComputePipelineState:tree_pipeline(enc.device,8)];
+        for(int i=0;i<4;++i)[enc setBuffer:(id<MTLBuffer>)b[i].metal offset:b[i].offs atIndex:i];
+        [enc dispatchThreadgroups:MTLSizeMake(t->src[2]->ne[1],1,1) threadsPerThreadgroup:MTLSizeMake(256,1,1)];
+        return;
+    }
+    if (op == SM_TREE_MASK || op == SM_TREE_COMMIT) {
+        [enc setComputePipelineState:tree_pipeline(enc.device, op == SM_TREE_MASK ? 4 : 5)];
+        for (int i=0; i<3; ++i) [enc setBuffer:(id<MTLBuffer>)b[i].metal offset:b[i].offs atIndex:i];
+        if (op == SM_TREE_MASK) {
+            auto base = t->src[2] ? b[3] : b[0];
+            [enc setBuffer:(id<MTLBuffer>)base.metal offset:base.offs atIndex:3];
+            uint32_t a[]={uint32_t(t->ne[0]),uint32_t(t->ne[1]),uint32_t(t->op_params[7]),uint32_t(t->src[2]!=nullptr)};
+            [enc setBytes:a length:sizeof(a) atIndex:4];
+            [enc dispatchThreads:MTLSizeMake(t->ne[0],t->ne[1],1) threadsPerThreadgroup:MTLSizeMake(256,1,1)];
+        } else {
+            uint32_t a[]={uint32_t(t->op_params[7]),uint32_t(t->op_params[8]),uint32_t(t->op_params[9]),uint32_t(t->op_params[10]),uint32_t(t->src[0]->type==GGML_TYPE_I8?2:t->src[0]->type==GGML_TYPE_F16)};
+            [enc setBytes:a length:sizeof(a) atIndex:3];
+            [enc dispatchThreads:MTLSizeMake(a[1],1,1) threadsPerThreadgroup:MTLSizeMake(MIN(256u,a[1]),1,1)];
+        }
+        return;
+    }
+    if (op == SM_DFLASH_TREE) {
+        using namespace slave::native;
+        const DFlashTreeWorkspace w;
+        const auto bind = [&](int index, int source, size_t offset = 0) {
+            [enc setBuffer:(id<MTLBuffer>)b[source].metal offset:b[source].offs + offset atIndex:index];
+        };
+        // Shard count is fixed for this graph; anchor/calibration/floor and
+        // lookup proposals are dynamic GPU inputs, not pipeline constants.
+        [enc setComputePipelineState:tree_pipeline(enc.device, 0)];
+        bind(0, 1); bind(1, 0, w.partial_ids); bind(2, 0, w.partial_values);
+        bind(3, 5, offsetof(DFlashTreeRequest, selector));
+        [enc dispatchThreadgroups:MTLSizeMake(7 * t->op_params[7], 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        [enc setComputePipelineState:tree_pipeline(enc.device, 1)];
+        bind(0, 0, w.partial_ids); bind(1, 0, w.partial_values);
+        bind(2, 0, offsetof(DFlashTreeResult, candidates)); bind(3, 0, w.unary);
+        bind(4, 2); bind(5, 3); bind(6, 4); bind(7, 5, offsetof(DFlashTreeRequest, selector));
+        [enc dispatchThreadgroups:MTLSizeMake(7, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        [enc setComputePipelineState:tree_pipeline(enc.device, 2)];
+        bind(0, 0, offsetof(DFlashTreeResult, candidates)); bind(1, 0, w.unary); bind(2, 0, w.partial_values);
+        bind(3, 5, offsetof(DFlashTreeRequest, chain)); bind(4, 5, offsetof(DFlashTreeRequest, chain_rates));
+        bind(5, 0, offsetof(DFlashTreeResult, tree_tokens)); bind(6, 0, offsetof(DFlashTreeResult, tree_rows));
+        bind(7, 0, offsetof(DFlashTreeResult, scores)); bind(8, 0, offsetof(DFlashTreeResult, size));
+        bind(9, 0, w.draws); bind(10, 0, w.next); bind(11, 0, offsetof(DFlashTreeResult, caps));
+        bind(12, 5, offsetof(DFlashTreeRequest, tree));
+        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        [enc setComputePipelineState:tree_pipeline(enc.device, 3)];
+        bind(0, 0, offsetof(DFlashTreeResult, tree_tokens)); bind(1, 0, offsetof(DFlashTreeResult, tree_rows));
+        bind(2, 0, offsetof(DFlashTreeResult, scores)); bind(3, 0, offsetof(DFlashTreeResult, size));
+        bind(4, 0, offsetof(DFlashTreeResult, tokens)); bind(5, 0, offsetof(DFlashTreeResult, rows));
+        bind(6, 0, offsetof(DFlashTreeResult, live)); bind(7, 0, offsetof(DFlashTreeResult, sources));
+        bind(8, 5, offsetof(DFlashTreeRequest, verify));
+        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(SPLASH_VERIFY_ROWS_THREADS, 1, 1)];
+        return;
+    }
+
     if (op >= SM_DFLASH_CONV && op <= SM_DFLASH_SELECT) {
         [enc setComputePipelineState:pipeline(enc.device, op)];
         const int sources = op == SM_DFLASH_CONV ? 4 : op == SM_DFLASH_SELECT ? 5 :
             op == SM_DFLASH_GATHER_KV ? 3 : 1;
         for (int i = 0; i <= sources; ++i)
             [enc setBuffer:(id<MTLBuffer>)b[i].metal offset:b[i].offs atIndex:i];
-        uint32_t a[5]{};
+        uint32_t a[6]{};
         uint32_t cols = uint32_t(t->ne[0]), rows = uint32_t(t->ne[1]);
         if (op == SM_DFLASH_CONV) { a[0]=cols; a[1]=rows; a[2]=t->op_params[7]; }
         if (op == SM_DFLASH_POSITIONS) { a[0]=cols; a[1]=t->op_params[7]; }
@@ -314,6 +807,7 @@ extern "C" void slave_metal_encode(ggml_metal_encoder_t encoder, const ggml_tens
         if (op == SM_DFLASH_MASK) { a[0]=cols; a[1]=rows; a[2]=t->op_params[7]; a[3]=t->op_params[8]; }
         if (op == SM_DFLASH_CANDIDATES) {
             a[0]=t->op_params[7]; a[1]=rows; a[2]=t->op_params[8]; a[3]=t->op_params[9];
+            a[4]=t->op_params[10]; a[5]=t->op_params[11];
         }
         if (op == SM_DFLASH_SELECT) {
             a[0]=uint32_t(t->src[1]->ne[1]); a[1]=t->op_params[7]; a[2]=t->op_params[9]; a[3]=t->op_params[10];
@@ -351,19 +845,23 @@ extern "C" void slave_metal_encode(ggml_metal_encoder_t encoder, const ggml_tens
         }
 
         id<MTLComputePipelineState> dq_pso = nil;
-        switch (w->type) {
+        const bool planar=t->op_params[12]>0;
+        const auto weight_type=planar ? ggml_type(t->op_params[12]-1) : w->type;
+        switch (weight_type) {
         case GGML_TYPE_Q8_0: dq_pso = m.dq_q8_0; break;
         case GGML_TYPE_Q4_K: dq_pso = m.dq_q4_K; break;
         case GGML_TYPE_Q5_K: dq_pso = m.dq_q5_K; break;
         case GGML_TYPE_Q6_K: dq_pso = m.dq_q6_K; break;
         default: GGML_ABORT("Unsupported SM_DENSE_GEMM type");
         }
-        struct { uint32_t K, N, row_bytes, pad; } dq_args = {K, N, uint32_t(w->nb[1]), 0u};
+        if(planar) dq_pso=weight_type==GGML_TYPE_Q6_K?m.unpack_q6_planes:m.unpack_q8_planes;
+        struct { uint32_t K, N, row_bytes, pad; } dq_args = {K, N,
+            planar?uint32_t(t->op_params[13]):uint32_t(w->nb[1]), planar?uint32_t(t->op_params[15]):0u};
         [enc setComputePipelineState:dq_pso];
         [enc setBuffer:(id<MTLBuffer>)b[1].metal offset:b[1].offs atIndex:0];
         [enc setBuffer:sc_buf offset:(sc_off + lay.off_wh) atIndex:1];
         [enc setBytes:&dq_args length:sizeof(dq_args) atIndex:2];
-        const NSUInteger k16 = K / 16;
+        const NSUInteger k16 = planar ? K / 8 : K / 16;
         [enc dispatchThreads:MTLSizeMake(k16, N, 1) threadsPerThreadgroup:MTLSizeMake(MIN((NSUInteger)64, k16), 1, 1)];
 
         [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
@@ -482,7 +980,7 @@ extern "C" void slave_metal_encode(ggml_metal_encoder_t encoder, const ggml_tens
             uint32_t gu_row, n_embd, n_ff, pad;
         } gu_args = {uint64_t(rg_t->nb[2]), uint64_t(ru_t->nb[2]), uint64_t(sg_t->nb[2]), uint64_t(su_t->nb[2]),
                      uint32_t(rg_t->nb[1]), hidden, inner, 0u};
-        [enc setComputePipelineState:m.moe_gu6[rg_t->type]];
+        [enc setComputePipelineState:sm_expert_plane_tensor(rg_t)?m.plane_gu_prefill[rg_t->type]:m.moe_gu6[rg_t->type]];
         [enc setBuffer:(id<MTLBuffer>)b[5].metal offset:b[5].offs atIndex:0];
         [enc setBuffer:(id<MTLBuffer>)b[6].metal offset:b[6].offs atIndex:1];
         [enc setBuffer:(id<MTLBuffer>)b[7].metal offset:b[7].offs atIndex:2];
@@ -520,7 +1018,7 @@ extern "C" void slave_metal_encode(ggml_metal_encoder_t encoder, const ggml_tens
             uint64_t res_d_stride, stg_d_stride;
             uint32_t d_row, n_embd, n_ff, pad;
         } dn_args = {uint64_t(rd_t->nb[2]), uint64_t(sd_t->nb[2]), uint32_t(rd_t->nb[1]), hidden, inner, 0u};
-        [enc setComputePipelineState:m.moe_down6[rd_t->type]];
+        [enc setComputePipelineState:sm_expert_plane_tensor(rd_t)?m.plane_dn_prefill[rd_t->type]:m.moe_down6[rd_t->type]];
         [enc setBuffer:(id<MTLBuffer>)b[3].metal offset:b[3].offs atIndex:0];
         [enc setBuffer:(id<MTLBuffer>)b[4].metal offset:b[4].offs atIndex:1];
         [enc setBuffer:ph_buf offset:(ph_off + lay.off_hs)    atIndex:2];
@@ -570,11 +1068,33 @@ extern "C" void slave_metal_encode(ggml_metal_encoder_t encoder, const ggml_tens
         return;
     }
     if (op == SM_GDN128 || op == SM_GDN_CHUNK128) {
+        const char *transform=std::getenv("SLAVE_GDN_TREE_TRANSFORM");
+        const char*tape=std::getenv("SLAVE_GDN_TREE_TAPE");
+        const bool deferred_tape=tape&&std::atoi(tape)>0;
+        const bool transform_tree=op==SM_GDN128 && t->src[9] && (deferred_tape||(transform&&std::atoi(transform)>0));
+        if (op == SM_GDN128 && t->src[9]) {
+            [enc setComputePipelineState:deferred_tape?g_gdn_tape_pso:transform_tree?g_gdn_transform_pso:g_gdn_tree_pso];
+            [enc setBuffer:(id<MTLBuffer>)b[10].metal offset:b[10].offs atIndex:11];
+        }
         const auto *q = t->src[0], *k = t->src[1], *v = t->src[2];
         uint32_t args[] = {uint32_t(q->ne[1]), uint32_t(v->ne[1]), uint32_t(v->ne[2]),
                            uint32_t(q->nb[2] / 16), uint32_t(k->nb[2] / 16),
                            uint32_t(t->src[3]->nb[1] / 4), uint32_t(t->src[4]->nb[1] / 4),
-                           uint32_t(v->nb[2] / 4), uint32_t(t->op_params[7])};
+                           uint32_t(v->nb[2] / 4), uint32_t(t->op_params[7]),
+                           uint32_t(deferred_tape&&op==SM_GDN_CHUNK128&&t->op_params[7])};
+        // Prefill uses different row/lane partitions. Fold raw pending tapes
+        // with the row-wise decoder before either Prefill implementation.
+        if(args[9]){
+                const uint32_t restore[]={args[1],args[8]};
+                [enc setComputePipelineState:pipeline(enc.device,SM_GDN_RESTORE)];
+                [enc setBuffer:(id<MTLBuffer>)b[8].metal offset:b[8].offs atIndex:0];
+                [enc setBuffer:(id<MTLBuffer>)b[8].metal offset:b[8].offs atIndex:1];
+                [enc setBuffer:(id<MTLBuffer>)b[9].metal offset:b[9].offs atIndex:2];
+                [enc setBytes:restore length:sizeof(restore) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake(32,args[1],1) threadsPerThreadgroup:MTLSizeMake(32,4,1)];
+                [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                [enc setComputePipelineState:pipeline(enc.device,SM_GDN_CHUNK128)];
+        }
         if (op == SM_GDN_CHUNK128 && t->op_params[8]) {
             const auto &m = mpp_state(enc.device);
             [enc setComputePipelineState:m.gdn_prepare];
@@ -591,8 +1111,8 @@ extern "C" void slave_metal_encode(ggml_metal_encoder_t encoder, const ggml_tens
             [enc setBuffer:(id<MTLBuffer>)b[i].metal offset:b[i].offs atIndex:i];
         [enc setBytes:args length:sizeof(args) atIndex:10];
         const bool chunked = op == SM_GDN_CHUNK128;
-        [enc dispatchThreadgroups:MTLSizeMake(chunked ? 4 : 32, args[1], 1)
-            threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+        [enc dispatchThreadgroups:MTLSizeMake(transform_tree ? 1 : (chunked ? 4 : 32), args[1], 1)
+            threadsPerThreadgroup:MTLSizeMake(32, transform_tree ? 8 : 4, 1)];
         return;
     }
     if (op == SM_MTP_RERANK) {
@@ -630,6 +1150,10 @@ extern "C" void slave_metal_encode(ggml_metal_encoder_t encoder, const ggml_tens
         return;
     }
     if (op == SM_PLE_CONV) {
+        if (t->src[6]) {
+            [enc setComputePipelineState:g_ple_tree_pso];
+            [enc setBuffer:(id<MTLBuffer>)b[7].metal offset:b[7].offs atIndex:8];
+        }
         uint32_t channels = uint32_t(t->ne[0] * t->ne[1]);
         uint32_t args[4] = {channels, uint32_t(t->ne[2]), uint32_t(t->op_params[7]), uint32_t(t->op_params[8])};
         for (int i = 0; i < 7; ++i)
@@ -703,6 +1227,33 @@ extern "C" void slave_metal_encode(ggml_metal_encoder_t encoder, const ggml_tens
         uint32_t gqa = uint32_t(q->ne[1] / MAX(1, k->ne[1]));
         uint32_t n_rows = uint32_t(t->ne[2]);
         uint32_t num_splits = uint32_t(t->op_params[8]);
+        if(t->op_params[9]){
+            const auto&m=mpp_state(enc.device);SmQsaGroupOffsets lay;lay.init(n_rows,k->ne[2],kv_heads,false,8);
+            const uint32_t unit=t->op_params[10]?1:2;
+            uint32_t ca[]={n_rows,uint32_t(sel->ne[0]),uint32_t(q->nb[1]/4),uint32_t(q->nb[2]/4),
+                uint32_t(k->nb[1]/unit),uint32_t(k->nb[2]/unit),uint32_t(v->nb[1]/unit),uint32_t(v->nb[2]/unit),
+                uint32_t(t->op_params[7]),kv_heads,gqa,uint32_t(k->ne[2]),lay.list_stride,num_splits};
+            auto scratch=(id<MTLBuffer>)b[5].metal;size_t off=b[5].offs;
+            [enc setComputePipelineState:m.qsa_decode_lists8];
+            [enc setBuffer:(id<MTLBuffer>)b[4].metal offset:b[4].offs atIndex:0];[enc setBuffer:scratch offset:off atIndex:1];
+            [enc setBytes:ca length:sizeof(ca) atIndex:2];[enc setThreadgroupMemoryLength:((ca[11]+3)/4)*4 atIndex:0];
+            [enc dispatchThreadgroups:MTLSizeMake(lay.groups,1,1) threadsPerThreadgroup:MTLSizeMake(256,1,1)];
+            [enc setThreadgroupMemoryLength:0 atIndex:0];
+            [enc setComputePipelineState:m.qsa_decode_queries8];
+            [enc setBytes:ca length:sizeof(ca) atIndex:2];
+            [enc setBuffer:(id<MTLBuffer>)b[1].metal offset:b[1].offs atIndex:0];[enc setBuffer:scratch offset:off+lay.off_queries atIndex:1];
+            [enc dispatchThreads:MTLSizeMake(8*512,lay.groups*kv_heads,1) threadsPerThreadgroup:MTLSizeMake(256,1,1)];
+            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            [enc setComputePipelineState:t->op_params[11]?m.qsa_decode_group8q8_packed:t->op_params[10]?m.qsa_decode_group8q8:m.qsa_decode_group8];
+            for(int i=0;i<4;++i)[enc setBuffer:(id<MTLBuffer>)b[i].metal offset:b[i].offs atIndex:i];
+            [enc setBuffer:scratch offset:off+lay.off_queries atIndex:1];[enc setBuffer:scratch offset:off atIndex:4];
+            if(t->op_params[10])[enc setBuffer:(id<MTLBuffer>)b[6].metal offset:b[6].offs atIndex:6];
+            else [enc setBuffer:scratch offset:off atIndex:6];[enc setBytes:ca length:sizeof(ca) atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake(kv_heads,lay.groups,num_splits) threadsPerThreadgroup:MTLSizeMake(256,1,1)];
+            return;
+        }
+        const char *qsa8=std::getenv("SLAVE_QSA_HEADS8");
+        if(gqa==8 && qsa8 && std::atoi(qsa8)>0) [enc setComputePipelineState:g_qsa8_pso];
         uint32_t args[12] = {n_rows, uint32_t(sel->ne[0]),
                              uint32_t(q->nb[1] / sizeof(float)), uint32_t(q->nb[2] / sizeof(float)),
                              uint32_t(k->nb[1] / sizeof(uint16_t)), uint32_t(k->nb[2] / sizeof(uint16_t)),
@@ -716,6 +1267,7 @@ extern "C" void slave_metal_encode(ggml_metal_encoder_t encoder, const ggml_tens
         return;
     }
     if (op == SM_QSA_SPARSE_ATTN_REDUCE) {
+        if(t->op_params[8])[enc setComputePipelineState:g_qsa_packed_reduce_pso];
         uint32_t n_heads = uint32_t(t->ne[1]), n_rows = uint32_t(t->ne[2]);
         uint32_t num_splits = uint32_t(t->op_params[7]);
         uint32_t args[4] = {n_heads, n_rows, num_splits, 0};
@@ -816,7 +1368,7 @@ extern "C" void slave_metal_encode(ggml_metal_encoder_t encoder, const ggml_tens
         uint32_t rank = uint32_t(t->op_params[7]), hc = uint32_t(t->op_params[8]);
         uint32_t rows = uint32_t(t->op_params[9]), has_inj = uint32_t(t->op_params[10]);
         uint32_t stride = uint32_t(t->src[0]->nb[1] / sizeof(float));
-        uint32_t args[5] = {rank, hc, rows, stride, has_inj};
+        uint32_t args[6] = {rank, hc, rows, stride, has_inj,uint32_t(t->op_params[12]?t->op_params[13]:0)};
         [enc setBuffer:(id<MTLBuffer>)b[0].metal offset:b[0].offs atIndex:0];
         [enc setBuffer:(id<MTLBuffer>)b[1].metal offset:b[1].offs atIndex:1];
         [enc setBytes:args length:sizeof(args) atIndex:2];
@@ -830,8 +1382,8 @@ extern "C" void slave_metal_encode(ggml_metal_encoder_t encoder, const ggml_tens
         uint32_t inj_stride = uint32_t(t->src[2]->nb[1] / sizeof(float));
         uint32_t br_stride = uint32_t(t->src[1]->nb[1] / sizeof(float));
         uint32_t eps_bits = uint32_t(t->op_params[10]);
-        uint32_t args[8] = {hidden, hc, rows, inj_stride, br_stride, eps_bits, 0u,
-                            uint32_t(t->op_params[11])};
+        uint32_t args[9] = {hidden, hc, rows, inj_stride, br_stride, eps_bits, 0u,
+                            uint32_t(t->op_params[11]),uint32_t(t->op_params[12]?t->op_params[13]:0)};
         for (int i = 0; i < 5; ++i)
             [enc setBuffer:(id<MTLBuffer>)b[i].metal offset:b[i].offs atIndex:i];
         [enc setBytes:args length:sizeof(args) atIndex:5];
@@ -856,7 +1408,7 @@ extern "C" void slave_metal_encode(ggml_metal_encoder_t encoder, const ggml_tens
         uint32_t w_stride = uint32_t(t->src[2]->nb[1] / sizeof(float));
         uint32_t sg_stride = uint32_t(t->src[4]->nb[1] / sizeof(float));
         uint32_t inj_stride = uint32_t(t->src[5]->nb[1] / sizeof(float));
-        uint32_t args[6] = {rows, w_stride, sg_stride, inj_stride, has_norm, eps_bits};
+        uint32_t args[7] = {rows, w_stride, sg_stride, inj_stride, has_norm, eps_bits,uint32_t(t->op_params[12]?t->op_params[13]:0)};
         for (int i = 0; i < 8; ++i) {
             auto buf = (i < 7 || has_norm) && b[i].metal ? b[i] : b[0];
             [enc setBuffer:(id<MTLBuffer>)buf.metal offset:buf.offs atIndex:i];
@@ -901,6 +1453,20 @@ extern "C" void slave_metal_encode(ggml_metal_encoder_t encoder, const ggml_tens
             args[2] = t->src[1]->nb[1] / 4;
             args[3] = t->src[3] != nullptr;
         } else if (op == SM_CONV4) {
+            if(t->src[4] && t->op_params[8]){
+                auto*x=t->src[0];
+                uint32_t ca[]={uint32_t(x->ne[0]),uint32_t(x->ne[1]),uint32_t(x->nb[1]/4),uint32_t(t->op_params[7]),uint32_t(t->op_params[8]),uint32_t(t->op_params[9]),uint32_t(t->op_params[10])};
+                [enc setComputePipelineState:g_conv4_tree_norm_pso];
+                for(int i=0;i<5;++i)[enc setBuffer:(id<MTLBuffer>)b[i].metal offset:b[i].offs atIndex:i];
+                [enc setBytes:ca length:sizeof(ca) atIndex:5];
+                [enc setBuffer:(id<MTLBuffer>)b[5].metal offset:b[5].offs atIndex:6];
+                [enc dispatchThreadgroups:MTLSizeMake(ca[0]/128,1,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
+                return;
+            }
+            if (t->src[4]) {
+                [enc setComputePipelineState:g_conv4_tree_pso];
+                [enc setBuffer:(id<MTLBuffer>)b[5].metal offset:b[5].offs atIndex:6];
+            }
             auto *x = t->src[0];
             uint32_t slots = t->op_params[7] > 0 ? uint32_t(t->op_params[7]) : uint32_t(x->ne[1]);
             if (slots == 1 && x->ne[1] >= 32 && !sm_plan_record_only()) {
@@ -991,6 +1557,10 @@ struct ExpertStorage {
     id<MTLSharedEvent> ready_event = nil;
     id<MTLSharedEvent> done_event = nil;
     id<MTLSharedEvent> ple_event = nil;
+    id<MTLComputePipelineState> awake_pipeline = nil;
+    id<MTLBuffer> release_counters = nil;
+    bool host_step = false;
+    int layer_rows[128]{};
     const void *ple_destination = nullptr;
     size_t slot_bytes = 0;
     uint32_t num_slots = 4;
@@ -1023,6 +1593,13 @@ extern "C" void *sm_storage_create(size_t bytes) {
         s->ready_event = [s->device newSharedEvent];
         s->done_event = [s->device newSharedEvent];
         s->ple_event = [s->device newSharedEvent];
+        s->awake_pipeline = sm_expert_awake_pipeline(s->device);
+        const char *host_step = std::getenv("SLAVE_EXPERT_HOST_STEP");
+        s->host_step = host_step && std::atoi(host_step);
+        if (s->awake_pipeline) {
+            s->release_counters = [s->device newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+            if (s->release_counters) std::memset(s->release_counters.contents,0,4096);
+        }
         if (!s->buffer || !s->map_buffer || !s->pub_event || !s->ready_event || !s->done_event || !s->ple_event) {
             sm_storage_free(s);
             return nullptr;
@@ -1080,11 +1657,13 @@ extern "C" void sm_storage_signal_ple(void *ptr, uint64_t seq) {
     if (!s || !s->ple_event || !seq) return;
     std::atomic_thread_fence(std::memory_order_release);
     s->ple_event.signaledValue = seq;
+
 }
 extern "C" void sm_storage_free(void *ptr) {
     auto *s = static_cast<ExpertStorage *>(ptr);
     if (s) {
         sm_storage_disarm_ple(s);
+        [s->release_counters release];
         [s->ple_event release];
         [s->done_event release];
         [s->ready_event release];
@@ -1110,6 +1689,7 @@ extern "C" bool sm_storage_next_job(void *ptr, sm_dispatched_job *out, const vol
         if (enqueued && (spins & 63u) == 0 && s->pub_event.signaledValue >= want) {
             *out = s->ring[want & (ExpertStorage::ring_cap - 1)];
             s->consume_seq = want;
+
             return true;
         }
         if (++spins < 6000000) {
@@ -1131,11 +1711,17 @@ extern "C" void sm_storage_signal_ready(void *ptr, uint64_t seq) {
     auto *s = static_cast<ExpertStorage *>(ptr);
     std::atomic_thread_fence(std::memory_order_release);
     s->ready_event.signaledValue = seq;
+
+    if (s->host_step) sm_hoststep_signal(s->ready_event);
+    else if (s->release_counters) __atomic_store_n(static_cast<uint32_t *>(s->release_counters.contents),uint32_t(seq),__ATOMIC_RELEASE);
 }
 extern "C" void sm_storage_signal_done(void *ptr, uint64_t seq) {
     auto *s = static_cast<ExpertStorage *>(ptr);
     std::atomic_thread_fence(std::memory_order_release);
     s->done_event.signaledValue = seq;
+
+    if (s->host_step) sm_hoststep_signal(s->done_event);
+    else if (s->release_counters) __atomic_store_n(reinterpret_cast<uint32_t *>(static_cast<char *>(s->release_counters.contents)+128),uint32_t(seq),__ATOMIC_RELEASE);
 }
 
 static void encode_expert(ggml_metal_encoder_t encoder, const ggml_tensor *t, const ggml_metal_buffer_id *b) {
@@ -1146,11 +1732,13 @@ static void encode_expert(ggml_metal_encoder_t encoder, const ggml_tensor *t, co
     const int idx = job->index & 127;
 
     if (op == SM_EXPERT_READY) {
-        slave_metal_event(encoder, s->ready_event, s->layer_seq[idx], false);
+        if (s->layer_rows[idx]<=8) sm_expert_event_wait(encoder,s->ready_event,s->layer_seq[idx],s->awake_pipeline,s->release_counters,0);
+        else slave_metal_event(encoder, s->ready_event, s->layer_seq[idx], false);
         return;
     }
     if (op == SM_EXPERT_DONE) {
-        slave_metal_event(encoder, s->done_event, s->layer_seq[idx], false);
+        if (s->layer_rows[idx]<=8) sm_expert_event_wait(encoder,s->done_event,s->layer_seq[idx],s->awake_pipeline,s->release_counters,128);
+        else slave_metal_event(encoder, s->done_event, s->layer_seq[idx], false);
         return;
     }
 
@@ -1161,6 +1749,7 @@ static void encode_expert(ggml_metal_encoder_t encoder, const ggml_tensor *t, co
         const uint64_t seq = ++s->next_seq;
         const size_t work_offs = size_t(seq % s->num_slots) * s->slot_bytes;
         s->layer_seq[idx] = seq;
+        s->layer_rows[idx] = rows;
         s->layer_offs[idx] = work_offs;
 
         int pred_mode = 0;
@@ -1193,7 +1782,7 @@ static void encode_expert(ggml_metal_encoder_t encoder, const ggml_tensor *t, co
         [enc setBytes:args length:sizeof(args) atIndex:7];
         if (gpu_stage1) {
             [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
-                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                threadsPerThreadgroup:MTLSizeMake(rows > 4 ? 256 : 128, 1, 1)];
         } else {
             [enc dispatchThreadgroups:MTLSizeMake(skip_x ? 1 : (width + 255) / 256, rows, 1)
                 threadsPerThreadgroup:MTLSizeMake(skip_x ? 32 : 256, 1, 1)];
@@ -1204,6 +1793,7 @@ static void encode_expert(ggml_metal_encoder_t encoder, const ggml_tensor *t, co
         s->ring[seq & (ExpertStorage::ring_cap - 1)] = {job->layer, routed_ptr, work_ptr, int(rows), live,
                                                         pred_mode, t->op_params[9], seq};
         s->enqueued_seq.store(seq, std::memory_order_release);
+
         slave_metal_event(encoder, s->pub_event, seq, true);
         return;
     }
@@ -1221,8 +1811,10 @@ static void encode_expert(ggml_metal_encoder_t encoder, const ggml_tensor *t, co
     const bool has_gate = has_cold ? (t->src[base_s + 2] != nullptr) : (t->src[base_s + 1] != nullptr);
     const ggml_tensor *s_gate_t = has_gate ? t->src[base_s + 1] : nullptr;
 
-    if (wait_done)
-        slave_metal_event(encoder, s->done_event, seq, false);
+    if (wait_done) {
+        if (rows<=8) sm_expert_event_wait(encoder,s->done_event,seq,s->awake_pipeline,s->release_counters,128);
+        else slave_metal_event(encoder, s->done_event, seq, false);
+    }
     id<MTLComputeCommandEncoder> enc = (id<MTLComputeCommandEncoder>)slave_metal_native_encoder(encoder);
     [enc setComputePipelineState:pipeline(enc.device, SM_EXPERT_END)];
     auto rbuf = b[has_res ? 3 : 1];

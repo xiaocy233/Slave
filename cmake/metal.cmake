@@ -7,6 +7,21 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${metal_ext}/rou
 file(READ "${metal_ext}/round.metal" shader)
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${metal_ext}/dflash.metal")
 file(READ "${metal_ext}/dflash.metal" dflash_shader)
+set(tree_shader "#include <metal_stdlib>\nusing namespace metal;\n")
+foreach(tree_part IN ITEMS "../graph/splash/ExecutionGeometry.h" "../graph/splash/VerifyTree.h" "../graph/splash/Sampling.h" "backend/metal/dflash_tree.metal")
+    # Resolve the imported ABI relative to src/backend, and the shader to src.
+    if(tree_part MATCHES "^[.][.]/")
+        set(tree_path "${PROJECT_SOURCE_DIR}/src/backend/${tree_part}")
+    else()
+        set(tree_path "${PROJECT_SOURCE_DIR}/src/${tree_part}")
+    endif()
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${tree_path}")
+    file(READ "${tree_path}" tree_part_source)
+    string(REGEX REPLACE "#pragma once|#include \"[^\"]+\"" "" tree_part_source "${tree_part_source}")
+    string(APPEND tree_shader "\n${tree_part_source}")
+endforeach()
+file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/slave-dflash-tree-shader.h"
+     CONTENT "static const char slave_dflash_tree_shader[] = R\"MSL(${tree_shader})MSL\";" @ONLY)
 file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/slave-dflash-shader.h"
      CONTENT "static const char slave_dflash_shader[] = R\"MSL(#include <metal_stdlib>\nusing namespace metal;\n${dflash_shader})MSL\";" @ONLY)
 file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/slave-metal-shader.h"
@@ -84,12 +99,19 @@ foreach(name IN ITEMS ggml-metal-common.cpp ggml-metal-device.m ggml-metal-conte
         case SM_EXPERT_BEGIN: return i == 4;
         case SM_CONV4:        return i == 2;
         case SM_GDN128:          return i == 7;
+        case SM_GDN_TREE_GATE:   return i == 5;
+        case SM_GDN_TREE_CONV_GATE: return i == 2 || i == 5;
+        case SM_QSA_CACHE_Q8:    return i == 3 || i == 4 || i == 5;
         case SM_GDN_CHUNK128:     return i == 7 || i == 9;
         case SM_PLE_CONV:
         case SM_QSA_WRITE_RING:
         case SM_QSA_POOL_KEYS:    return i == 1;
         case SM_QSA_UPDATE_INDEX: return i == 1 || i == 2;
+        case SM_TREE_COMMIT:
+        case SM_TREE_COMMIT_BATCH:return i == 0;
         case SM_DENSE_GEMM:       return i == 2;
+        case SM_DENSE_PROJECT_PLANES: return i == 2;
+        case SM_DOWN_EXPS:        return op->op_params[8] && i == 4;
         case SM_QSA_SPARSE_ATTN:  return i == 4;
         case SM_MOE_GU_PREFILL:   return i == 3;
         case SM_MOE_DN_PREFILL:   return i == 1;
@@ -168,14 +190,24 @@ bool ggml_mem_ranges_add(ggml_mem_ranges_t mrs, const ggml_tensor * tensor) {
         endif()
         string(REPLACE "${m_fuse_chk}" "${r_fuse_chk}" source "${source}")
         set(marker "case GGML_OP_ARANGE:")
-        set(replacement "case GGML_OP_CUSTOM: {\n            ggml_metal_buffer_id buffers[GGML_MAX_SRC + 1]{};\n            buffers[0] = ggml_metal_get_buffer_id(node);\n            for (int i = 0; i < GGML_MAX_SRC && node->src[i]; ++i) buffers[i+1] = ggml_metal_get_buffer_id(node->src[i]);\n            if (node->op_params[6] == SM_GATE_UP || node->op_params[6] == SM_DOWN_EXPS) { slave_gate_up(ctx->lib,ctx->enc,node,buffers); } else { slave_metal_encode(ctx->enc, node, buffers); }\n        } break;\n        ${marker}")
+        set(replacement "case GGML_OP_CUSTOM: {\n            ggml_metal_buffer_id buffers[GGML_MAX_SRC + 1]{};\n            buffers[0] = ggml_metal_get_buffer_id(node);\n            for (int i = 0; i < GGML_MAX_SRC; ++i) if (node->src[i]) buffers[i+1] = ggml_metal_get_buffer_id(node->src[i]);\n            if ((node->op_params[6] == SM_GATE_UP || node->op_params[6] == SM_DOWN_EXPS) && !node->op_params[8]) { slave_gate_up(ctx->lib,ctx->enc,node,buffers); } else { slave_metal_encode(ctx->enc, node, buffers); }\n        } break;\n        ${marker}")
     endif()
     string(FIND "${source}" "${marker}" found)
     if(found EQUAL -1)
         message(FATAL_ERROR "Pinned Metal operator ABI changed in ${name}")
     endif()
     string(REPLACE "${marker}" "${replacement}" source "${source}")
+    # Unlike total-free, currentAllocatedSize remains accurate above the
+    # recommended working-set size and includes Metal-mapped GGUF buffers.
+    if(name STREQUAL "ggml-metal-device.m")
+        string(APPEND source "\nsize_t sm_metal_device_allocated_bytes(ggml_metal_device_t dev);\nsize_t sm_metal_device_allocated_bytes(ggml_metal_device_t dev) {\n    return dev->mtl_device.currentAllocatedSize;\n}\n")
+    elseif(name STREQUAL "ggml-metal.cpp")
+        string(APPEND source "\nextern \"C\" size_t sm_metal_device_allocated_bytes(ggml_metal_device_t);\nextern \"C\" size_t sm_backend_allocated_bytes(ggml_backend_t backend) {\n    if (!backend || !ggml_backend_is_metal(backend)) return 0;\n    auto *device = ggml_backend_get_device(backend);\n    return sm_metal_device_allocated_bytes((ggml_metal_device_t)device->context);\n}\n")
+    endif()
     set(path "${CMAKE_CURRENT_BINARY_DIR}/slave-${name}")
+    if(name STREQUAL "ggml-metal-context.m")
+        string(REPLACE "[ctx->cmd_buf_last waitUntilCompleted];" "{ sm_hoststep_wait_submitted(ctx->cmd_buf_last); [ctx->cmd_buf_last waitUntilCompleted]; }" source "${source}")
+    endif()
     file(CONFIGURE OUTPUT "${path}" CONTENT "#include \"dispatch.h\"\n#include \"replay.h\"\n${source}" @ONLY)
     list(FILTER metal_sources EXCLUDE REGEX "(^|/)${name}$")
     list(APPEND metal_sources "${path}")
@@ -191,12 +223,25 @@ string(APPEND mpp_source "\n${qsa_grouped_source}")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${metal_ext}/gdn_pipeline.metal")
 file(READ "${metal_ext}/gdn_pipeline.metal" gdn_pipeline_source)
 string(APPEND mpp_source "\n${gdn_pipeline_source}")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${metal_ext}/dflash_mpp.metal")
+file(READ "${metal_ext}/dflash_mpp.metal" dflash_mpp_source)
+string(APPEND mpp_source "\n${dflash_mpp_source}")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${metal_ext}/dflash_attention.metal")
+file(READ "${metal_ext}/dflash_attention.metal" dflash_attention_source)
+string(APPEND mpp_source "\n${dflash_attention_source}")
+foreach(expert_part IN ITEMS splash/QuantFormat.h splash/QuantTables.h splash/quant_formats.h splash/gguf_staged.h expert_planes.metal)
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${metal_ext}/${expert_part}")
+    file(READ "${metal_ext}/${expert_part}" expert_source)
+    string(APPEND mpp_source "\n${expert_source}")
+endforeach()
 set(mpp_shader "${headers}\n${mpp_source}")
 string(REGEX REPLACE "#(pragma once|include \"(common|dequantize)[.]h\")" "" mpp_shader "${mpp_shader}")
 file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/slave-metal-mpp-shader.h"
      CONTENT "static const char slave_mpp_shader[] = R\"MSL(${mpp_shader})MSL\";" @ONLY)
 set_property(TARGET ggml-metal PROPERTY SOURCES "${metal_sources}")
 target_sources(ggml-metal PRIVATE "${metal_ext}/encode.mm" "${metal_ext}/replay.mm")
+find_library(SLAVE_IOKIT_FRAMEWORK IOKit REQUIRED)
+target_link_libraries(ggml-metal PRIVATE "${SLAVE_IOKIT_FRAMEWORK}")
 target_include_directories(ggml-metal PRIVATE "${metal_dir}" "${metal_ext}" "${CMAKE_CURRENT_BINARY_DIR}")
 target_include_directories(slave_inference PRIVATE "${metal_dir}/..")
 target_sources(slave_inference PRIVATE "${metal_ext}/round.cpp" src/offload/metal_experts.cpp src/backend/cpu/cpu_pool.cpp)

@@ -1,4 +1,5 @@
-// Zero-spill MoE gate+up and down kernels with 4-token cross-token expert deduplication,
+// Zero-spill MoE gate+up and down kernels with four-token expert deduplication
+// (eight-token blocks use two independently indexed groups of four),
 // single-token fast path, bitwise sign unpacking, and factored subblock scales.
 
 inline float4 sm_sign4_lo_unscaled(uchar4 b, uchar s) {
@@ -148,29 +149,48 @@ inline float sm_dot16_reg(float4 v0, float4 v1, float4 v2, float4 v3,
     return dot(v0, w0) + dot(v1, w1) + dot(v2, w2) + dot(v3, w3);
 }
 
+// Several independent output rows share a SIMD group when W < 32.
+// Preserve the original reduction exactly for the default 32-lane variant.
+template<uint W> inline float sm_expert_sum(float value) {
+    if (W == 32) return simd_sum(value);
+    for (uint delta = W / 2; delta; delta /= 2)
+        value += simd_shuffle_down(value, delta);
+    return value;
+}
+
+// Explicit job count allows a partial final group of four tokens.
+struct SmExpertArgs { uint x, y, z, w, jobs; };
+
 template<typename Block,
-         void (*unpack)(device const Block *, short, thread float &, thread float4 &, thread float4 &, thread float4 &, thread float4 &)>
+         void (*unpack)(device const Block *, short, thread float &, thread float4 &, thread float4 &, thread float4 &, thread float4 &), uint W = 32>
 inline void sm_gate_row(device float *mid, device const float *x, device const int *ids,
                         device const Block *gate, device const Block *up, device const int *active,
-                        constant uint4 &a, uint3 g, uint lane, uint sg) {
-    uint row = g.x * 4 + sg;
+                        constant SmExpertArgs &a, uint3 g, uint lane, uint sg) {
+    uint row = (g.x * 4 + sg) * (32 / W) + lane / W;
+    lane %= W;
     if (row >= a.y) return;
-    if (a.w == 2 || a.w == 3) {
-        const uint step = (a.w == 3) ? 8u : 32u;
-        for (uint jy = g.y; jy < 32u; jy += step) {
+    if (a.w >= 2) {
+        const bool wide = a.w >= 4;
+        const uint jobs = a.jobs;
+        const uint step = (a.w == 3 || a.w == 5) ? 8u : jobs;
+        for (uint jy = g.y; jy < jobs; jy += step) {
             int2 job = ((device const int2 *)active)[jy];
             if (job.x < 0) break;
+            const uint token_base = wide ? (uint(job.x) & 1u) * 4u : 0u;
+            const uint expert = wide ? uint(job.x) / 2u : uint(job.x);
+            device const float *group_x = x + size_t(token_base) * a.x;
+            device float *group_mid = mid + size_t(token_base) * a.z * a.y;
             uchar4 slots = as_type<uchar4>(job.y);
             uint blocks = a.x / 256;
-            size_t base = (size_t(job.x) * a.y + row) * blocks;
+            size_t base = (size_t(expert) * a.y + row) * blocks;
             uint mask = (slots.x < 8 ? 1u : 0u) | (slots.y < 8 ? 2u : 0u) |
                         (slots.z < 8 ? 4u : 0u) | (slots.w < 8 ? 8u : 0u);
             if (mask && (mask & (mask - 1u)) == 0u) {
                 uint tok = ctz(mask);
                 uint sl = tok == 0 ? slots.x : (tok == 1 ? slots.y : (tok == 2 ? slots.z : slots.w));
-                device const float *xt = x + size_t(tok) * a.x;
+                device const float *xt = group_x + size_t(tok) * a.x;
                 float gs = 0.f, us = 0.f;
-                for (uint j = lane; j < a.x / 16; j += 32) {
+                for (uint j = lane; j < a.x / 16; j += W) {
                     device const float4 *vp = (device const float4 *)(xt + 16 * j);
                     float4 vx0 = vp[0], vx1 = vp[1], vx2 = vp[2], vx3 = vp[3];
                     float sc;
@@ -180,32 +200,32 @@ inline void sm_gate_row(device float *mid, device const float *x, device const i
                     unpack(up + base + j / 16, short(j % 16), sc, w0, w1, w2, w3);
                     us = fma(sc, sm_dot16_reg(vx0, vx1, vx2, vx3, w0, w1, w2, w3), us);
                 }
-                gs = simd_sum(gs);
-                us = simd_sum(us);
-                if (!lane) mid[(size_t(tok) * a.z + sl) * a.y + row] = (gs / (1.f + exp(-gs))) * us;
+                gs = sm_expert_sum<W>(gs);
+                us = sm_expert_sum<W>(us);
+                if (!lane) group_mid[(size_t(tok) * a.z + sl) * a.y + row] = (gs / (1.f + exp(-gs))) * us;
                 continue;
             }
             float g0 = 0.f, g1 = 0.f, g2 = 0.f, g3 = 0.f;
             float u0 = 0.f, u1 = 0.f, u2 = 0.f, u3 = 0.f;
-            for (uint j = lane; j < a.x / 16; j += 32) {
+            for (uint j = lane; j < a.x / 16; j += W) {
                 float sc;
                 float4 w0, w1, w2, w3;
                 unpack(gate + base + j / 16, short(j % 16), sc, w0, w1, w2, w3);
-                if (slots.x < 8) g0 = fma(sc, sm_dot16(x + 0 * size_t(a.x) + 16 * j, w0, w1, w2, w3), g0);
-                if (slots.y < 8) g1 = fma(sc, sm_dot16(x + 1 * size_t(a.x) + 16 * j, w0, w1, w2, w3), g1);
-                if (slots.z < 8) g2 = fma(sc, sm_dot16(x + 2 * size_t(a.x) + 16 * j, w0, w1, w2, w3), g2);
-                if (slots.w < 8) g3 = fma(sc, sm_dot16(x + 3 * size_t(a.x) + 16 * j, w0, w1, w2, w3), g3);
+                if (slots.x < 8) g0 = fma(sc, sm_dot16(group_x + 0 * size_t(a.x) + 16 * j, w0, w1, w2, w3), g0);
+                if (slots.y < 8) g1 = fma(sc, sm_dot16(group_x + 1 * size_t(a.x) + 16 * j, w0, w1, w2, w3), g1);
+                if (slots.z < 8) g2 = fma(sc, sm_dot16(group_x + 2 * size_t(a.x) + 16 * j, w0, w1, w2, w3), g2);
+                if (slots.w < 8) g3 = fma(sc, sm_dot16(group_x + 3 * size_t(a.x) + 16 * j, w0, w1, w2, w3), g3);
 
                 unpack(up + base + j / 16, short(j % 16), sc, w0, w1, w2, w3);
-                if (slots.x < 8) u0 = fma(sc, sm_dot16(x + 0 * size_t(a.x) + 16 * j, w0, w1, w2, w3), u0);
-                if (slots.y < 8) u1 = fma(sc, sm_dot16(x + 1 * size_t(a.x) + 16 * j, w0, w1, w2, w3), u1);
-                if (slots.z < 8) u2 = fma(sc, sm_dot16(x + 2 * size_t(a.x) + 16 * j, w0, w1, w2, w3), u2);
-                if (slots.w < 8) u3 = fma(sc, sm_dot16(x + 3 * size_t(a.x) + 16 * j, w0, w1, w2, w3), u3);
+                if (slots.x < 8) u0 = fma(sc, sm_dot16(group_x + 0 * size_t(a.x) + 16 * j, w0, w1, w2, w3), u0);
+                if (slots.y < 8) u1 = fma(sc, sm_dot16(group_x + 1 * size_t(a.x) + 16 * j, w0, w1, w2, w3), u1);
+                if (slots.z < 8) u2 = fma(sc, sm_dot16(group_x + 2 * size_t(a.x) + 16 * j, w0, w1, w2, w3), u2);
+                if (slots.w < 8) u3 = fma(sc, sm_dot16(group_x + 3 * size_t(a.x) + 16 * j, w0, w1, w2, w3), u3);
             }
-            if (slots.x < 8) { float gs = simd_sum(g0), us = simd_sum(u0); if (!lane) mid[(0 * a.z + slots.x) * a.y + row] = (gs / (1.f + exp(-gs))) * us; }
-            if (slots.y < 8) { float gs = simd_sum(g1), us = simd_sum(u1); if (!lane) mid[(1 * a.z + slots.y) * a.y + row] = (gs / (1.f + exp(-gs))) * us; }
-            if (slots.z < 8) { float gs = simd_sum(g2), us = simd_sum(u2); if (!lane) mid[(2 * a.z + slots.z) * a.y + row] = (gs / (1.f + exp(-gs))) * us; }
-            if (slots.w < 8) { float gs = simd_sum(g3), us = simd_sum(u3); if (!lane) mid[(3 * a.z + slots.w) * a.y + row] = (gs / (1.f + exp(-gs))) * us; }
+            if (slots.x < 8) { float gs = sm_expert_sum<W>(g0), us = sm_expert_sum<W>(u0); if (!lane) group_mid[(0 * a.z + slots.x) * a.y + row] = (gs / (1.f + exp(-gs))) * us; }
+            if (slots.y < 8) { float gs = sm_expert_sum<W>(g1), us = sm_expert_sum<W>(u1); if (!lane) group_mid[(1 * a.z + slots.y) * a.y + row] = (gs / (1.f + exp(-gs))) * us; }
+            if (slots.z < 8) { float gs = sm_expert_sum<W>(g2), us = sm_expert_sum<W>(u2); if (!lane) group_mid[(2 * a.z + slots.z) * a.y + row] = (gs / (1.f + exp(-gs))) * us; }
+            if (slots.w < 8) { float gs = sm_expert_sum<W>(g3), us = sm_expert_sum<W>(u3); if (!lane) group_mid[(3 * a.z + slots.w) * a.y + row] = (gs / (1.f + exp(-gs))) * us; }
         }
         return;
     }
@@ -217,7 +237,7 @@ inline void sm_gate_row(device float *mid, device const float *x, device const i
     size_t base = (size_t(id) * a.y + row) * blocks;
     device const float *xt = x + size_t(token) * a.x;
     float gate_sum = 0.f, up_sum = 0.f;
-    for (uint j = lane; j < a.x / 16; j += 32) {
+    for (uint j = lane; j < a.x / 16; j += W) {
         device const float4 *vp = (device const float4 *)(xt + 16 * j);
         float4 vx0 = vp[0], vx1 = vp[1], vx2 = vp[2], vx3 = vp[3];
         float sc;
@@ -227,78 +247,93 @@ inline void sm_gate_row(device float *mid, device const float *x, device const i
         unpack(up + base + j / 16, short(j % 16), sc, w0, w1, w2, w3);
         up_sum = fma(sc, sm_dot16_reg(vx0, vx1, vx2, vx3, w0, w1, w2, w3), up_sum);
     }
-    gate_sum = simd_sum(gate_sum);
-    up_sum = simd_sum(up_sum);
+    gate_sum = sm_expert_sum<W>(gate_sum);
+    up_sum = sm_expert_sum<W>(up_sum);
     if (!lane) mid[(size_t(token) * a.z + k) * a.y + row] = (gate_sum / (1.f + exp(-gate_sum))) * up_sum;
 }
 
 template<typename Block,
-         void (*unpack)(device const Block *, short, thread float &, thread float4 &, thread float4 &, thread float4 &, thread float4 &)>
+         void (*unpack)(device const Block *, short, thread float &, thread float4 &, thread float4 &, thread float4 &, thread float4 &), uint W = 32>
 inline void sm_down_row(device float *out, device const float *mid, device const Block *down,
-                        device const int2 *jobs, constant uint4 &a, uint3 g, uint lane, uint sg) {
-    uint row = g.x * 4 + sg;
+                        device const int2 *jobs, constant SmExpertArgs &a, uint3 g, uint lane, uint sg) {
+    uint row = (g.x * 4 + sg) * (32 / W) + lane / W;
+    lane %= W;
     if (row >= a.y) return;
     uint blocks = a.x / 256;
-    if (a.w != 2 && a.w != 3) {
+    if (a.w < 2) {
         uint token = g.z, k = g.y;
         int id = ((device const int *)jobs)[token * a.z + k];
         if (id < 0) return;
         size_t base = (size_t(id) * a.y + row) * blocks;
         device const float *mt = mid + (size_t(token) * a.z + k) * a.x;
         float ds = 0.f;
-        for (uint j = lane; j < a.x / 16; j += 32) {
+        for (uint j = lane; j < a.x / 16; j += W) {
             float sc;
             float4 w0, w1, w2, w3;
             unpack(down + base + j / 16, short(j % 16), sc, w0, w1, w2, w3);
             ds = fma(sc, sm_dot16(mt + 16 * j, w0, w1, w2, w3), ds);
         }
-        ds = simd_sum(ds);
+        ds = sm_expert_sum<W>(ds);
         if (!lane) out[(size_t(token) * a.z + k) * a.y + row] = ds;
         return;
     }
-    const uint step = (a.w == 3) ? 8u : 32u;
-    for (uint jy = g.y; jy < 32u; jy += step) {
+    const bool wide = a.w >= 4;
+    const uint jobs_count = a.jobs;
+    const uint step = (a.w == 3 || a.w == 5) ? 8u : jobs_count;
+    for (uint jy = g.y; jy < jobs_count; jy += step) {
         int2 job = jobs[jy];
         if (job.x < 0) break;
+        const uint token_base = wide ? (uint(job.x) & 1u) * 4u : 0u;
+        const uint expert = wide ? uint(job.x) / 2u : uint(job.x);
+        device const float *group_mid = mid + size_t(token_base) * a.z * a.x;
+        device float *group_out = out + size_t(token_base) * a.z * a.y;
         uchar4 slots = as_type<uchar4>(job.y);
-        size_t base = (size_t(job.x) * a.y + row) * blocks;
+        size_t base = (size_t(expert) * a.y + row) * blocks;
         uint mask = (slots.x < 8 ? 1u : 0u) | (slots.y < 8 ? 2u : 0u) |
                     (slots.z < 8 ? 4u : 0u) | (slots.w < 8 ? 8u : 0u);
         if (mask && (mask & (mask - 1u)) == 0u) {
             uint tok = ctz(mask);
             uint sl = tok == 0 ? slots.x : (tok == 1 ? slots.y : (tok == 2 ? slots.z : slots.w));
-            device const float *mt = mid + (size_t(tok) * a.z + sl) * a.x;
+            device const float *mt = group_mid + (size_t(tok) * a.z + sl) * a.x;
             float ds = 0.f;
-            for (uint j = lane; j < a.x / 16; j += 32) {
+            for (uint j = lane; j < a.x / 16; j += W) {
                 float sc;
                 float4 w0, w1, w2, w3;
                 unpack(down + base + j / 16, short(j % 16), sc, w0, w1, w2, w3);
                 ds = fma(sc, sm_dot16(mt + 16 * j, w0, w1, w2, w3), ds);
             }
-            ds = simd_sum(ds);
-            if (!lane) out[(size_t(tok) * a.z + sl) * a.y + row] = ds;
+            ds = sm_expert_sum<W>(ds);
+            if (!lane) group_out[(size_t(tok) * a.z + sl) * a.y + row] = ds;
             continue;
         }
         float d0 = 0.f, d1 = 0.f, d2 = 0.f, d3 = 0.f;
-        for (uint j = lane; j < a.x / 16; j += 32) {
+        for (uint j = lane; j < a.x / 16; j += W) {
             float sc;
             float4 w0, w1, w2, w3;
             unpack(down + base + j / 16, short(j % 16), sc, w0, w1, w2, w3);
-            if (slots.x < 8) d0 = fma(sc, sm_dot16(mid + (0 * a.z + slots.x) * size_t(a.x) + 16 * j, w0, w1, w2, w3), d0);
-            if (slots.y < 8) d1 = fma(sc, sm_dot16(mid + (1 * a.z + slots.y) * size_t(a.x) + 16 * j, w0, w1, w2, w3), d1);
-            if (slots.z < 8) d2 = fma(sc, sm_dot16(mid + (2 * a.z + slots.z) * size_t(a.x) + 16 * j, w0, w1, w2, w3), d2);
-            if (slots.w < 8) d3 = fma(sc, sm_dot16(mid + (3 * a.z + slots.w) * size_t(a.x) + 16 * j, w0, w1, w2, w3), d3);
+            if (slots.x < 8) d0 = fma(sc, sm_dot16(group_mid + (0 * a.z + slots.x) * size_t(a.x) + 16 * j, w0, w1, w2, w3), d0);
+            if (slots.y < 8) d1 = fma(sc, sm_dot16(group_mid + (1 * a.z + slots.y) * size_t(a.x) + 16 * j, w0, w1, w2, w3), d1);
+            if (slots.z < 8) d2 = fma(sc, sm_dot16(group_mid + (2 * a.z + slots.z) * size_t(a.x) + 16 * j, w0, w1, w2, w3), d2);
+            if (slots.w < 8) d3 = fma(sc, sm_dot16(group_mid + (3 * a.z + slots.w) * size_t(a.x) + 16 * j, w0, w1, w2, w3), d3);
         }
-        if (slots.x < 8) { float ds = simd_sum(d0); if (!lane) out[(0 * a.z + slots.x) * a.y + row] = ds; }
-        if (slots.y < 8) { float ds = simd_sum(d1); if (!lane) out[(1 * a.z + slots.y) * a.y + row] = ds; }
-        if (slots.z < 8) { float ds = simd_sum(d2); if (!lane) out[(2 * a.z + slots.z) * a.y + row] = ds; }
-        if (slots.w < 8) { float ds = simd_sum(d3); if (!lane) out[(3 * a.z + slots.w) * a.y + row] = ds; }
+        if (slots.x < 8) { float ds = sm_expert_sum<W>(d0); if (!lane) group_out[(0 * a.z + slots.x) * a.y + row] = ds; }
+        if (slots.y < 8) { float ds = sm_expert_sum<W>(d1); if (!lane) group_out[(1 * a.z + slots.y) * a.y + row] = ds; }
+        if (slots.z < 8) { float ds = sm_expert_sum<W>(d2); if (!lane) group_out[(2 * a.z + slots.z) * a.y + row] = ds; }
+        if (slots.w < 8) { float ds = sm_expert_sum<W>(d3); if (!lane) group_out[(3 * a.z + slots.w) * a.y + row] = ds; }
     }
 }
 
+#define SM_GATE_ZERO_SPILL_VARIANT(type, fn, width, suffix) \
+kernel void sm_gate_##type##suffix(device float *mid,device const float *x,device const int *ids,device const block_##type *gate,device const block_##type *up,device const int *active,constant SmExpertArgs &a,uint3 g [[threadgroup_position_in_grid]],uint lane [[thread_index_in_simdgroup]],uint sg [[simdgroup_index_in_threadgroup]]) { sm_gate_row<block_##type,fn,width>(mid,x,ids,gate,up,active,a,g,lane,sg); } \
+kernel void sm_down_##type##suffix(device float *out,device const float *mid,device const block_##type *down,device const int2 *jobs,constant SmExpertArgs &a,uint3 g [[threadgroup_position_in_grid]],uint lane [[thread_index_in_simdgroup]],uint sg [[simdgroup_index_in_threadgroup]]) { sm_down_row<block_##type,fn,width>(out,mid,down,jobs,a,g,lane,sg); }
+
 #define SM_GATE_ZERO_SPILL(type, fn) \
-kernel void sm_gate_##type(device float *mid,device const float *x,device const int *ids,device const block_##type *gate,device const block_##type *up,device const int *active,constant uint4 &a,uint3 g [[threadgroup_position_in_grid]],uint lane [[thread_index_in_simdgroup]],uint sg [[simdgroup_index_in_threadgroup]]) { sm_gate_row<block_##type,fn>(mid,x,ids,gate,up,active,a,g,lane,sg); } \
-kernel void sm_down_##type(device float *out,device const float *mid,device const block_##type *down,device const int2 *jobs,constant uint4 &a,uint3 g [[threadgroup_position_in_grid]],uint lane [[thread_index_in_simdgroup]],uint sg [[simdgroup_index_in_threadgroup]]) { sm_down_row<block_##type,fn>(out,mid,down,jobs,a,g,lane,sg); }
+    SM_GATE_ZERO_SPILL_VARIANT(type, fn, 32, ) \
+    SM_GATE_ZERO_SPILL_VARIANT(type, fn, 16, _l16) \
+    SM_GATE_ZERO_SPILL_VARIANT(type, fn, 8, _l8) \
+    SM_GATE_ZERO_SPILL_VARIANT(type, fn, 4, _l4) \
+    SM_GATE_ZERO_SPILL_VARIANT(type, fn, 2, _l2) \
+    SM_GATE_ZERO_SPILL_VARIANT(type, fn, 1, _l1)
 
 SM_GATE_ZERO_SPILL(iq2_s,   sm_unpack4_iq2_s)
 SM_GATE_ZERO_SPILL(iq3_xxs, sm_unpack4_iq3_xxs)

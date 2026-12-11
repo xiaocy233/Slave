@@ -76,12 +76,12 @@ kernel void sm_qsa_group_quantize(device const half *k,device const half *v,
     if(lane==0)scales[ulong(token)*a[9]+head]=float2(ks,vs);
 }
 
-template<typename Cache,uint QG,uint TN=QSA_TILE_N,uint SG=QG>
+template<typename Cache,uint QG,uint TN=QSA_TILE_N,uint SG=QG,bool Split=false,bool Packed=false>
 kernel void sm_qsa_group_attention_impl(device float *out [[buffer(0)]],device half *query [[buffer(1)]],
                                  device const Cache *kc [[buffer(2)]],device const Cache *vc [[buffer(3)]],
                                  device const uint *lists [[buffer(4)]],constant uint *a [[buffer(5)]],
                                  device const float2 *scales [[buffer(6)]],
-                                 uint2 g [[threadgroup_position_in_grid]],ushort tid [[thread_index_in_threadgroup]],
+                                 uint3 g [[threadgroup_position_in_grid]],ushort tid [[thread_index_in_threadgroup]],
                                  ushort sg [[simdgroup_index_in_threadgroup]],ushort lane [[thread_index_in_simdgroup]]) {
     constexpr bool quantized=is_same<Cache,int8_t>::value;
     constexpr uint R=QG*8,Threads=SG*32;
@@ -107,6 +107,13 @@ kernel void sm_qsa_group_attention_impl(device float *out [[buffer(0)]],device h
     auto acc=pv.template get_destination_cooperative_tensor<decltype(p),decltype(kb),float>();
     for(ushort i=0;i<acc.get_capacity();++i)acc[i]=0;
     uint begin=0,end=count;
+    if constexpr(Split){
+        // Splash sparse_attention_tile.h: balance whole eight-block units,
+        // at least 48 blocks per split or 32 splits for a short list.
+        uint units=(count+7)/8,used=clamp(max((count+47)/48,min(32u,units)),1u,a[13]);
+        uint per=((count+used-1)/used+7)/8*8;
+        begin=min(count,g.z*per);end=min(count,begin+per);
+    }
     constexpr bool prefetch=quantized && SM_QSA_PREFETCH;
     uint4 incoming[prefetch ? (TN*chunks+Threads-1)/Threads : 1];
     auto load_ahead=[&](uint first,device const Cache *cache,uint stride,uint head_stride) {
@@ -169,9 +176,26 @@ kernel void sm_qsa_group_attention_impl(device float *out [[buffer(0)]],device h
         pv.run(p,kb,acc);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
+    if constexpr(Packed){
+        // A contiguous cooperative store with live-row bounds, as Splash's
+        // sparse tile uses, instead of 64 scalar scatter-address calculations
+        // per thread into interleaved 258-word records. Statistics are separate.
+        const uint slot=(group*a[9]+kvhead)*a[13]+g.z;
+        const uint live_rows=min(QG,a[0]-group*QG)*8;
+        auto target=tensor(out+ulong(slot)*live_rows*256,dextents<int,2>{256,int(live_rows)},array<int,2>{1,256});
+        acc.store(target);
+        if(tid<live_rows){const ulong total=ulong(a[0])*8*a[9]*a[13]*256;
+            out[total+(ulong(slot)*live_rows+tid)*2]=peak[tid];out[total+(ulong(slot)*live_rows+tid)*2+1]=sum[tid];}
+    }else{
     for(ushort i=0;i<acc.get_capacity();++i)if(acc.is_valid_element(i)){
         auto ix=acc.get_multidimensional_index(i);uint h=ix[1],row=group*QG+h/8;
-        if(row<a[0])out[(ulong(row)*a[9]*8+kvhead*8+h%8)*256+ix[0]]=sum[h]>0?acc[i]/sum[h]:0;
+        if(row<a[0]){
+            if constexpr(Split)out[((ulong(row)*a[13]+g.z)*a[9]*8+kvhead*8+h%8)*258+ix[0]]=acc[i];
+            else out[(ulong(row)*a[9]*8+kvhead*8+h%8)*256+ix[0]]=sum[h]>0?acc[i]/sum[h]:0;
+        }
+    }
+    if constexpr(Split)if(tid<R){uint row=group*QG+tid/8;
+        if(row<a[0]){device float*p=out+((ulong(row)*a[13]+g.z)*a[9]*8+kvhead*8+tid%8)*258;p[256]=peak[tid];p[257]=sum[tid];}}
     }
 }
 #define SM_QSA_GROUP(QG,SUFFIX) \
@@ -181,3 +205,12 @@ template [[host_name("sm_qsa_group_attention" SUFFIX)]] kernel decltype(sm_qsa_g
 SM_QSA_GROUP(2, "_2")
 template [[host_name("sm_qsa_group_attention_int8_2_wide")]] kernel decltype(sm_qsa_group_attention_impl<int8_t,2,64,8>) sm_qsa_group_attention_impl<int8_t,2,64,8>;
 #undef SM_QSA_GROUP
+
+// Decode uses the same union mask as prefill, with independent history splits.
+template [[host_name("sm_qsa_decode_lists8")]] kernel decltype(sm_qsa_group_lists_impl<8>) sm_qsa_group_lists_impl<8>;
+template [[host_name("sm_qsa_decode_queries8")]] kernel decltype(sm_qsa_group_queries_impl<8>) sm_qsa_group_queries_impl<8>;
+template [[host_name("sm_qsa_decode_group8")]] kernel decltype(sm_qsa_group_attention_impl<half,8,32,8,true>) sm_qsa_group_attention_impl<half,8,32,8,true>;
+
+template [[host_name("sm_qsa_decode_group8q8")]] kernel decltype(sm_qsa_group_attention_impl<int8_t,8,32,8,true>) sm_qsa_group_attention_impl<int8_t,8,32,8,true>;
+
+template [[host_name("sm_qsa_decode_group8q8_packed")]] kernel decltype(sm_qsa_group_attention_impl<int8_t,8,32,8,true,true>) sm_qsa_group_attention_impl<int8_t,8,32,8,true,true>;

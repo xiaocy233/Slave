@@ -22,7 +22,14 @@ kernel void sm_dflash_gather_kv(device half *out [[buffer(0)]], device const hal
 }
 kernel void sm_dflash_mask(device half *out [[buffer(0)]], device const int *pos [[buffer(1)]],
     constant uint *a [[buffer(2)]], uint2 p [[thread_position_in_grid]]) {
-    if(p.x<a[0] && p.y<a[1]) out[p.y*a[0]+p.x]=p.x<=min(uint(pos[0]),a[2]-1)+(a[3]?p.y:a[1]-1) ? half(0) : half(-INFINITY);
+    if(p.x>=a[0] || p.y>=a[1]) return;
+    const uint old=min(uint(pos[0]),a[2]-1);
+    // The ring is gathered once for the anchor. Later query rows must hide
+    // its expired prefix, as Splash's draft_attention_split_phase does.
+    const uint first=uint(max(int(old+p.y+1)-int(a[2]),0));
+    const uint last=old+(a[3]?p.y:a[1]-1);
+    const bool visible=p.x<=last && (p.x>=old || p.x>=first);
+    out[p.y*a[0]+p.x]=visible ? half(0) : half(-INFINITY);
 }
 inline bool sm_df_better(float v, int id, float w, int other) { return v>w || (v==w && id<other); }
 inline void sm_df_insert(thread float *v, thread int *ids, float score, int id) {
@@ -36,7 +43,8 @@ kernel void sm_dflash_candidates(device float *out [[buffer(0)]], device const f
     uint width=(a[0]+a[2]-1)/a[2], end=min((job.x+1)*width,a[0]);
     float v[16]; int ids[16];
     for(uint k=0;k<16;++k) { v[k]=-INFINITY; ids[k]=0x7fffffff; }
-    for(uint id=job.x*width+lane;id<end;id+=32) sm_df_insert(v,ids,logits[job.y*a[3]+id],int(id));
+    for(uint id=job.x*width+lane;id<end;id+=32)
+        sm_df_insert(v,ids,logits[job.y*a[3]+id],int(id<a[4]?id:a[5]+id-a[4]));
     uint offset=(job.y*a[2]+job.x)*32;
     for(uint k=0;k<16;++k) {
         float best=simd_max(v[0]); int id=simd_min(v[0]==best?ids[0]:0x7fffffff);

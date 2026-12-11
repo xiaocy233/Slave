@@ -1,35 +1,51 @@
 # Qwen4 DFlash2
 
-Slave 支持 Qwen4-35B-A3B 对应的 DFlash2 草稿模型。通过 `--draft` 显式选择；未指定草稿时，目标模型原有的 MTP 入口保持可用。运行结果中的 `mode=dflash2` 表示已使用 DFlash2。
+通过 `--draft` 选择 Qwen4-35B-A3B 的 DFlash2 草稿。未指定外部草稿时，目标模型的内置 MTP 保持可用。使用外部草稿会跳过目标模型不用的 MTP 张量及其 CPU/GPU 预算；embedding 和输出 head 仍与目标共享。
 
 ## 转换与使用
 
-转换器读取本地 `config.json` 和 BF16 `model.safetensors`，需要 Python、NumPy 和 llama.cpp 的 `gguf-py`。投影默认转换为 Q8_0，norm/卷积基核保留 F32，selector codebook 保留 BF16；embedding 和输出 head 共享目标权重。
+转换器读取本地 `config.json` 和 `model.safetensors`，需要 Python、NumPy 和 llama.cpp 的 `gguf-py`。默认投影格式为 Q8_0；`--quant bf16` 逐位保留原始 BF16 投影，`--quant f16` 转为 FP16。norm 和卷积权重扩展为 F32，selector codebook 保留 BF16。
 
 ```sh
-python3 tools/convert_dflash2.py /path/to/DFlash2 /path/to/dflash2-q8_0.gguf \
-  --gguf-python /path/to/llama.cpp/gguf-py
+python3 tools/convert_dflash2.py /path/to/DFlash2 /path/to/dflash2-bf16.gguf \
+  --gguf-python /path/to/llama.cpp/gguf-py --quant bf16
 
+SLAVE_DFLASH_TREE=1 \
+SLAVE_DFLASH_MPP=1 \
+SLAVE_DFLASH_AF4=1 \
+SLAVE_DFLASH_AF4_CONTEXT=1 \
+SLAVE_DFLASH_AF4_ONLY=1 \
+SLAVE_DFLASH_AF4_RESIDENCY=1 \
+SLAVE_DFLASH_RING_ATTN=1 \
+SLAVE_DFLASH_LIVE_ROWS=1 \
+SLAVE_DFLASH_ASYNC_COMMIT=1 \
+SLAVE_DFLASH_COMMIT_BATCH=1 \
+SLAVE_DFLASH_COST_WARM_ONLY=1 \
 ./build/slave-cli generate \
   --model /path/to/Qwen4-35B-A3B.gguf \
-  --draft /path/to/dflash2-q8_0.gguf \
+  --draft /path/to/dflash2-bf16.gguf \
   --prompt '请计算 1+1，并简短解释。' --chat \
   --draft-tokens 7 --tokens 256 --ctx 550 --ubatch 2048
 ```
 
-模型分片时，`--model` 指向第一片。DFlash2 最多提出 7 个候选，加上 anchor 对应训练 block size 8；可用 `--draft-tokens 1` 到 `7` 调整。转换器拒绝覆盖已有输出，采用 128 字节对齐，并在发布 GGUF 前检查各 tensor 的范围与对齐。引擎校验转换版本、目标架构、词表、特征和草稿结构。
+模型分片时，`--model` 指向第一片。转换器拒绝覆盖已有输出，在发布 GGUF 前检查张量范围和 128 字节对齐。引擎检查转换版本、词表、目标架构、特征层和草稿维度。
 
-## 实现
+上述环境变量启用 Metal 树投机及草稿执行优化，不包含所有目标模型和专家缓存优化。未设置 `SLAVE_DFLASH_TREE` 时保留线性路径，`--draft-tokens` 可选择 1—7 个提案。树模式并行生成 7 个位置的候选，自适应选择最多 8 行目标验证（含 anchor）；接近上下文或输出上限时回到线性验证。
 
-- 捕获目标层 19/23/27/31/35 的下一层 HC attention mix，作为草稿条件特征。
-- attention 和 MLP 使用 prepare/finish 两阶段动态卷积，2 个 tap、group size 16。
-- 历史 KV 使用最多 2048 位循环缓存；长 prompt 仅初始化最后 2047 个历史位置。
-- GPU 完成分片 top-16 和前驱/后继 codebook 条件重排，每轮回传候选 token ID。
-- 仅注入目标验证后接受的前缀，复用 GDN 紧凑回滚记录。
-- Metal 草稿管线按需编译，特征拼接和大批量上下文投影复用 GPU 融合路径。
+## 草稿与目标验证
 
-当前实现为单链 greedy 投机验证，没有移植 Splash 的自适应多分支树策略。激活精度也与 Splash 的 BF16 路径不同，因此不保证草稿 token、接受率或速度相同。
+- 捕获目标层 19/23/27/31/35 的下一层 HC attention mix，经上下文投影和两 tap 分组卷积作为草稿条件特征。
+- 草稿 KV 使用 2048 位循环缓存。专用 attention 直接读取 ring，按每行位置应用滑动窗口边界，省去每轮拼接历史 KV。
+- BF16 草稿投影可在加载时转换为 AF4G64 planes；MPP 矩阵内核在多行之间复用权重读取，不改写原始 GGUF。AF4-only/residency 选项在替代权重可用时释放原始 GPU 投影；硬件能力检查保留通用执行回退。
+- selector 计算逐位置 top-16、前驱/后继码本评分并构建 best-first 树，可合并 lookup 提案。验收标签更新概率校准，实测轮耗时决定验证行数预算。
+- `SLAVE_DFLASH_COST_WARM_ONLY` 排除新 GGML 图首次构建的耗时样本，但仍让这些已完成轮次推进探索计数。
+- 目标 attention 使用分支掩码和深度位置；GDN 与卷积保留分支状态记录。commit 选择接受路径，更新 KV、循环状态和草稿特征。小批量上下文注入及可选的批量提交依赖同一后端的队列顺序。
+- 草稿 head 检查最近 64 个 token：都在词表子集时，只计算 `[0,148288)` 和 `[248000,248320)`，否则使用完整 248320 列。候选映射回原始 token ID，目标验证始终使用完整词表。`--draft-full-vocab` 可关闭子集选择。
 
-## 验证边界
+移植来源、许可与适配说明见 [splash/ORIGIN.md](../src/graph/splash/ORIGIN.md)，随代码保留 Apache-2.0 声明。
 
-2026-12-10：本地 Release 构建和选定 Metal 管线编译通过；Q8_0 草稿转换、short 生成、4k 输入的取消/续写及 reset 状态检查通过。短生成确认为 `dflash2`，包含成功接受的草稿 token。尚未做完整性能对比，不能据此宣称超过 MTP 或 Splash。
+## 内存与支持范围
+
+`--memory-report` 在加载、Prefill 和 Decode 阶段输出 `SLAVE_MEMORY`，包含 Metal 已分配字节数、观察到的峰值及跳过的内置 MTP 字节数。Metal 分配包含映射权重，不等于精确物理驻留量。预算监控应同时记录 Metal 分配、进程 footprint、系统内存压力和 swap。
+
+树模式目前需要 Metal，不支持 SSD KV 存储或仅能处理前缀的 `keep` 回调。专家和 NGram 卸载与 SSD KV 是不同功能。目标状态布局和精度仍遵循 Slave，因此采用相同投机策略不意味着与 Splash 的候选、接受长度或吞吐完全一致。
