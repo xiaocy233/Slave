@@ -9,6 +9,150 @@ using namespace metal;
 using namespace mpp::tensor_ops;
 #pragma clang fp reassociate(off)
 
+// Splash AF4G64: one plane address per lane, four column chunks feeding both
+// K16 steps. Scale/bias and each packed word are loaded once per K32 group.
+kernel void sm_dflash_project_af4(device bfloat *input [[buffer(0)]],
+                                 device const uchar *weight [[buffer(1)]],
+                                 device float *output [[buffer(2)]],
+                                 constant uint *a [[buffer(3)]],
+                                 uint2 group [[threadgroup_position_in_grid]],
+                                 ushort tid [[thread_index_in_threadgroup]],
+                                 ushort sg [[simdgroup_index_in_threadgroup]]) {
+    const uint K=a[0], N=a[1], rows=a[2], col0=group.x*32, groups=K/32, row0=group.y*16;
+    input+=ulong(row0)*K;
+    constexpr auto desc=matmul2d_descriptor(16,32,16,false,true,false,
+                                           matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc,execution_simdgroup> mm;
+    auto x=tensor(input,extents<int,16,16>(),array<int,2>{1,int(K)});
+    auto first=mm.template get_right_input_cooperative_tensor<bfloat,half,float>();
+    auto second=mm.template get_right_input_cooperative_tensor<bfloat,half,float>();
+    auto sums=mm.template get_destination_cooperative_tensor<decltype(x),decltype(first),float>();
+    for (ushort e=0;e<sums.get_capacity();++e) sums[e]=0.0f;
+    const auto coord=first.get_multidimensional_index(ushort(0));
+    const uint chunk=uint(coord[0])/4, plane_row=col0%64+uint(coord[1]);
+    device const uchar *c0=weight+(ulong(col0/64)*groups*64+plane_row)*16;
+    device const uchar *cm=weight+ulong((N+63)/64*64)*K/2+
+                           (ulong(col0/64)*(groups/2)*64+plane_row)*4;
+    for (uint g=sg;g<groups;g+=8) {
+        device const uchar *g0=c0+ulong(g)*64*16, *gm=cm+ulong(g/2)*64*4;
+#pragma unroll
+        for (ushort j=0;j<4;++j) {
+            const uint word=((device const uint *)(g0+8*j*16))[chunk];
+            const uint meta=*((device const uint *)(gm+8*j*4));
+            const float scale=as_type<float>((meta&0xffffu)<<16), bias=as_type<float>(meta&0xffff0000u);
+            const uint4 pair=(uint4(word)>>uint4(0,4,8,12))&0x000f000fu;
+            half2 vals[4];
+#pragma unroll
+            for (ushort p=0;p<4;++p) {
+                const float2 code=float2(as_type<half2>(pair[p]|0x64006400u)-half2(1024));
+                vals[p]=half2(fma(code,float2(scale),float2(bias)));
+            }
+            const half4 lo=half4(vals[0],vals[1]), hi=half4(vals[2],vals[3]);
+#pragma unroll
+            for (ushort i=0;i<4;++i) { first[4*j+i]=lo[i]; second[4*j+i]=hi[i]; }
+        }
+        auto lo=tensor(input+g*32,extents<int,16,16>(),array<int,2>{1,int(K)});
+        mm.run(lo,first,sums);
+        auto hi=tensor(input+g*32+16,extents<int,16,16>(),array<int,2>{1,int(K)});
+        mm.run(hi,second,sums);
+    }
+    threadgroup float parts[8][16*32];
+#pragma unroll
+    for (ushort e=0;e<sums.get_capacity();++e) {
+        const auto ix=sums.get_multidimensional_index(e);
+        parts[sg][uint(ix[1])*32+uint(ix[0])]=sums[e];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint index=tid;index<min(16u,rows-row0)*32;index+=256) {
+        const uint row=index/32,col=col0+index%32;
+        if (col>=N) continue;
+        float sum=0.0f; for (ushort s=0;s<8;++s) sum+=parts[s][index];
+        output[ulong(row0+row)*N+col]=sum;
+    }
+}
+
+// Context injection: four independent M16 accumulators share each decoded
+// AF4 weight group, following Splash matrix_sums<...,4>. Each row keeps the
+// M16 K/reduction order. Guard absent fragments before any input access;
+// the input allocation is only rounded to 16, not 64 rows.
+kernel void sm_dflash_project_af4_m64(device bfloat *input [[buffer(0)]],
+                                 device const uchar *weight [[buffer(1)]],
+                                 device float *output [[buffer(2)]],
+                                 constant uint *a [[buffer(3)]],
+                                 uint2 group [[threadgroup_position_in_grid]],
+                                 ushort tid [[thread_index_in_threadgroup]],
+                                 ushort sg [[simdgroup_index_in_threadgroup]]) {
+    const uint K=a[0], N=a[1], rows=a[2], col0=group.x*32, groups=K/32, row0=group.y*64;
+    input+=ulong(row0)*K;
+    constexpr auto desc=matmul2d_descriptor(16,32,16,false,true,false,
+                                           matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc,execution_simdgroup> mm;
+    auto x=tensor(input,extents<int,16,16>(),array<int,2>{1,int(K)});
+    auto first=mm.template get_right_input_cooperative_tensor<bfloat,half,float>();
+    auto second=mm.template get_right_input_cooperative_tensor<bfloat,half,float>();
+    auto sums=mm.template get_destination_cooperative_tensor<decltype(x),decltype(first),float>();
+    auto s1=mm.template get_destination_cooperative_tensor<decltype(x),decltype(first),float>();
+    auto s2=mm.template get_destination_cooperative_tensor<decltype(x),decltype(first),float>();
+    auto s3=mm.template get_destination_cooperative_tensor<decltype(x),decltype(first),float>();
+    const auto each=[&](auto fn) __attribute__((always_inline)) {
+        fn(ushort(0),sums);
+        if(row0+16<rows) fn(ushort(1),s1);
+        if(row0+32<rows) fn(ushort(2),s2);
+        if(row0+48<rows) fn(ushort(3),s3);
+    };
+    each([&](ushort,thread auto &sum) __attribute__((always_inline)) {
+        for(ushort e=0;e<sum.get_capacity();++e)sum[e]=0.0f;
+    });
+    const auto coord=first.get_multidimensional_index(ushort(0));
+    const uint chunk=uint(coord[0])/4, plane_row=col0%64+uint(coord[1]);
+    device const uchar *c0=weight+(ulong(col0/64)*groups*64+plane_row)*16;
+    device const uchar *cm=weight+ulong((N+63)/64*64)*K/2+
+                           (ulong(col0/64)*(groups/2)*64+plane_row)*4;
+    for (uint g=sg;g<groups;g+=8) {
+        device const uchar *g0=c0+ulong(g)*64*16, *gm=cm+ulong(g/2)*64*4;
+#pragma unroll
+        for (ushort j=0;j<4;++j) {
+            const uint word=((device const uint *)(g0+8*j*16))[chunk];
+            const uint meta=*((device const uint *)(gm+8*j*4));
+            const float scale=as_type<float>((meta&0xffffu)<<16), bias=as_type<float>(meta&0xffff0000u);
+            const uint4 pair=(uint4(word)>>uint4(0,4,8,12))&0x000f000fu;
+            half2 vals[4];
+#pragma unroll
+            for (ushort p=0;p<4;++p) {
+                const float2 code=float2(as_type<half2>(pair[p]|0x64006400u)-half2(1024));
+                vals[p]=half2(fma(code,float2(scale),float2(bias)));
+            }
+            const half4 lo=half4(vals[0],vals[1]), hi=half4(vals[2],vals[3]);
+#pragma unroll
+            for (ushort i=0;i<4;++i) { first[4*j+i]=lo[i]; second[4*j+i]=hi[i]; }
+        }
+        each([&](ushort fi,thread auto &sum) __attribute__((always_inline)) {
+            auto lo=tensor(input+ulong(fi)*16*K+g*32,extents<int,16,16>(),array<int,2>{1,int(K)});
+            mm.run(lo,first,sum);
+            auto hi=tensor(input+ulong(fi)*16*K+g*32+16,extents<int,16,16>(),array<int,2>{1,int(K)});
+            mm.run(hi,second,sum);
+        });
+    }
+    threadgroup float parts[8][16*32];
+    each([&](ushort fi,thread auto &sum) __attribute__((always_inline)) {
+#pragma unroll
+        for(ushort e=0;e<sum.get_capacity();++e){
+            const auto ix=sum.get_multidimensional_index(e);
+            parts[sg][uint(ix[1])*32+uint(ix[0])]=sum[e];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint firstrow=row0+uint(fi)*16;
+        for(uint index=tid;index<min(16u,rows-firstrow)*32;index+=256){
+            const uint row=index/32,col=col0+index%32;
+            if(col<N){
+                float total=0;for(ushort s=0;s<8;++s)total+=parts[s][index];
+                output[ulong(firstrow+row)*N+col]=total;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    });
+}
+
 kernel void sm_dflash_pack_bf16(device const float *input [[buffer(0)]],
                                device bfloat *packed [[buffer(1)]],
                                constant uint *a [[buffer(2)]],

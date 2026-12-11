@@ -703,7 +703,10 @@ extern "C" void slave_metal_encode(ggml_metal_encoder_t encoder, const ggml_tens
         const auto &m = mpp_state(enc.device);
         const uint32_t a[]{uint32_t(t->src[1]->ne[0]), uint32_t(t->ne[0]), uint32_t(t->ne[1])};
         const bool context=op==SM_DFLASH_PROJECT_AF4 && t->op_params[7]==64;
-        [enc setComputePipelineState:context ? m.dflash_project_af4_m64 : op==SM_DFLASH_PROJECT_AF4 ? m.dflash_project_af4 : m.dflash_project_bf16];
+        auto projection = context ? m.dflash_project_af4_m64 :
+                          op == SM_DFLASH_PROJECT_AF4 ? m.dflash_project_af4 : m.dflash_project_bf16;
+        if (!projection) GGML_ABORT("Requested DFlash projection kernel is unavailable");
+        [enc setComputePipelineState:projection];
         [enc setBuffer:(id<MTLBuffer>)b[2].metal offset:b[2].offs atIndex:0];
         [enc setBuffer:(id<MTLBuffer>)b[1].metal offset:b[1].offs atIndex:1];
         [enc setBuffer:(id<MTLBuffer>)b[0].metal offset:b[0].offs atIndex:2];
