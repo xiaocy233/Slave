@@ -9,6 +9,8 @@
 #include "slave/inference.h"
 
 namespace slave {
+enum class DFlashStrategy { Tree, Linear };
+
 struct GenerationOptions {
     std::string model, draft, prompt, kv_ssd_dir, tune_profile;
     std::string reasoning_effort, tools_json;
@@ -22,6 +24,7 @@ struct GenerationOptions {
     bool cpu_kv = false, chat = false, thinking = false;
     bool no_online_tune = false;
     bool memory_report = false, draft_full_vocab = false;
+    DFlashStrategy dflash_strategy = DFlashStrategy::Tree;
     bool threads_explicit = false;
     bool expert_threads_explicit = false;
     bool prefetch_explicit = false;

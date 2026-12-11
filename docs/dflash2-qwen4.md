@@ -10,7 +10,6 @@
 python3 tools/convert_dflash2.py /path/to/DFlash2 /path/to/dflash2-bf16.gguf \
   --gguf-python /path/to/llama.cpp/gguf-py --quant bf16
 
-SLAVE_DFLASH_TREE=1 \
 SLAVE_DFLASH_MPP=1 \
 SLAVE_DFLASH_AF4=1 \
 SLAVE_DFLASH_AF4_CONTEXT=1 \
@@ -23,14 +22,18 @@ SLAVE_DFLASH_COMMIT_BATCH=1 \
 SLAVE_DFLASH_COST_WARM_ONLY=1 \
 ./build/slave-cli generate \
   --model /path/to/Qwen4-35B-A3B.gguf \
-  --draft /path/to/dflash2-bf16.gguf \
+  --draft /path/to/dflash2-bf16.gguf --dflash-strategy tree \
   --prompt '请计算 1+1，并简短解释。' --chat \
   --draft-tokens 7 --tokens 256 --ctx 550 --ubatch 2048
 ```
 
 模型分片时，`--model` 指向第一片。转换器拒绝覆盖已有输出，在发布 GGUF 前检查张量范围和 128 字节对齐。引擎检查转换版本、词表、目标架构、特征层和草稿维度。
 
-上述环境变量启用 Metal 树投机及草稿执行优化，不包含所有目标模型和专家缓存优化。未设置 `SLAVE_DFLASH_TREE` 时保留线性路径，`--draft-tokens` 可选择 1—7 个提案。树模式并行生成 7 个位置的候选，自适应选择最多 8 行目标验证（含 anchor）；接近上下文或输出上限时回到线性验证。
+`--dflash-strategy tree|linear` 选择投机策略，默认 `tree`，不再读取 `SLAVE_DFLASH_TREE`。`linear` 使用线性验证，`--draft-tokens` 可选择 1—7 个提案。`tree` 固定并行生成 7 个位置的候选，自适应选择最多 8 行目标验证（含 anchor）；接近上下文或输出上限时回到线性验证。MTP 不受此参数影响。
+
+上述环境变量仍控制草稿执行优化，不包含所有目标模型和专家缓存优化。选择树策略本身不会自动开启这些优化。完整作用与适用范围见 [环境变量说明](dflash-environment.md)。
+
+C++ Session 调用者通过 `GenerationOptions::dflash_strategy` 选择 `DFlashStrategy::Tree` 或 `Linear`，默认 Tree。此次保持已有 C API 结构体和按值返回的默认选项函数 ABI 不变；已有 C API 入口保持原来的线性默认行为。桌面测试驱动使用 C++ Session，支持同一策略参数。
 
 ## 草稿与目标验证
 
@@ -48,4 +51,4 @@ SLAVE_DFLASH_COST_WARM_ONLY=1 \
 
 `--memory-report` 在加载、Prefill 和 Decode 阶段输出 `SLAVE_MEMORY`，包含 Metal 已分配字节数、观察到的峰值及跳过的内置 MTP 字节数。Metal 分配包含映射权重，不等于精确物理驻留量。预算监控应同时记录 Metal 分配、进程 footprint、系统内存压力和 swap。
 
-树模式目前需要 Metal，不支持 SSD KV 存储或仅能处理前缀的 `keep` 回调。专家和 NGram 卸载与 SSD KV 是不同功能。目标状态布局和精度仍遵循 Slave，因此采用相同投机策略不意味着与 Splash 的候选、接受长度或吞吐完全一致。
+树模式目前需要 Metal、GPU KV 和内部专家放置，不支持 SSD KV 存储，以及 `host_kv`、`place` 或仅能处理前缀的 `keep` 回调。CPU/CUDA 或这些不兼容配置应显式使用 `--dflash-strategy linear`；不会静默切换策略。专家和 NGram 卸载与 SSD KV 是不同功能。目标状态布局和精度仍遵循 Slave，因此采用相同投机策略不意味着与 Splash 的候选、接受长度或吞吐完全一致。

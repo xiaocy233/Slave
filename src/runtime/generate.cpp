@@ -324,22 +324,28 @@ struct Session::State {
                     adaptive_dflash_chain = df2 && devices.gpu && std::strcmp(adaptive, "0") != 0;
 #endif
                 taps = draft_weights->integers(draft_weights->architecture.key("target_layers"));
+                if (df2 && o.dflash_strategy == DFlashStrategy::Tree) {
 #ifdef SLAVE_HAS_METAL
-                if (const char *tree = std::getenv("SLAVE_DFLASH_TREE"))
-                    tree_dflash = df2 && devices.gpu && std::strcmp(tree, "0") != 0;
-                if (tree_dflash) {
+                    if (!devices.gpu)
+                        throw std::invalid_argument("DFlash tree requires Metal; use --dflash-strategy linear on CPU");
+                    if (o.cpu_kv || cb.host_kv || cb.place)
+                        throw std::invalid_argument("DFlash tree requires GPU KV and internal expert placement; use --dflash-strategy linear");
+                    tree_dflash = true;
                     width = 7;
                     adaptive_dflash_chain = false;
                     if (!o.kv_ssd_dir.empty() || cb.keep)
-                        throw std::invalid_argument("DFlash tree does not support SSD KV or a prefix-only draft callback");
-                }
+                        throw std::invalid_argument("DFlash tree does not support SSD KV or a prefix-only draft callback; use --dflash-strategy linear");
+#else
+                    throw std::invalid_argument("DFlash tree requires a Metal build; use --dflash-strategy linear");
 #endif
+                }
                 mask = draft_weights->number("tokenizer.ggml.mask_token_id");
                 width = std::min(width, draft_weights->number(draft_weights->architecture.key("block_size")) - 1);
                 if (width < 1 || taps.empty() || mask < 0 || mask >= vocab.size())
                     throw std::runtime_error("Invalid DFlash metadata");
                 if (df2 && o.memory_report)
-                    std::fprintf(stderr, "SLAVE_DFLASH_POLICY proposals=%d selection=%s\n", width,
+                    std::fprintf(stderr, "SLAVE_DFLASH_POLICY strategy=%s proposals=%d selection=%s\n",
+                                 tree_dflash ? "tree" : "linear", width,
                                  tree_dflash ? "splash-tree" : adaptive_dflash_chain ? "adaptive-chain" : o.width < 0 ? "memory-aware-default" : "explicit");
             }
         }
@@ -506,7 +512,8 @@ struct Session::State {
 #endif
         auto create_runners = [&](int ctx, int rows, bool measure_only = false) {
             target = std::make_unique<Runner>(devices, model, model, ctx, width, o.cpu_kv, cb, taps,
-                                              nullptr, split.get(), mtp, rows, grow_q4_context, kv_ssd, measure_only);
+                                              nullptr, split.get(), mtp, rows, grow_q4_context, kv_ssd,
+                                              measure_only, tree_dflash);
             if (draft_weights)
                 draft = std::make_unique<Runner>(devices, *draft_weights, model, ctx, 0, o.cpu_kv, cb,
                                                  std::span<const int>{}, &target->memory, nullptr, false,

@@ -45,7 +45,8 @@ struct Memory {
     Memory(Devices &, const Weights &, const Shape &, int capacity, int snapshots, bool host_kv,
            std::span<const int> capture, bool capture_final, const slave_callbacks &, bool is_draft,
            int prefill_rows = prefill_chunk, bool growing = false,
-           std::shared_ptr<QsaSsdStore> ssd = nullptr, bool measure_only = false);
+           std::shared_ptr<QsaSsdStore> ssd = nullptr, bool measure_only = false,
+           bool tree_verification = false);
     void copy_to(Memory &, int live_positions) const;
     void reset();
 };
@@ -201,7 +202,8 @@ class Runner {
     Runner(Devices &, Weights &, Weights &, int cap, int width, bool cpu_kv, const slave_callbacks &,
            std::span<const int> taps, const Memory *source = nullptr, Experts *split = nullptr,
            bool capture_final = false, int prefill_rows = prefill_chunk, bool growing = false,
-           std::shared_ptr<QsaSsdStore> kv_ssd = nullptr, bool measure_only = false);
+           std::shared_ptr<QsaSsdStore> kv_ssd = nullptr, bool measure_only = false,
+           bool tree_verification = false);
     std::vector<int> run(Pass, int pos, int rollback, std::span<const int>,
                          std::vector<float> *confidence = nullptr, Runner *draft = nullptr,
                          int seed_offset = 0);

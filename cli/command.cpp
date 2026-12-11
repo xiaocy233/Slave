@@ -166,6 +166,8 @@ int gguf_command(int argc, char **argv) {
                    "                         default: embedded MTP when present, otherwise history "
                    "lookup\n"
                    "  --draft-tokens N       maximum proposals per round, 0..15 (0: target only)\n"
+                   "  --dflash-strategy S    Qwen4 DFlash2 strategy: tree (default) or linear\n"
+                   "                         tree uses 7 draft positions; requires Metal\n"
                    "  --draft-full-vocab     disable DFlash2's recent-text vocabulary subset\n"
                    "  --memory-report        log Metal allocations at startup and during generation\n"
                    "  --tokens N --ctx N     generation limit and context capacity (defaults: 32, 512)\n"
@@ -230,6 +232,12 @@ int gguf_command(int argc, char **argv) {
             o.model = v;
         else if (key == "--draft")
             o.draft = v;
+        else if (key == "--dflash-strategy") {
+            const std::string_view strategy(v);
+            if (strategy == "tree") o.dflash_strategy = DFlashStrategy::Tree;
+            else if (strategy == "linear") o.dflash_strategy = DFlashStrategy::Linear;
+            else throw std::invalid_argument("--dflash-strategy must be tree or linear");
+        }
         else if (key == "--prompt")
             o.prompt = v;
         else if (key == "--prompt-file")

@@ -35,7 +35,8 @@ extern "C" { GGML_BACKEND_API void slave_cuda_record_only(bool active); }
 namespace slave::native {
 Memory::Memory(Devices &d, const Weights &w, const Shape &s, int cap, int width, bool host_kv,
                std::span<const int> taps, bool capture_final, const slave_callbacks &cb, bool is_draft,
-               int prefill_rows, bool growing, std::shared_ptr<QsaSsdStore> ssd, bool measure_only)
+               int prefill_rows, bool growing, std::shared_ptr<QsaSsdStore> ssd, bool measure_only,
+               bool tree_verification)
     : fast_arena(arena((9 * size_t(s.layers) + 8) * ggml_tensor_overhead())),
       host_arena(arena((3 * size_t(s.layers) + 8) * ggml_tensor_overhead())), kv_ssd(std::move(ssd)),
       layers(s.layers), capacity(cap), slots(width + 1) {
@@ -46,7 +47,7 @@ Memory::Memory(Devices &d, const Weights &w, const Shape &s, int cap, int width,
             int conv_slots=slots;
 #ifdef SLAVE_HAS_METAL
             const char*cf=std::getenv("SLAVE_GDN_CONV_FUSION"),*cn=std::getenv("SLAVE_GDN_TREE_CONV_NORM");
-            if(d.gpu && !is_draft && width==7 && s.hc>1 && s.state_dim==128 &&
+            if(tree_verification && d.gpu && !is_draft && width==7 && s.hc>1 && s.state_dim==128 &&
                cf && std::atoi(cf)>0 && cn && std::atoi(cn)>0)++conv_slots;
 #endif
             // Tree fusion reads committed history at slot zero while all
@@ -137,11 +138,8 @@ Memory::Memory(Devices &d, const Weights &w, const Shape &s, int cap, int width,
                                        (kernel->ne[0] - 1) * s.ngram * s.hc * s.hidden, slots);
         }
 #ifdef SLAVE_HAS_METAL
-        if (l.pooled_index_keys && !is_draft && width == 7) {
-            const char *tree = std::getenv("SLAVE_DFLASH_TREE");
-            if (tree && std::strcmp(tree, "0") != 0)
-                l.tree_index_keys = ggml_new_tensor_2d(fast_arena.get(), GGML_TYPE_F32, s.index_dim, slots);
-        }
+        if (tree_verification && l.pooled_index_keys && !is_draft && width == 7)
+            l.tree_index_keys = ggml_new_tensor_2d(fast_arena.get(), GGML_TYPE_F32, s.index_dim, slots);
 #endif
     }
     for (int i : taps) {
@@ -1926,10 +1924,10 @@ std::vector<int> Plan::run(int pos, int back, std::span<const int> tokens, std::
 Runner::Runner(Devices &d, Weights &m, Weights &t, int cap, int width, bool host_kv,
                const slave_callbacks &cb, std::span<const int> taps, const Memory *src, Experts *ex,
                bool capture_final, int prefill_rows, bool growing, std::shared_ptr<QsaSsdStore> kv_ssd,
-               bool measure_only)
+               bool measure_only, bool tree_verification)
     : devices(d), model(m), target(t), source(src), split(ex), shape(m, src && !m.architecture.feature_draft()),
       memory(d, m, shape, cap, width, host_kv, taps, capture_final, cb, src != nullptr,
-             prefill_rows, growing, std::move(kv_ssd), measure_only) {}
+             prefill_rows, growing, std::move(kv_ssd), measure_only, tree_verification) {}
 Runner::~Runner() {
     wait_ple_prefetch();
 }
