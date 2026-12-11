@@ -55,16 +55,7 @@ size_t metal_host_reclaimable_bytes(size_t page) {
 namespace {
 
 bool dedup_rows(int rows) {
-    static const bool all = [] {
-        const char *value = std::getenv("SLAVE_EXPERT_OVERLAP8");
-        return value && std::atoi(value) > 0;
-    }();
-    if (all && rows >= 1 && rows <= 8) return true;
-    static const bool eight = [] {
-        const char *value = std::getenv("SLAVE_EXPERT_DEDUP8");
-        return value && std::strcmp(value, "0") != 0;
-    }();
-    return rows == 4 || (rows == 8 && eight);
+    return rows >= 1 && rows <= 8;
 }
 // GPU hit descriptors and CPU miss descriptors must not share the boundary
 // cache line. Partial groups otherwise place the CPU table inside the last
@@ -73,11 +64,7 @@ static int expert_job_storage_rows(int rows) {
     return (rows + 3) / 4 * 4;
 }
 bool direct_rows(int rows) {
-    static const bool wide = [] {
-        const char *value = std::getenv("SLAVE_EXPERT_DIRECT8");
-        return value && std::atoi(value) > 0;
-    }();
-    return rows >= 1 && (rows <= 4 || dedup_rows(rows) || (wide && rows <= 8));
+    return rows >= 1 && rows <= 8;
 }
 
 bool zero_spill_type(ggml_type t) {
@@ -155,21 +142,12 @@ class ShardFiles {
         const int slot = int(rr.fetch_add(1, std::memory_order_relaxed) % fds_per_shard);
         const int fd = fds[slot] >= 0 ? fds[slot] : fds[0];
         auto *out = static_cast<char *>(dst);
-        // Read into the final shared expert slot, as Splash's WeightSource
-        // does. F_NOCACHE avoids retaining a second weight copy in the file
-        // cache; macOS pread accepts unaligned offsets and destinations.
-        // Keep the aligned bounce path selectable for I/O regressions.
-        static const bool direct_read = [] {
-            const char *value = std::getenv("SLAVE_EXPERT_DIRECT_READ");
-            return !value || std::strcmp(value, "0") != 0;
-        }();
-        static const bool aligned_io = [] {
-            const char *value = std::getenv("SLAVE_EXPERT_ALIGNED_IO");
-            return value && std::atoi(value)>0;
-        }();
+        // Retain unaligned direct reads as an inactive alternative. Decode
+        // uses system-page-aligned I/O, with a bounce buffer when required.
+        constexpr bool direct_read = false;
         const bool decoded=direct_decode.load(std::memory_order_relaxed);
-        const size_t alignment=aligned_io&&decoded?size_t(getpagesize()):io_align;
-        if (direct_read && decoded && !aligned_io)
+        const size_t alignment=decoded?size_t(getpagesize()):io_align;
+        if (direct_read && decoded)
             return pread_full(fd, out, bytes, offset);
         const size_t off_rem = offset & (alignment - 1);
 
@@ -221,9 +199,9 @@ struct Matrix {
     bool plane_storage=false;
     int native_shard=-1;
 
-    void bind(const Weights &m, ShardFiles &files, Tensor *w, ggml_context *c, int slots) {
+    void bind(const Weights &m, ShardFiles &files, Tensor *w, ggml_context *c, int slots, bool plane_layout) {
         weight = w;
-        resident = (c && slots) ? expert_planes::mark(ggml_new_tensor_3d(c, w->type, w->ne[0], w->ne[1], slots)) : nullptr;
+        resident = (c && slots) ? expert_planes::mark(ggml_new_tensor_3d(c, w->type, w->ne[0], w->ne[1], slots), plane_layout) : nullptr;
         traits = ggml_get_type_traits_cpu(w->type);
         if (!traits->vec_dot || !ggml_get_type_traits_cpu(traits->vec_dot_type)->from_float)
             throw std::runtime_error("Unsupported CPU expert type " + std::string(ggml_type_name(w->type)));
@@ -231,7 +209,7 @@ struct Matrix {
                        ? quantize_q8_k_exact
                        : ggml_get_type_traits_cpu(traits->vec_dot_type)->from_float;
         auto src = m.tensor_source(*w);
-        plane_storage=expert_planes::requested()&&expert_planes::supported(w->type);
+        plane_storage=plane_layout;
         std::string path=src.path;
         if(plane_storage){
             if(w->ne[0]%256||w->ne[1]%64)throw std::runtime_error("Unsupported expert plane dimensions");
@@ -775,6 +753,7 @@ class MetalExperts final : public Experts {
     int workspace_rows = 0;
     int base_cap = 0;
     bool manual_slots = false, seed_decode_chunk = false;
+    bool plane_layout = false;
     size_t prefill_graph_bytes = size_t{640} << 20;
     size_t decode_graph_bytes = size_t{640} << 20;
     size_t startup_proven_limit = 0;
@@ -1880,7 +1859,7 @@ class MetalExperts final : public Experts {
         // The scheduler inspects placement and strides only. Never execute these tensors.
         auto descriptor = [&](Tensor *weight, int count) -> Tensor * {
             if (!count) return nullptr;
-            auto *t = expert_planes::mark(ggml_new_tensor_3d(descriptors.get(), weight->type, weight->ne[0], weight->ne[1], count));
+            auto *t = expert_planes::mark(ggml_new_tensor_3d(descriptors.get(), weight->type, weight->ne[0], weight->ne[1], count), plane_layout);
             t->buffer = marker.get();
             t->data = weight->data;
             return t;
@@ -1938,6 +1917,13 @@ class MetalExperts final : public Experts {
         for (int i = 0; i < n_layers; ++i)
             weights.push_back({m.get(m.layer_name(i, names.gate)), m.get(m.layer_name(i, names.up)),
                                m.get(m.layer_name(i, names.down))});
+        // Use one consistent layout for all pool and staging tensors. Unsupported
+        // formats, shapes or devices retain the native expert path.
+        plane_layout = top == 8 && hidden % 256 == 0 && inner % 256 == 0 &&
+            sm_device_has_mpp_k4() && std::all_of(weights.begin(), weights.end(), [](const auto &w) {
+                return w[0]->type == w[1]->type && expert_planes::supported(w[0]) &&
+                       expert_planes::supported(w[1]) && expert_planes::supported(w[2]);
+            });
         auto buft = ggml_backend_get_default_buffer_type(gpu);
         const size_t page = getpagesize();
         if (cap < 0) {
@@ -2003,6 +1989,16 @@ class MetalExperts final : public Experts {
             logger(GGML_LOG_LEVEL_INFO, line, user);
         }
 
+        if (plane_layout) {
+            std::vector<std::string> prepared;
+            for (const auto &layer : weights) for (const auto *weight : layer) {
+                const auto source = m.tensor_source(*weight).path;
+                if (std::find(prepared.begin(), prepared.end(), source) != prepared.end()) continue;
+                expert_planes::prepare_cache(source);
+                prepared.push_back(source);
+            }
+        }
+
         for (int i = 0; i < n_layers; ++i) {
             auto &l = *layers.emplace_back(std::make_unique<Layer>());
             l.index = i;
@@ -2014,9 +2010,9 @@ class MetalExperts final : public Experts {
                 l.arena_ctx = arena(8 * ggml_tensor_overhead());
 
             ggml_context *bind_ctx = pooled_layer ? nullptr : l.arena_ctx.get();
-            l.gate.bind(m, shard_files, m.get(m.layer_name(i, names.gate)), bind_ctx, l.slots_count);
-            l.up.bind(m, shard_files, m.get(m.layer_name(i, names.up)), bind_ctx, l.slots_count);
-            l.down.bind(m, shard_files, m.get(m.layer_name(i, names.down)), bind_ctx, l.slots_count);
+            l.gate.bind(m, shard_files, m.get(m.layer_name(i, names.gate)), bind_ctx, l.slots_count, plane_layout);
+            l.up.bind(m, shard_files, m.get(m.layer_name(i, names.up)), bind_ctx, l.slots_count, plane_layout);
+            l.down.bind(m, shard_files, m.get(m.layer_name(i, names.down)), bind_ctx, l.slots_count, plane_layout);
 
             auto *g = l.gate.weight, *u = l.up.weight, *d = l.down.weight;
             if (g->ne[0] != hidden || d->ne[1] != hidden || g->ne[1] != inner || d->ne[0] != inner ||
@@ -2026,13 +2022,8 @@ class MetalExperts final : public Experts {
 
             l.supports_zero_spill = g->type == u->type && zero_spill_type(g->type) && zero_spill_type(d->type) &&
                                     hidden % 256 == 0 && inner % 256 == 0;
-            if(expert_planes::requested() &&
-               (!l.gate.plane_storage || !l.up.plane_storage || !l.down.plane_storage ||
-                !l.supports_zero_spill || !sm_device_has_mpp_k4()))
-                throw std::runtime_error("Expert planes require supported gate/up/down formats and a Metal MPP device");
-
             if (!pooled_layer) {
-                const bool static_prefix = l.slots_count > 0 && !movable && !expert_planes::requested() && (pin_layers < 0 || cap == total);
+                const bool static_prefix = l.slots_count > 0 && !movable && !plane_layout && (pin_layers < 0 || cap == total);
                 if (static_prefix) {
                     for (auto *w : {&l.gate, &l.up, &l.down})
                         w->map_prefix(gpu);
@@ -2081,7 +2072,7 @@ class MetalExperts final : public Experts {
                 sp.max_slots = sp.slots_count;
                 auto alloc_pool_mat = [&](Arena &ar, Buffer &buf, Tensor *&res, const Tensor *w) {
                     ar = arena(4 * ggml_tensor_overhead());
-                    res = expert_planes::mark(ggml_new_tensor_3d(ar.get(), w->type, w->ne[0], w->ne[1], sp.slots_count));
+                    res = expert_planes::mark(ggml_new_tensor_3d(ar.get(), w->type, w->ne[0], w->ne[1], sp.slots_count), plane_layout);
                     buf.reset(ggml_backend_alloc_ctx_tensors(ar.get(), gpu));
                     if (!buf)
                         throw std::runtime_error("Cannot allocate pooled Metal expert slots");
@@ -2239,7 +2230,7 @@ class MetalExperts final : public Experts {
             BankLayout bank(buft, weights, l.staging_slots);
             offs.push_back(bank.offsets);
             auto tensor = [&](Tensor *w) {
-                return expert_planes::mark(ggml_new_tensor_3d(staging_arena.get(), w->type, w->ne[0], w->ne[1], bank.slots));
+                return expert_planes::mark(ggml_new_tensor_3d(staging_arena.get(), w->type, w->ne[0], w->ne[1], bank.slots), plane_layout);
             };
             l.staging_gate = tensor(weights[0]);
             l.staging_up = tensor(weights[1]);
@@ -2367,11 +2358,7 @@ class MetalExperts final : public Experts {
     }
 
     static void prepare_pool_remap(PoolMapping *mapping, Tensor *res, const Tensor *w, int new_s) {
-        static const bool enabled = [] {
-            const char *value = std::getenv("SLAVE_EXPERT_REMAP_POOL");
-            return value && std::atoi(value) > 0;
-        }();
-        if (enabled && mapping && !mapping->data && res && new_s > res->ne[2])
+        if (mapping && !mapping->data && res && new_s > res->ne[2])
             mapping->adopt(res->data, ggml_nbytes(res), size_t(1024) * w->nb[2]);
     }
 
@@ -2379,7 +2366,7 @@ class MetalExperts final : public Experts {
                             PoolMapping *mapping = nullptr) {
         const size_t bytes = size_t(copy_s) * w->nb[2];
         auto next_arena = arena(4 * ggml_tensor_overhead());
-        auto *next = expert_planes::mark(ggml_new_tensor_3d(next_arena.get(), w->type, w->ne[0], w->ne[1], new_s));
+        auto *next = expert_planes::mark(ggml_new_tensor_3d(next_arena.get(), w->type, w->ne[0], w->ne[1], new_s), plane_layout);
 
         prepare_pool_remap(mapping, res, w, new_s);
         if (mapping && mapping->data) {
@@ -2509,35 +2496,10 @@ class MetalExperts final : public Experts {
             jobs.push_back({&sp, 2, l0.down.weight, new_s, old_s, false});
         }
 
-        // The two-matrix waves below limit simultaneous old/new physical
-        // copies. Page-sharing remaps do not create those copies: each job
-        // releases its old Metal view before registering its new prefix.
-        // Submit those independent mappings to the existing worker pool;
-        // unsuccessful adoptions keep the bounded copying fallback below.
-        const char *remap_batch=std::getenv("SLAVE_EXPERT_REMAP_BATCH");
-        if (remap_batch && std::atoi(remap_batch)>0) {
-            struct RemapContext { MetalExperts *self; std::vector<PoolResizeJob> *jobs; } context{this,&jobs};
-            pool.run(jobs.size(), [](void *opaque,size_t index) {
-                auto &context=*static_cast<RemapContext *>(opaque);
-                auto &job=(*context.jobs)[index];
-
-                auto &sp=*job.sp;
-                auto &mapping=job.part==0?sp.gate_mapping:job.part==1?sp.up_mapping:sp.down_mapping;
-                auto &ar=job.part==0?sp.gate_arena:job.part==1?sp.up_arena:sp.down_arena;
-                auto &buf=job.part==0?sp.gate_buf:job.part==1?sp.up_buf:sp.down_buf;
-                auto &res=job.part==0?sp.gate_res:job.part==1?sp.up_res:sp.down_res;
-                prepare_pool_remap(&mapping,res,job.w,job.new_s);
-                if (!mapping.data) return;
-                context.self->resize_pool_matrix(ar,buf,res,job.w,job.new_s,job.old_s,&mapping);
-                job.done=true;
-            },&context);
-        }
-
         // Process 2 pool matrices per wave (<= 550 MiB transient overlap -> zero swap pressure on 16 GiB Macs),
         // while using all 12 CPU threads to fault/copy pages across the pair and release old buffers in parallel.
         for (size_t base = 0; base < jobs.size(); base += 2) {
             const size_t batch = std::min<size_t>(2, jobs.size() - base);
-            if (std::all_of(jobs.begin()+base,jobs.begin()+base+batch,[](const auto &job){return job.done;})) continue;
             Arena next_arenas[2];
             Buffer direct_bufs[2];
             Tensor *next_tensors[2]{};
@@ -2557,7 +2519,6 @@ class MetalExperts final : public Experts {
             pool.run(batch, [](void *opaque, size_t idx) {
                 auto &ac = *static_cast<AllocPairCtx *>(opaque);
                 auto &jb = ac.slice[idx];
-                if (jb.done) return;
 
                 SlotPool &sp = *jb.sp;
                 PoolMapping &mapping = jb.part == 0 ? sp.gate_mapping : jb.part == 1 ? sp.up_mapping : sp.down_mapping;
@@ -2575,7 +2536,7 @@ class MetalExperts final : public Experts {
                 ac.bytes[idx] = size_t(jb.old_s) * jb.w->nb[2];
                 ac.srcs[idx] = res->data;
                 ac.arenas[idx] = arena(4 * ggml_tensor_overhead());
-                ac.tensors[idx] = expert_planes::mark(ggml_new_tensor_3d(ac.arenas[idx].get(), jb.w->type, jb.w->ne[0], jb.w->ne[1], jb.new_s));
+                ac.tensors[idx] = expert_planes::mark(ggml_new_tensor_3d(ac.arenas[idx].get(), jb.w->type, jb.w->ne[0], jb.w->ne[1], jb.new_s), ac.self->plane_layout);
                 ac.bufs[idx].reset(ggml_backend_alloc_ctx_tensors(ac.arenas[idx].get(), ac.self->saved_gpu));
                 if (ac.bufs[idx])
                     ggml_backend_buffer_set_usage(ac.bufs[idx].get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
@@ -2795,11 +2756,11 @@ class MetalExperts final : public Experts {
             l->slots.resize(next_cap);
             l->arena_ctx = arena(8 * ggml_tensor_overhead());
             l->gate.resident = expert_planes::mark(ggml_new_tensor_3d(l->arena_ctx.get(), l->gate.weight->type,
-                                                  l->gate.weight->ne[0], l->gate.weight->ne[1], next_cap));
+                                                  l->gate.weight->ne[0], l->gate.weight->ne[1], next_cap), plane_layout);
             l->up.resident = expert_planes::mark(ggml_new_tensor_3d(l->arena_ctx.get(), l->up.weight->type,
-                                                l->up.weight->ne[0], l->up.weight->ne[1], next_cap));
+                                                l->up.weight->ne[0], l->up.weight->ne[1], next_cap), plane_layout);
             l->down.resident = expert_planes::mark(ggml_new_tensor_3d(l->arena_ctx.get(), l->down.weight->type,
-                                                  l->down.weight->ne[0], l->down.weight->ne[1], next_cap));
+                                                  l->down.weight->ne[0], l->down.weight->ne[1], next_cap), plane_layout);
             l->resident_buf.reset(ggml_backend_alloc_ctx_tensors(l->arena_ctx.get(), saved_gpu));
             if (!l->resident_buf)
                 throw std::runtime_error("Cannot reallocate trimmed Metal expert slots");
@@ -2902,11 +2863,11 @@ class MetalExperts final : public Experts {
 
             l.arena_ctx = arena(8 * ggml_tensor_overhead());
             l.gate.resident = expert_planes::mark(ggml_new_tensor_3d(l.arena_ctx.get(), l.gate.weight->type,
-                                                 l.gate.weight->ne[0], l.gate.weight->ne[1], target_cap));
+                                                 l.gate.weight->ne[0], l.gate.weight->ne[1], target_cap), plane_layout);
             l.up.resident = expert_planes::mark(ggml_new_tensor_3d(l.arena_ctx.get(), l.up.weight->type,
-                                               l.up.weight->ne[0], l.up.weight->ne[1], target_cap));
+                                               l.up.weight->ne[0], l.up.weight->ne[1], target_cap), plane_layout);
             l.down.resident = expert_planes::mark(ggml_new_tensor_3d(l.arena_ctx.get(), l.down.weight->type,
-                                                 l.down.weight->ne[0], l.down.weight->ne[1], target_cap));
+                                                 l.down.weight->ne[0], l.down.weight->ne[1], target_cap), plane_layout);
             l.resident_buf.reset(ggml_backend_alloc_ctx_tensors(l.arena_ctx.get(), gpu));
             if (!l.resident_buf)
                 throw std::runtime_error("Cannot restore Metal expert slots after prefill");
@@ -3027,8 +2988,7 @@ class MetalExperts final : public Experts {
         if (!ggml_is_contiguous(x)) return nullptr;
         if(expert_planes::marked(l.gate.resident)){
             if(auto *mixed=metal_hc_expert_half(c,x)) x=mixed;
-            const char*direct=std::getenv("SLAVE_EXPERT_DIRECT_INPUT");
-            if(direct&&std::atoi(direct)>0&&x->ne[1]<8)x=ggml_pad(c,x,0,8-x->ne[1],0,0);
+            if(x->ne[1]<8)x=ggml_pad(c,x,0,8-x->ne[1],0,0);
             if(x->type!=GGML_TYPE_F16)x=ggml_cast(c,x,GGML_TYPE_F16);
         }
 
@@ -3229,8 +3189,7 @@ class MetalExperts final : public Experts {
     int resident_slots() const override { return cap; }
     void decode_io(bool enabled) override {
         shard_files.decode_io(enabled);
-        const char *arc_env=std::getenv("SLAVE_EXPERT_ARC");
-        if(enabled && arc_env && std::atoi(arc_env)>0 && cpu_cap==0){
+        if(enabled && cpu_cap==0){
             for(auto&l:layers)l->finish_prefetch_gpu_map();
             for(auto&ptr:slot_pools){auto&sp=*ptr;sp.recycle_serial=1;
                 sp.recycling=std::make_unique<splash::model::SlotRecycler>(sp.slots_count);

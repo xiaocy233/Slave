@@ -3,27 +3,12 @@
 #include "ggml-metal-device.h"
 #include "ggml.h"
 #include <cstdio>
-#include <cstdlib>
-static int slave_expert_lanes(bool down) {
-    static const int gate = [] {
-        const char *value = std::getenv("SLAVE_EXPERT_GATE_LANES");
-        const int n = value ? std::atoi(value) : 32;
-        return n == 1 || n == 2 || n == 4 || n == 8 || n == 16 ? n : 32;
-    }();
-    static const int projection = [] {
-        const char *value = std::getenv("SLAVE_EXPERT_DOWN_LANES");
-        const int n = value ? std::atoi(value) : 32;
-        return n == 1 || n == 2 || n == 4 || n == 8 || n == 16 ? n : 32;
-    }();
-    return down ? projection : gate;
-}
 static void slave_gate_up(ggml_metal_library_t lib, ggml_metal_encoder_t enc, const ggml_tensor *t,
                           const ggml_metal_buffer_id *buffers) {
     char name[64];
-    const int lanes = slave_expert_lanes(t->op_params[6] == SM_DOWN_EXPS);
-    const char *suffix = lanes == 1 ? "_l1" : lanes == 2 ? "_l2" : lanes == 4 ? "_l4" :
-                         lanes == 8 ? "_l8" : lanes == 16 ? "_l16" : "";
-    const int tile = 128 / lanes;
+    constexpr int lanes = 8;
+    constexpr const char *suffix = "_l8";
+    constexpr int tile = 128 / lanes;
     if (t->op_params[6] == SM_DOWN_EXPS) {
         const char *type = ggml_type_name(t->src[1]->type);
         std::snprintf(name, sizeof(name), "sm_down_%s%s", type, suffix);

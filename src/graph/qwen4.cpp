@@ -197,8 +197,7 @@ Tensor *Plan::mix(Tensor *&x, int i, std::string name, Tensor **inject, Tensor *
     if(up_plane && rows>=1 && rows<=8 && devices.gpu && !mem.host_buffer &&
        s.hidden==2048 && s.hc==4 && up->ne[0]==256 && up->ne[1]==8192 &&
        up->type==GGML_TYPE_Q8_0 && ggml_is_contiguous(normalized)){
-        const char *packed_expert=std::getenv("SLAVE_HC_EXPERT_PACK");
-        const bool pack=name=="hc_ffn" && pass==Pass::Verify && packed_expert && std::atoi(packed_expert)>0;
+        const bool pack=name=="hc_ffn" && pass==Pass::Verify;
         auto *out=metal_hc_planes_mix(c,up_plane,lo,normalized,pack);
         auto *producer=out->view_src?out->view_src:out;
         ggml_backend_sched_set_tensor_backend(sched,producer->src[1],devices.fast());

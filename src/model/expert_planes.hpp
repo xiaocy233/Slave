@@ -5,17 +5,19 @@
 #include "backend/metal/splash/QuantFormat.h"
 #include <cstdint>
 #include <cstring>
-#include <cstdlib>
 #include <filesystem>
 #include <stdexcept>
 #include <vector>
 #include <sys/stat.h>
 namespace slave::native::expert_planes {
 inline constexpr int tensor_tag=0x53504c31;
-inline bool requested(){const char*v=std::getenv("SLAVE_EXPERT_PLANES");return v&&std::atoi(v)>0;}
 inline bool supported(ggml_type t){return t==GGML_TYPE_IQ3_XXS||t==GGML_TYPE_IQ3_S||t==GGML_TYPE_IQ2_S||t==GGML_TYPE_IQ4_XS||t==GGML_TYPE_Q4_K||t==GGML_TYPE_Q5_K;}
+inline bool supported(const ggml_tensor *t) {
+    return t && supported(t->type) && ggml_is_contiguous(t) &&
+           t->ne[0] % 256 == 0 && t->ne[1] % 64 == 0 && t->ne[3] == 1;
+}
 inline bool marked(const ggml_tensor*t){return t&&t->op_params[15]==tensor_tag;}
-inline ggml_tensor*mark(ggml_tensor*t){if(t&&requested()&&supported(t->type))t->op_params[15]=tensor_tag;return t;}
+inline ggml_tensor*mark(ggml_tensor*t, bool plane_layout){if(plane_layout&&supported(t))t->op_params[15]=tensor_tag;return t;}
 inline size_t bytes(ggml_type t,size_t k,size_t n){auto f=kQuantFormats[gguf_format_of(t)];return n*(k/32*(f.plane0_bytes+f.plane1_bytes)+k/32/f.meta_groups*f.meta_bytes);}
 inline std::vector<uint8_t>pack(const void*source,ggml_type type,uint32_t K,uint32_t N){
  if(!supported(type)||K%256||N%64)throw std::runtime_error("Unsupported expert plane shape");
@@ -48,5 +50,10 @@ inline std::vector<uint8_t>pack(const void*source,ggml_type type,uint32_t K,uint
 }
 struct CacheHeader {char magic[16];uint64_t source_bytes,mtime_sec,mtime_nsec;uint64_t reserved[3];};
 inline CacheHeader header(const struct stat&s){CacheHeader h{};std::memcpy(h.magic,"SLAVE-EXPERT-P1",15);h.source_bytes=s.st_size;h.mtime_sec=s.st_mtimespec.tv_sec;h.mtime_nsec=s.st_mtimespec.tv_nsec;return h;}
-inline std::filesystem::path cache_path(const std::string&source){const char*v=std::getenv("SLAVE_EXPERT_PLANES_DIR");auto p=std::filesystem::path(source);return (v?std::filesystem::path(v):p.parent_path()/".slave-expert-planes-v1")/p.filename();}
+inline std::filesystem::path cache_path(const std::string &source) {
+    const auto p = std::filesystem::path(source);
+    return p.parent_path() / ".slave-expert-planes-v1" / p.filename();
+}
+// Prepare once per shard; readers only see atomically published complete files.
+void prepare_cache(const std::string &source);
 }

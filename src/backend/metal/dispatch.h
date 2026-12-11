@@ -69,7 +69,9 @@ enum slave_metal_op {
     SM_ROUTER_BF16_F32,
     SM_TREE_COMMIT_BATCH,
     SM_GDN_TREE_CONV_GATE,
-    SM_DFLASH_FEATURE_PACK
+    SM_DFLASH_FEATURE_PACK,
+    SM_QSA_DENSE_CELLS,
+    SM_QSA_ATTN_Q8
 };
 #define SLAVE_METAL_TAG 0x534d544c
 #define SLAVE_EXPERT_PLANE_TAG 0x53504c31
@@ -85,8 +87,10 @@ struct ggml_metal_buffer_id;
 void slave_metal_encode(struct ggml_metal_encoder *, const struct ggml_tensor *,
                         const struct ggml_metal_buffer_id *);
 bool sm_device_has_mpp(void);
+bool sm_device_has_qsa_group(void);
 bool sm_device_has_mpp_k4(void);
 bool sm_device_has_dflash_mpp(void);
+bool sm_device_has_dflash_affine(void);
 bool sm_device_has_dflash_ring(void);
 unsigned sm_dflash_selector_shards(void);
 #ifdef __cplusplus
@@ -153,16 +157,12 @@ struct SmDFlashRingOffsets {
 
 struct SmQsaGroupOffsets {
     uint32_t groups, list_stride;
-    size_t off_queries, off_k, off_v, off_scales, scratch_bytes;
-    void init(uint32_t rows, uint32_t window, uint32_t heads, bool quantized = false, uint32_t query_group = 2) {
+    size_t off_queries, scratch_bytes;
+    void init(uint32_t rows, uint32_t window, uint32_t heads, uint32_t query_group = 2) {
         groups = (rows + query_group - 1) / query_group;
         list_stride = 1 + 2 * ((window + 3) / 4);
         off_queries = SmDenseGemmOffsets::align256(size_t(groups) * list_stride * sizeof(uint32_t));
         scratch_bytes = off_queries + SmDenseGemmOffsets::align256(size_t(groups) * heads * query_group * 8 * 256 * sizeof(uint16_t));
-        off_k = scratch_bytes;
-        off_v = off_k + (quantized ? SmDenseGemmOffsets::align256(size_t(window)*heads*256) : 0);
-        off_scales = off_v + (quantized ? SmDenseGemmOffsets::align256(size_t(window)*heads*256) : 0);
-        scratch_bytes = off_scales + (quantized ? SmDenseGemmOffsets::align256(size_t(window)*heads*8) : 0);
     }
 };
 #endif

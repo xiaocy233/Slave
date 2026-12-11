@@ -35,12 +35,13 @@ ggml_tensor *metal_qsa_select_cells(ggml_context *, ggml_tensor *scores, ggml_te
                                     int n_sel, int pool, int top, ggml_tensor *dependency = nullptr);
 ggml_tensor *metal_qsa_sparse_attn(ggml_context *, ggml_tensor *q, ggml_tensor *k_cache, ggml_tensor *v_cache,
                                    ggml_tensor *sel_ids, float scale, ggml_tensor *&scratch,ggml_tensor *kv_scales=nullptr,ggml_tensor *cache_dependency=nullptr);
+ggml_tensor *metal_qsa_dense_cells(ggml_context *, ggml_tensor *positions, ggml_tensor *tree, int window);
 ggml_tensor *metal_qsa_cache_q8(ggml_context *c,ggml_tensor *k,ggml_tensor *v,ggml_tensor *positions,ggml_tensor *qk,ggml_tensor *qv,ggml_tensor *scales);
 ggml_tensor *metal_qsa_selected_mask(ggml_context *, ggml_tensor *sel_ids, int window);
 ggml_tensor *metal_gdn128(ggml_context *c, ggml_tensor *q, ggml_tensor *k, ggml_tensor *v,
                           ggml_tensor *alpha, ggml_tensor *beta, ggml_tensor *bias, ggml_tensor *rate,
                           ggml_tensor *storage, ggml_tensor *control, int update_slots, bool chunked,
-                          ggml_tensor *&scratch, ggml_tensor *tree = nullptr);
+                          ggml_tensor *&scratch, ggml_tensor *tree = nullptr, bool tape_records = false);
 ggml_tensor *metal_gdn_tree_gate(ggml_context *c,ggml_tensor *mixed,ggml_tensor *alpha,ggml_tensor *beta,
     ggml_tensor *bias,ggml_tensor *rate,ggml_tensor *bank,ggml_tensor *control,int slots,
     ggml_tensor *tree,ggml_tensor *gate,ggml_tensor *scale,int hk,float eps,bool sigmoid);

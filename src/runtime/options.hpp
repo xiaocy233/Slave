@@ -5,6 +5,7 @@
 #include <string>
 #include <string_view>
 #include "model/chat_tools.hpp"
+#include "model/kv_format.hpp"
 #include "offload/autotune.hpp"
 #include "slave/inference.h"
 
@@ -25,6 +26,7 @@ struct GenerationOptions {
     bool no_online_tune = false;
     bool memory_report = false, draft_full_vocab = false;
     DFlashStrategy dflash_strategy = DFlashStrategy::Tree;
+    QsaKvFormat kv_format = QsaKvFormat::F16;
     bool threads_explicit = false;
     bool expert_threads_explicit = false;
     bool prefetch_explicit = false;

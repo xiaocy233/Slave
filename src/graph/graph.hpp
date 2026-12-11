@@ -1,5 +1,6 @@
 #pragma once
 #include "model/model.hpp"
+#include "model/kv_format.hpp"
 #include "offload/experts.hpp"
 #include "offload/kv_ssd.hpp"
 #include "execution_limits.hpp"
@@ -15,7 +16,7 @@ struct LayerState {
     Tensor *k = nullptr, *v = nullptr, *conv = nullptr, *recurrent = nullptr, *feature = nullptr;
     Tensor *ple = nullptr, *index_keys = nullptr, *pooled_index_keys = nullptr;
     Tensor *tree_index_keys = nullptr;
-    Tensor *qsa_qk=nullptr,*qsa_qv=nullptr,*qsa_scales=nullptr;
+    Tensor *qsa_scales = nullptr;
 #if defined(SLAVE_HAS_METAL) || defined(SLAVE_HAS_CUDA)
     Tensor *updates = nullptr;
 #endif
@@ -36,6 +37,8 @@ struct Memory {
     Tensor *final_hidden = nullptr, *pending = nullptr, *chain = nullptr;
     Tensor *proposal_tiles = nullptr;
     int capacity, slots;
+    // Tree verification writes raw GDN tapes that must be folded before chunked Prefill.
+    bool tree_tape;
     DFlashTreeRequest tree_request{};
     DFlashTreeResult tree_result{};
 #if defined(SLAVE_HAS_METAL) || defined(SLAVE_HAS_CUDA)
@@ -46,11 +49,11 @@ struct Memory {
            std::span<const int> capture, bool capture_final, const slave_callbacks &, bool is_draft,
            int prefill_rows = prefill_chunk, bool growing = false,
            std::shared_ptr<QsaSsdStore> ssd = nullptr, bool measure_only = false,
-           bool tree_verification = false);
+           bool tree_verification = false, QsaKvFormat kv_format = QsaKvFormat::F16);
     void copy_to(Memory &, int live_positions) const;
     void reset();
 };
-enum class Pass { Prefill, Verify, Propose, ProposeScored, Inject, MtpSeed, MtpFirst, MtpNext, DraftVerify, VerifyKnown, MtpPropose, MtpChain, WarmPrefill, ProposeSubset, ProposeSubsetScored, ProposeTree, ProposeTreeSubset, VerifyTree, CommitTree };
+enum class Pass { Prefill, Verify, Propose, ProposeScored, Inject, MtpSeed, MtpFirst, MtpNext, DraftVerify, VerifyKnown, MtpPropose, MtpChain, WarmPrefill, ProposeSubset, ProposeTree, ProposeTreeSubset, VerifyTree, CommitTree };
 struct DraftContext {
     const Weights &model;
     const Shape &shape;
@@ -115,6 +118,7 @@ class Plan {
     Tensor *weight(int, const char *) const;
     Tensor *rope(Tensor *);
     Tensor *cache(Tensor *, Tensor *);
+    Tensor *cache_q8(int, Tensor *, Tensor *);
     Tensor *attention(int, Tensor *);
     Tensor *linear(int, Tensor *);
     Tensor *ffn(int, Tensor *, Tensor **shared = nullptr, Tensor **shared_gate = nullptr);
@@ -203,7 +207,7 @@ class Runner {
            std::span<const int> taps, const Memory *source = nullptr, Experts *split = nullptr,
            bool capture_final = false, int prefill_rows = prefill_chunk, bool growing = false,
            std::shared_ptr<QsaSsdStore> kv_ssd = nullptr, bool measure_only = false,
-           bool tree_verification = false);
+           bool tree_verification = false, QsaKvFormat kv_format = QsaKvFormat::F16);
     std::vector<int> run(Pass, int pos, int rollback, std::span<const int>,
                          std::vector<float> *confidence = nullptr, Runner *draft = nullptr,
                          int seed_offset = 0);

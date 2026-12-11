@@ -36,19 +36,18 @@ namespace slave::native {
 Memory::Memory(Devices &d, const Weights &w, const Shape &s, int cap, int width, bool host_kv,
                std::span<const int> taps, bool capture_final, const slave_callbacks &cb, bool is_draft,
                int prefill_rows, bool growing, std::shared_ptr<QsaSsdStore> ssd, bool measure_only,
-               bool tree_verification)
+               bool tree_verification, QsaKvFormat kv_format)
     : fast_arena(arena((9 * size_t(s.layers) + 8) * ggml_tensor_overhead())),
       host_arena(arena((3 * size_t(s.layers) + 8) * ggml_tensor_overhead())), kv_ssd(std::move(ssd)),
-      layers(s.layers), capacity(cap), slots(width + 1) {
+      layers(s.layers), capacity(cap), slots(width + 1), tree_tape(tree_verification) {
     for (int i = 0; i < s.layers; ++i) {
         auto &l = layers[i];
         if (s.recurrent[i]) {
             auto *kernel = w.get("blk." + std::to_string(i) + ".ssm_conv1d.weight");
             int conv_slots=slots;
 #ifdef SLAVE_HAS_METAL
-            const char*cf=std::getenv("SLAVE_GDN_CONV_FUSION"),*cn=std::getenv("SLAVE_GDN_TREE_CONV_NORM");
-            if(tree_verification && d.gpu && !is_draft && width==7 && s.hc>1 && s.state_dim==128 &&
-               cf && std::atoi(cf)>0 && cn && std::atoi(cn)>0)++conv_slots;
+            if (tree_verification && d.gpu && !is_draft && width == 7 && s.hc > 1 && s.state_dim == 128)
+                ++conv_slots;
 #endif
             // Tree fusion reads committed history at slot zero while all
             // speculative snapshots are written to disjoint slots 1..8.
@@ -99,13 +98,17 @@ Memory::Memory(Devices &d, const Weights &w, const Shape &s, int cap, int width,
 #ifdef SLAVE_HAS_METAL
                 // Ring MPP loads a full 128-key tile. Its last masked values
                 // must remain inside initialized storage (0 * NaN is NaN).
-                const char *ring = std::getenv("SLAVE_DFLASH_RING_ATTN");
-                if (w.architecture.dflash2() && d.gpu && !on_cpu && s.window == 2048 &&
-                    ring && std::atoi(ring) > 0)
+                if (w.architecture.dflash2() && d.gpu && !on_cpu && s.window == 2048)
                     kv_capacity = (kv_capacity + 127) / 128 * 128;
 #endif
-                l.k = ggml_new_tensor_2d(a, GGML_TYPE_F16, s.kv_heads * s.head_dim, kv_capacity);
+                const bool q8 = kv_format == QsaKvFormat::Q8 && ratio > 0;
+                if (q8 && (!d.gpu || on_cpu || s.head_dim != 256 || s.heads != 8 * s.kv_heads))
+                    throw std::invalid_argument("Q8 QSA KV requires GPU attention with head dimension 256 and GQA 8");
+                l.k = ggml_new_tensor_2d(a, q8 ? GGML_TYPE_I8 : GGML_TYPE_F16,
+                                       s.kv_heads * s.head_dim, kv_capacity);
                 l.v = ggml_dup_tensor(a, l.k);
+                if (q8)
+                    l.qsa_scales = ggml_new_tensor_2d(a, GGML_TYPE_F32, 2 * s.kv_heads, kv_capacity);
                 if (!s.ratios.empty() && (cap > s.index_budget || growing) && ratio > 0) {
 #if defined(SLAVE_HAS_CUDA) || defined(SLAVE_HAS_METAL)
                     if (d.gpu && !on_cpu) {
@@ -122,15 +125,6 @@ Memory::Memory(Devices &d, const Weights &w, const Shape &s, int cap, int width,
                 }
             }
         }
-#ifdef SLAVE_HAS_METAL
-        const char*q8_decode=std::getenv("SLAVE_QSA_Q8_DECODE");
-        if(q8_decode && std::atoi(q8_decode)>0 && l.k && l.pooled_index_keys && !is_draft &&
-           d.gpu && !host_kv && !cb.host_kv && s.head_dim==256 && s.heads==8*s.kv_heads){
-            l.qsa_qk=ggml_new_tensor_2d(fast_arena.get(),GGML_TYPE_I8,256*s.kv_heads,cap);
-            l.qsa_qv=ggml_dup_tensor(fast_arena.get(),l.qsa_qk);
-            l.qsa_scales=ggml_new_tensor_2d(fast_arena.get(),GGML_TYPE_F32,2*s.kv_heads,cap);
-        }
-#endif
         if (i == s.ple_layer) {
             token_history.resize(cap);
             auto *kernel = w.get("blk." + std::to_string(i) + ".ple_conv1d.weight");
@@ -210,7 +204,7 @@ void Memory::copy_to(Memory &dst, int live_positions) const {
         const auto &old = layers[i], &next = dst.layers[i];
         copy_prefix(old.k, next.k);
         copy_prefix(old.v, next.v);
-        copy_prefix(old.qsa_qk,next.qsa_qk);copy_prefix(old.qsa_qv,next.qsa_qv);copy_prefix(old.qsa_scales,next.qsa_scales);
+        copy_prefix(old.qsa_scales, next.qsa_scales);
         copy(old.conv, next.conv);
         copy(old.ple, next.ple);
         if (old.pooled_index_keys) {
@@ -262,8 +256,7 @@ static int graph_capacity(const Shape &shape, const DraftContext *draft, Pass pa
     const int per_layer = (shape.hc > 1 ? 240 : 160) + (pass == Pass::Verify ? 8 * rows : 0) + prefill_tiles;
     int64_t nodes = 512 + layers * per_layer;
 #ifdef SLAVE_HAS_METAL
-    const char *compact = std::getenv("SLAVE_COMPACT_PREFILL_GRAPH");
-    if (resident_metal && shape.hc > 1 && prefill_tiles && compact && std::atoi(compact)>0) {
+    if (resident_metal && shape.hc > 1 && prefill_tiles) {
         // Resident Qwen attention builds ranking tiles of at least 32 rows.
         // Recurrent layers use one fused scan and do not build those tiles.
         // The old bound charged every layer for 16-row SSD attention tiles.
@@ -303,11 +296,10 @@ Plan::Plan(Devices &d, const Weights &m, const Weights &t, const Shape &shape, M
         tree_rows = input(GGML_TYPE_I32, 2 * n);
         physical_positions = input(GGML_TYPE_I32, n);
     }
-    if (p == Pass::ProposeSubset || p == Pass::ProposeSubsetScored) {
+    if (p == Pass::ProposeSubset) {
         if (!m.architecture.dflash2()) throw std::invalid_argument("Subset proposals require DFlash2");
         dflash_subset = true;
-        pass = p == Pass::ProposeSubset ? Pass::Propose : Pass::ProposeScored;
-        p = pass;
+        pass = p = Pass::Propose;
     }
     if (!sched)
         throw std::bad_alloc();
@@ -598,10 +590,8 @@ Tensor *Plan::mm(Tensor *w, Tensor *x) {
             return out;
         }
     }
-    const char *affine_context=std::getenv("SLAVE_DFLASH_AF4_CONTEXT");
     if (devices.gpu && model.architecture.dflash2() &&
-        (pass == Pass::Propose || pass == Pass::ProposeScored ||
-         (pass==Pass::Inject && affine_context && std::atoi(affine_context)>0))) {
+        (pass == Pass::Propose || pass == Pass::ProposeScored || pass == Pass::Inject)) {
         if (auto it=model.dflash_affine_weights.find(w); it!=model.dflash_affine_weights.end()) {
             if (auto *out=metal_dflash_project_affine(c,it->second,x,w->ne[1])) {
                 ggml_backend_sched_set_tensor_backend(sched,out->src[1],devices.fast());
@@ -609,17 +599,13 @@ Tensor *Plan::mm(Tensor *w, Tensor *x) {
                 return out;
             }
         }
-        const char *enabled = std::getenv("SLAVE_DFLASH_MPP");
-        if (enabled && std::atoi(enabled) > 0) {
-            if (auto *out = metal_dflash_project(c, w, x)) {
-                ggml_backend_sched_set_tensor_backend(sched, out->src[1], devices.fast());
-                ggml_backend_sched_set_tensor_backend(sched, out, devices.fast());
-                return out;
-            }
+        if (auto *out = metal_dflash_project(c, w, x)) {
+            ggml_backend_sched_set_tensor_backend(sched, out->src[1], devices.fast());
+            ggml_backend_sched_set_tensor_backend(sched, out, devices.fast());
+            return out;
         }
     }
-    const char *backbone_mma=std::getenv("SLAVE_BACKBONE_F32_MMA");
-    if(devices.gpu && pass==Pass::Verify && backbone_mma && std::atoi(backbone_mma)>0 &&
+    if(devices.gpu && pass==Pass::Verify &&
        w->buffer && !ggml_backend_buffer_is_host(w->buffer)) {
         const std::string_view name(w->name);
         // Real-weight traces and alternating tests: index queries win from
@@ -632,8 +618,7 @@ Tensor *Plan::mm(Tensor *w, Tensor *x) {
     }
     if (auto it = model.router_words.find(w); it != model.router_words.end()) {
         w = it->second;
-        const char *exact_router=std::getenv("SLAVE_ROUTER_F32_MMA");
-        if(devices.gpu && pass==Pass::Verify && x->ne[1]>=3 && exact_router && std::atoi(exact_router)>0)
+        if(devices.gpu && pass==Pass::Verify && x->ne[1]>=3)
             if(auto *out=metal_router_bf16_f32(c,w,x)) {
                 ggml_backend_sched_set_tensor_backend(sched,out,devices.fast());
                 return out;
@@ -787,6 +772,18 @@ Tensor *Plan::cache(Tensor *store, Tensor *x) {
     return ggml_view_3d(c, updated, s.head_dim, s.kv_heads, window,
                         ggml_row_size(store->type, s.head_dim), store->nb[1], 0);
 }
+Tensor *Plan::cache_q8(int i, Tensor *k, Tensor *v) {
+#ifdef SLAVE_HAS_METAL
+    auto &l = mem.layers[i];
+    auto *updated = metal_qsa_cache_q8(c, k, v,
+        tree_verification ? physical_positions : positions, l.k, l.v, l.qsa_scales);
+    ggml_backend_sched_set_tensor_backend(sched, updated, devices.fast());
+    expand(updated);
+    return updated;
+#else
+    throw std::runtime_error("Q8 QSA KV requires Metal");
+#endif
+}
 Tensor *Plan::attention(int i, Tensor *x) {
     if (mem.kv_ssd && mem.layers[i].pooled_index_keys)
         return attention_qsa_ssd(i, x);
@@ -808,16 +805,36 @@ Tensor *Plan::attention(int i, Tensor *x) {
     auto *kp = project(i, "attn_k.weight", x, false);
     auto *k = ggml_view_3d(c, kp, s.head_dim, s.kv_heads, n, s.head_dim * kp->nb[0], kp->nb[1], 0);
     auto *v = ggml_reshape_3d(c, project(i, "attn_v.weight", x), s.head_dim, s.kv_heads, n);
-    k = cache(mem.layers[i].k, rope(norm(k, weight(i, "attn_k_norm.weight"))));
+    k = rope(norm(k, weight(i, "attn_k_norm.weight")));
+#ifdef SLAVE_HAS_METAL
+    if (mem.layers[i].qsa_scales) {
+        auto &l = mem.layers[i];
+        auto *dependency = cache_q8(i, k, v);
+        Tensor *index_dep = l.index_keys ? store_index_keys(i, x) : nullptr;
+        auto *selected = window > s.index_budget
+            ? qsa_select(i, x, index_dep)
+            : metal_qsa_dense_cells(c, positions, tree_rows, window);
+        ggml_backend_sched_set_tensor_backend(sched, selected, devices.fast());
+        auto *keys = ggml_view_3d(c, l.k, s.head_dim, s.kv_heads, window, s.head_dim, l.k->nb[1], 0);
+        auto *values = ggml_view_3d(c, l.v, s.head_dim, s.kv_heads, window, s.head_dim, l.v->nb[1], 0);
+        auto *a = metal_qsa_sparse_attn(c, q, keys, values, selected,
+            1.f / std::sqrt(float(s.head_dim)), prefill_scratch, l.qsa_scales, dependency);
+        if (a->op_params[6] == SM_QSA_SPARSE_ATTN_REDUCE)
+            ggml_backend_sched_set_tensor_backend(sched, a->src[0], devices.fast());
+        ggml_backend_sched_set_tensor_backend(sched, a, devices.fast());
+        a = ggml_reshape_2d(c, a, s.head_dim * s.heads, n);
+        if (gated) {
+            auto *g = ggml_view_3d(c, full, s.head_dim, s.heads, n, stride, full->nb[1], stride / 2);
+            a = ggml_mul(c, a, ggml_sigmoid(c, ggml_cont_2d(c, g, s.head_dim * s.heads, n)));
+        }
+        return project(i, "attn_output.weight", a);
+    }
+#endif
+    k = cache(mem.layers[i].k, k);
     v = cache(mem.layers[i].v, v);
     const bool cpu = mem.host_buffer && mem.layers[i].k->buffer == mem.host_buffer.get();
     const int qsa_ratio = !s.ratios.empty() ? s.ratios[i + s.first_layer] : 0;
 #ifdef SLAVE_HAS_METAL
-    Tensor*q8_dependency=nullptr;
-    if(mem.layers[i].qsa_qk){
-        auto&l=mem.layers[i];q8_dependency=metal_qsa_cache_q8(c,k,v,tree_verification?physical_positions:positions,l.qsa_qk,l.qsa_qv,l.qsa_scales);
-        ggml_backend_sched_set_tensor_backend(sched,q8_dependency,devices.fast());expand(q8_dependency);
-    }
     if (devices.gpu && !cpu && mem.layers[i].pooled_index_keys && qsa_ratio > 0 &&
         window > s.index_budget && s.head_dim == 256 && s.kv_heads >= 1 &&
         s.heads % s.kv_heads == 0 && (s.heads / s.kv_heads) <= 16) {
@@ -830,11 +847,6 @@ Tensor *Plan::attention(int i, Tensor *x) {
             a = ggml_flash_attn_ext(c, ggml_permute(c, q, 0, 2, 1, 3),
                 ggml_permute(c, k, 0, 2, 1, 3), ggml_permute(c, v, 0, 2, 1, 3), visible,
                 1.f / std::sqrt(float(s.head_dim)), 0, 0);
-        } else if(q8_dependency && n<=8){
-            auto&l=mem.layers[i];
-            auto*qk=ggml_view_3d(c,l.qsa_qk,256,s.kv_heads,window,256,l.qsa_qk->nb[1],0);
-            auto*qv=ggml_view_3d(c,l.qsa_qv,256,s.kv_heads,window,256,l.qsa_qv->nb[1],0);
-            a=metal_qsa_sparse_attn(c,q,qk,qv,sel_ids,1.f/std::sqrt(float(s.head_dim)),prefill_scratch,l.qsa_scales,q8_dependency);
         } else a = metal_qsa_sparse_attn(c, q, k, v, sel_ids, 1.f / std::sqrt(float(s.head_dim)), prefill_scratch);
         if (a->op == GGML_OP_CUSTOM && a->op_params[6] == SM_QSA_SPARSE_ATTN_REDUCE)
             ggml_backend_sched_set_tensor_backend(sched, a->src[0], devices.fast());
@@ -969,8 +981,7 @@ Tensor *Plan::linear(int i, Tensor *x) {
         history == 3 && kernel->type == GGML_TYPE_F32 &&
         kernel->buffer && !ggml_backend_buffer_is_host(kernel->buffer) && qkv->nb[0] == sizeof(float) &&
         ggml_is_contiguous(state.conv)) {
-        const char *tree_norm=std::getenv("SLAVE_GDN_TREE_CONV_NORM");
-        conv_normalized = d==128 && ((slots==1 && n>=32) || (tree_rows && tree_norm && *tree_norm!='0'));
+        conv_normalized = d == 128 && ((slots == 1 && n >= 32) || tree_rows);
         mixed = metal_conv4(c, qkv, kernel, state.conv, snapshot_index(), slots,
                             conv_normalized ? 2 * d * hk : 0, s.eps, tree_rows);
         ggml_backend_sched_set_tensor_backend(sched, mixed, devices.fast());
@@ -1015,7 +1026,7 @@ Tensor *Plan::linear(int i, Tensor *x) {
                            weight(i, "ssm_dt.bias"), weight(i, "ssm_a"),
                            state.updates ? state.updates : state.recurrent,
                            state.updates ? mem.update_control : snapshot_index(), state.updates ? mem.slots : 0, chunked,
-                           prefill_scratch, tree_rows);
+                           prefill_scratch, tree_rows, mem.tree_tape);
         ggml_backend_sched_set_tensor_backend(sched, attn, devices.fast());
     } else
 #endif
@@ -1091,9 +1102,7 @@ Tensor *Plan::linear(int i, Tensor *x) {
     if (devices.gpu && (pass == Pass::Verify || pass == Pass::Prefill || pass == Pass::WarmPrefill) &&
         weight(i, "ssm_norm.weight")->type == GGML_TYPE_F32 && z->nb[1] == d * sizeof(float) &&
         ggml_is_contiguous(attn)) {
-        const char*tape=std::getenv("SLAVE_GDN_TREE_TAPE"),*fuse_gate=std::getenv("SLAVE_GDN_TREE_GATE");
-        if(tree_rows && tape && std::atoi(tape)>0 && fuse_gate && std::atoi(fuse_gate)>0 &&
-           attn->op==GGML_OP_CUSTOM && attn->src[9]==tree_rows){
+        if (tree_rows && attn->op == GGML_OP_CUSTOM && attn->src[9] == tree_rows) {
             auto*fused=metal_gdn_tree_gate(c,mixed,attn->src[3],attn->src[4],attn->src[5],attn->src[6],
                 attn->src[7],attn->src[8],mem.slots,tree_rows,z,weight(i,"ssm_norm.weight"),hk,s.eps,s.hc>1);
             if(auto*with_conv=metal_gdn_tree_conv_gate(c,fused))fused=with_conv;
@@ -1559,8 +1568,11 @@ Tensor *Plan::mtp(Tensor *conditioning) {
             const bool allow_mb = !mem.host_buffer && n <= kQsaMaxDecodeRows;
             expand(mem.kv_ssd->write_only(c, sched, devices, s.first_layer, k, v, positions, allow_mb));
         } else {
-            cache(mem.layers[0].k, k);
-            cache(mem.layers[0].v, v);
+            if (mem.layers[0].qsa_scales) cache_q8(0, k, v);
+            else {
+                cache(mem.layers[0].k, k);
+                cache(mem.layers[0].v, v);
+            }
             if (mem.layers[0].index_keys) store_index_keys(0, a);
         }
         auto *carry = ggml_view_1d(c, seed_src, hidden, size_t(n - 1) * hidden * sizeof(float));
@@ -1876,14 +1888,9 @@ std::vector<int> Plan::run(int pos, int back, std::span<const int> tokens, std::
     {
         // DFlash's committed-context update has the MTP seed's queue ordering:
         // the next proposal consumes its writes on this same backend.
-        const char *async_commit=std::getenv("SLAVE_DFLASH_ASYNC_COMMIT");
-        const bool queue_commit=pass==Pass::CommitTree && async_commit && std::atoi(async_commit)>0;
-        const bool async_seed = (pass == Pass::MtpSeed || (pass == Pass::Inject && model.architecture.dflash2()) || queue_commit) &&
+        const bool async_seed = (pass == Pass::MtpSeed || (pass == Pass::Inject && model.architecture.dflash2()) ||
+                                 pass == Pass::CommitTree) &&
                                 n <= 8 && !picks && !confidence && !split && devices.gpu;
-
-#ifdef SLAVE_HAS_METAL
-
-#endif
         const auto status = async_seed ? ggml_backend_sched_graph_compute_async(sched, graph)
                                        : ggml_backend_sched_graph_compute(sched, graph);
         if (status != GGML_STATUS_SUCCESS)
@@ -1924,10 +1931,10 @@ std::vector<int> Plan::run(int pos, int back, std::span<const int> tokens, std::
 Runner::Runner(Devices &d, Weights &m, Weights &t, int cap, int width, bool host_kv,
                const slave_callbacks &cb, std::span<const int> taps, const Memory *src, Experts *ex,
                bool capture_final, int prefill_rows, bool growing, std::shared_ptr<QsaSsdStore> kv_ssd,
-               bool measure_only, bool tree_verification)
+               bool measure_only, bool tree_verification, QsaKvFormat kv_format)
     : devices(d), model(m), target(t), source(src), split(ex), shape(m, src && !m.architecture.feature_draft()),
       memory(d, m, shape, cap, width, host_kv, taps, capture_final, cb, src != nullptr,
-             prefill_rows, growing, std::move(kv_ssd), measure_only, tree_verification) {}
+             prefill_rows, growing, std::move(kv_ssd), measure_only, tree_verification, kv_format) {}
 Runner::~Runner() {
     wait_ple_prefetch();
 }
@@ -2046,8 +2053,7 @@ std::vector<int> Runner::run(Pass p, int pos, int rollback, std::span<const int>
     const bool tree_decode = p == Pass::VerifyTree || p == Pass::CommitTree ||
         p == Pass::ProposeTree || p == Pass::ProposeTreeSubset ||
         (p == Pass::Inject && model.architecture.dflash2() && ids.size() <= 8);
-    const char *stable_window = std::getenv("SLAVE_DFLASH_STABLE_WINDOW");
-    if (tree_decode && stable_window && std::atoi(stable_window) > 0)
+    if (tree_decode)
         win = std::max(win, bucket);
     if (win != bucket) {
         if (devices.gpu) ggml_backend_synchronize(devices.fast());
@@ -2077,11 +2083,8 @@ std::vector<int> Runner::run(Pass p, int pos, int rollback, std::span<const int>
     const Pass key = fused ? Pass::DraftVerify : p;
     // A script change switches head geometry. Keep one vocabulary arena per
     // row count; retaining both would make the decode memory estimate too low.
-    if (model.architecture.dflash2() && (p == Pass::Propose || p == Pass::ProposeScored ||
-        p == Pass::ProposeSubset || p == Pass::ProposeSubsetScored)) {
-        const Pass other = p == Pass::Propose ? Pass::ProposeSubset :
-                           p == Pass::ProposeScored ? Pass::ProposeSubsetScored :
-                           p == Pass::ProposeSubset ? Pass::Propose : Pass::ProposeScored;
+    if (model.architecture.dflash2() && (p == Pass::Propose || p == Pass::ProposeSubset)) {
+        const Pass other = p == Pass::Propose ? Pass::ProposeSubset : Pass::Propose;
         auto old = plans.find({other, int(ids.size())});
         if (old != plans.end()) {
             if (devices.gpu) ggml_backend_synchronize(devices.fast());

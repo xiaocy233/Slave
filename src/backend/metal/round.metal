@@ -2213,7 +2213,7 @@ kernel void sm_ple_tree(device float *out, device const float *normed, device fl
 // Splash gdn_decode_transform's backward-query identity, adapted to Slave's
 // FP32 compact rank-one records. Transform each path once per value head;
 // the 128 state rows then share it instead of rebuilding every ancestor state.
-// The original tree kernel remains selectable for numerical/performance checks.
+// Retained as an alternative implementation; production tree dispatch uses TAPE.
 kernel void sm_gdn_tree_transform128(device float *out, device const float4 *q, device const float4 *k,
                       device const float *v, device const float *alpha, device const float *beta,
                       device const float *bias, device const float *rate, device float4 *bank,
@@ -2480,17 +2480,17 @@ kernel void sm_conv4_tree_norm(device float *out, device const float *qkv,
     }
 }
 
-// Optional Decode cache matching Splash's per-token/head symmetric Q8 scale.
-// The FP16 cache remains the source of truth for Prefill and fallback paths.
-kernel void sm_qsa_cache_q8(device int*out [[buffer(0)]],device const half*k [[buffer(1)]],
-    device const half*v [[buffer(2)]],device const int*positions [[buffer(3)]],
+// Direct per-token/head Q8 storage: source rows are this batch, destinations
+// are physical cache positions. No FP16 KV is allocated or read.
+kernel void sm_qsa_cache_q8(device int*out [[buffer(0)]],device const float*k [[buffer(1)]],
+    device const float*v [[buffer(2)]],device const int*positions [[buffer(3)]],
     device char*qk [[buffer(4)]],device char*qv [[buffer(5)]],device float2*scales [[buffer(6)]],
     constant uint*a [[buffer(7)]],uint2 group [[threadgroup_position_in_grid]],ushort lane [[thread_index_in_simdgroup]]){
     const uint head=group.y;const int pos=positions[group.x];
     if(pos<0||uint(pos)>=a[1])return;
-    const ulong kb=ulong(pos)*a[3]+head*a[2],vb=ulong(pos)*a[5]+head*a[4],dst=(ulong(pos)*a[0]+head)*256;
-    float4 k0=float4(*(device const half4*)(k+kb+lane*8)),k1=float4(*(device const half4*)(k+kb+lane*8+4));
-    float4 v0=float4(*(device const half4*)(v+vb+lane*8)),v1=float4(*(device const half4*)(v+vb+lane*8+4));
+    const ulong kb=ulong(group.x)*a[3]+head*a[2],vb=ulong(group.x)*a[5]+head*a[4],dst=(ulong(pos)*a[0]+head)*256;
+    float4 k0=float4(*(device const float4*)(k+kb+lane*8)),k1=float4(*(device const float4*)(k+kb+lane*8+4));
+    float4 v0=float4(*(device const float4*)(v+vb+lane*8)),v1=float4(*(device const float4*)(v+vb+lane*8+4));
     float4 km=max(abs(k0),abs(k1)),vm=max(abs(v0),abs(v1));
     float kmax=simd_max(max(max(km.x,km.y),max(km.z,km.w)));
     float vmax=simd_max(max(max(vm.x,vm.y),max(vm.z,vm.w)));
@@ -2502,4 +2502,43 @@ kernel void sm_qsa_cache_q8(device int*out [[buffer(0)]],device const half*k [[b
     *(device char4*)(qv+dst+lane*8+4)=code(v1,vmax);
     if(lane==0)scales[ulong(pos)*a[0]+head]=float2(ks,vs);
     if(group.x==0&&head==0&&lane==0)*out=0;
+}
+
+// Dense causal visibility uses physical cache rows for tree verification.
+kernel void sm_qsa_dense_cells(device int *out [[buffer(0)]], device const int *positions [[buffer(1)]],
+    device const uint2 *tree [[buffer(2)]], constant uint4 &a [[buffer(3)]], uint2 p [[thread_position_in_grid]]) {
+    if (p.x >= a.x || p.y >= a.y) return;
+    bool visible = p.x < a.w && int(p.x) <= positions[p.y];
+    if (a.z) {
+        const int start = positions[0], row = int(p.x) - start;
+        visible = p.x < a.w && (row < 0 || (uint(row) < a.y && (tree[p.y].x & (1u << uint(row)))));
+    }
+    out[ulong(p.y) * a.x + p.x] = visible ? int(p.x) : -1;
+}
+
+// General Q8 reader for geometries beyond the grouped MPP workspace limit.
+// One SIMD group per query/head, online softmax, no expanded KV buffer.
+kernel void sm_qsa_attn_q8(device float *out [[buffer(0)]], device const float *q [[buffer(1)]],
+    device const char *k [[buffer(2)]], device const char *v [[buffer(3)]],
+    device const int *selected [[buffer(4)]], device const float2 *scales [[buffer(5)]],
+    constant uint *a [[buffer(6)]], uint2 g [[threadgroup_position_in_grid]],
+    ushort lane [[thread_index_in_simdgroup]]) {
+    const uint head = g.x, row = g.y, kvhead = head / a[10];
+    float query[8], acc[8];
+    for (uint d=0;d<8;++d) { query[d]=q[ulong(row)*a[3]+head*a[2]+lane*8+d]; acc[d]=0; }
+    float peak=-INFINITY, sum=0;
+    for (uint i=0;i<a[1];++i) {
+        const int token=selected[ulong(row)*a[1]+i];
+        if (token<0 || uint(token)>=a[11]) continue;
+        const float2 scale=scales[ulong(token)*a[9]+kvhead];
+        const ulong kb=ulong(token)*a[5]+kvhead*a[4]+lane*8;
+        const ulong vb=ulong(token)*a[7]+kvhead*a[6]+lane*8;
+        float dot=0;
+        for(uint d=0;d<8;++d) dot+=query[d]*float(k[kb+d]);
+        const float score=simd_sum(dot)*scale.x*as_type<float>(a[8]);
+        const float next=max(peak,score), factor=exp(peak-next), prob=exp(score-next);
+        for(uint d=0;d<8;++d) acc[d]=acc[d]*factor+prob*float(v[vb+d])*scale.y;
+        sum=sum*factor+prob; peak=next;
+    }
+    for(uint d=0;d<8;++d) out[(ulong(row)*a[9]*a[10]+head)*256+lane*8+d]=sum>0?acc[d]/sum:0;
 }

@@ -10,16 +10,6 @@
 python3 tools/convert_dflash2.py /path/to/DFlash2 /path/to/dflash2-bf16.gguf \
   --gguf-python /path/to/llama.cpp/gguf-py --quant bf16
 
-SLAVE_DFLASH_MPP=1 \
-SLAVE_DFLASH_AF4=1 \
-SLAVE_DFLASH_AF4_CONTEXT=1 \
-SLAVE_DFLASH_AF4_ONLY=1 \
-SLAVE_DFLASH_AF4_RESIDENCY=1 \
-SLAVE_DFLASH_RING_ATTN=1 \
-SLAVE_DFLASH_LIVE_ROWS=1 \
-SLAVE_DFLASH_ASYNC_COMMIT=1 \
-SLAVE_DFLASH_COMMIT_BATCH=1 \
-SLAVE_DFLASH_COST_WARM_ONLY=1 \
 ./build/slave-cli generate \
   --model /path/to/Qwen4-35B-A3B.gguf \
   --draft /path/to/dflash2-bf16.gguf --dflash-strategy tree \
@@ -29,20 +19,21 @@ SLAVE_DFLASH_COST_WARM_ONLY=1 \
 
 模型分片时，`--model` 指向第一片。转换器拒绝覆盖已有输出，在发布 GGUF 前检查张量范围和 128 字节对齐。引擎检查转换版本、词表、目标架构、特征层和草稿维度。
 
-`--dflash-strategy tree|linear` 选择投机策略，默认 `tree`，不再读取 `SLAVE_DFLASH_TREE`。`linear` 使用线性验证，`--draft-tokens` 可选择 1—7 个提案。`tree` 固定并行生成 7 个位置的候选，自适应选择最多 8 行目标验证（含 anchor）；接近上下文或输出上限时回到线性验证。MTP 不受此参数影响。
+`--dflash-strategy tree|linear` 选择投机策略，默认 `tree`。`linear` 使用线性验证，`--draft-tokens` 可选择 1—7 个提案。`tree` 固定并行生成 7 个位置的候选，自适应选择最多 8 行目标验证（含 anchor）；接近上下文或输出上限时回到线性验证。MTP 不受此参数影响。
 
-上述环境变量仍控制草稿执行优化，不包含所有目标模型和专家缓存优化。选择树策略本身不会自动开启这些优化。完整作用与适用范围见 [环境变量说明](dflash-environment.md)。
+兼容的 Metal 草稿默认启用 AF4（含上下文投影）、MPP、特征打包、ring attention 和驻留优化。专家缓存、调度及目标模型优化也已内置，QSA KV 格式由 `--kv-q8 0|1` 单独选择；完整适用条件见 [默认优化说明](dflash-environment.md)。线性路径不再逐轮自适应切换 3/7 提案；未指定宽度时，仅在初始化阶段按内存条件选择默认值。
 
-C++ Session 调用者通过 `GenerationOptions::dflash_strategy` 选择 `DFlashStrategy::Tree` 或 `Linear`，默认 Tree。此次保持已有 C API 结构体和按值返回的默认选项函数 ABI 不变；已有 C API 入口保持原来的线性默认行为。桌面测试驱动使用 C++ Session，支持同一策略参数。
+C++ Session 调用者通过 `GenerationOptions::dflash_strategy` 选择 `DFlashStrategy::Tree` 或 `Linear`，默认 Tree。已有 C API 结构体和按值返回的默认选项函数 ABI 保持不变；已有 C API 入口保持线性默认行为。
 
 ## 草稿与目标验证
 
 - 捕获目标层 19/23/27/31/35 的下一层 HC attention mix，经上下文投影和两 tap 分组卷积作为草稿条件特征。
 - 草稿 KV 使用 2048 位循环缓存。专用 attention 直接读取 ring，按每行位置应用滑动窗口边界，省去每轮拼接历史 KV。
-- BF16 草稿投影可在加载时转换为 AF4G64 planes；MPP 矩阵内核在多行之间复用权重读取，不改写原始 GGUF。AF4-only/residency 选项在替代权重可用时释放原始 GPU 投影；硬件能力检查保留通用执行回退。
+- 在支持相应 kernel 且草稿全层放在 GPU 时，兼容的 BF16 草稿及上下文投影默认转换为 AF4G64 planes；MPP 矩阵内核在多行之间复用权重读取，不改写原始 GGUF。被替代的原始 BF16 投影不上传 GPU；不适用的格式、放置或硬件保留原始路径。
 - selector 计算逐位置 top-16、前驱/后继码本评分并构建 best-first 树，可合并 lookup 提案。验收标签更新概率校准，实测轮耗时决定验证行数预算。
-- `SLAVE_DFLASH_COST_WARM_ONLY` 排除新 GGML 图首次构建的耗时样本，但仍让这些已完成轮次推进探索计数。
-- 目标 attention 使用分支掩码和深度位置；GDN 与卷积保留分支状态记录。commit 选择接受路径，更新 KV、循环状态和草稿特征。小批量上下文注入及可选的批量提交依赖同一后端的队列顺序。
+- 树验证在有效行不足 8 时自动裁掉占位行，达到 8 行时保留原路径；当前物理验证容量上限为 8 行。
+- 树成本拟合默认排除新 GGML 图首次构建的耗时样本，但仍让这些已完成轮次推进探索计数。
+- 目标 attention 使用分支掩码和深度位置；GDN 默认使用 TAPE，自动应用兼容的门控/归一化、状态流水和卷积融合；进入 chunked Prefill 前恢复待提交记录。TRANSFORM kernel 保留但不选择。commit 选择接受路径，更新 KV、循环状态和草稿特征。小批量树提交默认按同一 GPU 队列异步排队；共享 GPU 状态缓冲区内的独立字段默认批量提交，其他存储保留逐字段路径。
 - 草稿 head 检查最近 64 个 token：都在词表子集时，只计算 `[0,148288)` 和 `[248000,248320)`，否则使用完整 248320 列。候选映射回原始 token ID，目标验证始终使用完整词表。`--draft-full-vocab` 可关闭子集选择。
 
 移植来源、许可与适配说明见 [splash/ORIGIN.md](../src/graph/splash/ORIGIN.md)，随代码保留 Apache-2.0 声明。
@@ -52,3 +43,11 @@ C++ Session 调用者通过 `GenerationOptions::dflash_strategy` 选择 `DFlashS
 `--memory-report` 在加载、Prefill 和 Decode 阶段输出 `SLAVE_MEMORY`，包含 Metal 已分配字节数、观察到的峰值及跳过的内置 MTP 字节数。Metal 分配包含映射权重，不等于精确物理驻留量。预算监控应同时记录 Metal 分配、进程 footprint、系统内存压力和 swap。
 
 树模式目前需要 Metal、GPU KV 和内部专家放置，不支持 SSD KV 存储，以及 `host_kv`、`place` 或仅能处理前缀的 `keep` 回调。CPU/CUDA 或这些不兼容配置应显式使用 `--dflash-strategy linear`；不会静默切换策略。专家和 NGram 卸载与 SSD KV 是不同功能。目标状态布局和精度仍遵循 Slave，因此采用相同投机策略不意味着与 Splash 的候选、接受长度或吞吐完全一致。
+
+### QSA KV format
+
+`--kv-q8 0` (default) stores and reads FP16 QSA KV. `--kv-q8 1` stores only
+INT8 K/V with separate FP32 scales per token/head, including chunked Prefill,
+Decode, MTP seed and tree commit. This does not change draft weight precision
+or DFlash's own ring attention. Q8 currently requires Metal QSA (head dimension
+256, GQA 8), without CPU KV placement or QSA KV SSD offload.

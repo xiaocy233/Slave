@@ -12,7 +12,6 @@
 #include "graph/splash/VerifyBudget.hpp"
 #include "graph/splash/LookupProposals.hpp"
 #include "graph/splash/StepCosts.hpp"
-#include "draft_budget.hpp"
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
@@ -101,8 +100,8 @@ size_t estimate_metal_full_residency_bytes(const GenerationOptions &o, const nat
             state += (size_t(s.state_dim) * s.state_dim * s.v_groups + 3 * size_t(conv_ch)) *
                      sizeof(float) * size_t(slots);
         } else if (!o.cpu_kv) {
-            state += 2 * size_t(s.head_dim) * s.kv_heads * sizeof(uint16_t) * size_t(ctx);
             const int ratio = !s.ratios.empty() ? s.ratios[i] : 0;
+            state += qsa_kv_row_bytes(s.head_dim, s.kv_heads, ratio > 0 ? o.kv_format : QsaKvFormat::F16) * size_t(ctx);
             if (ratio > 0 && s.index_dim > 0) {
                 state += (size_t(ctx / ratio + 64) + 64) * size_t(s.index_dim) * sizeof(uint16_t);
             }
@@ -110,7 +109,8 @@ size_t estimate_metal_full_residency_bytes(const GenerationOptions &o, const nat
     }
     if (o.draft.empty() && model.dimensions.mtp_blocks > 0) {
         if (!o.cpu_kv)
-            state += 2 * size_t(s.head_dim) * s.kv_heads * sizeof(uint16_t) * size_t(ctx);
+            state += qsa_kv_row_bytes(s.head_dim, s.kv_heads,
+                !s.ratios.empty() && s.ratios.back() > 0 ? o.kv_format : QsaKvFormat::F16) * size_t(ctx);
         state += size_t(s.hidden) * std::max(1, s.hc) * size_t(rows) * sizeof(float);
     }
     state = state + state / 16; // +6.25% alignment & PLE/snapshot state margin
@@ -147,6 +147,19 @@ bool split_experts(const GenerationOptions &o, const native::Weights &model, con
 native::Vocab load_target(native::Devices &devices, native::Weights &model, const GenerationOptions &o,
                           const slave_callbacks &cb, bool mixed) {
     using namespace native;
+    if (o.kv_format == QsaKvFormat::Q8) {
+#ifndef SLAVE_HAS_METAL
+        throw std::invalid_argument("--kv-q8 1 requires Metal");
+#else
+        Shape shape(model);
+        if (!devices.gpu || o.cpu_kv || cb.host_kv || cb.place || !o.kv_ssd_dir.empty())
+            throw std::invalid_argument("--kv-q8 1 requires Metal GPU KV without CPU placement or QSA KV SSD");
+        if (shape.head_dim != 256 || shape.heads != 8 * shape.kv_heads ||
+            std::none_of(shape.ratios.begin(), shape.ratios.end(), [](int r) { return r > 0; }))
+            throw std::invalid_argument("--kv-q8 1 requires QSA with head dimension 256 and GQA 8");
+#endif
+    }
+    std::fprintf(stderr, "QSA KV format: %s\n", o.kv_format == QsaKvFormat::Q8 ? "Q8 (INT8 + FP32 scales)" : "FP16");
     // Tokenization tables read immutable GGUF metadata; uploads only bind tensor storage.
     auto policy = devices.gpu ? std::launch::async | std::launch::deferred : std::launch::deferred;
     auto tokenizer = std::async(policy, [&model] { return Vocab(model); });
@@ -177,7 +190,8 @@ native::Vocab load_target(native::Devices &devices, native::Weights &model, cons
         if (warm_hc) rows = std::min({o.context, o.prefill_rows, 2048});
 #endif
         const int window = kv_window(o.context, rows);
-        Memory scratch(devices, model, shape, window, 0, o.cpu_kv || cb.host_kv != nullptr, {}, false, {}, false);
+        Memory scratch(devices, model, shape, window, 0, o.cpu_kv || cb.host_kv != nullptr, {}, false, {}, false,
+                       o.prefill_rows, false, nullptr, false, false, o.kv_format);
         Plan prefill(devices, model, model, shape, scratch, nullptr, nullptr, Pass::WarmPrefill, rows, window);
         prefill.run(0, 0, std::vector<int>(rows, 0), nullptr);
     } catch (const std::bad_alloc &) {
@@ -224,14 +238,10 @@ struct Session::State {
     bool last_prefill_small = false;
     bool grow_q4_context = false, compact_q4 = false;
     int allocated_prefill = 0, expert_workspace_rows = 0, trim_experts_above = 0;
-    Budget<16> budget;
-    native::DFlashChainBudget chain_budget;
-    bool adaptive_dflash_chain = false;
     bool tree_dflash = false;
     splash::model::VerifyBudget tree_acceptance;
     splash::model::LookupAcceptance tree_lookup_acceptance;
     splash::model::CostLine tree_cost{std::array<uint32_t, 8>{1, 2, 3, 4, 8, 16, 32, 64}};
-    int budget_window = 0;
     HardwareOffloadPlan hw_plan{};
     AutotuneController autotune{};
     uint64_t last_decode_cpu_assignments = 0;
@@ -308,21 +318,15 @@ struct Session::State {
                 if (o.width < 0 && devices.gpu && (mixed || resident_round(model))) {
                     width = df2 ? 7 : gpu_dflash_width;
 #ifdef SLAVE_HAS_METAL
-                    const char *adaptive = std::getenv("SLAVE_DFLASH_ADAPTIVE");
-                    adaptive_dflash_chain = df2 && adaptive && std::strcmp(adaptive, "0") != 0;
                     // With streamed experts, seven proposals multiply SSD
                     // misses before their acceptance is known. Four target
                     // rows reuse the deduplicated hit/miss overlap path.
                     // Keep an explicit --draft-tokens choice authoritative.
-                    if (df2 && !adaptive_dflash_chain && mixed && expert_budget.limit &&
+                    if (df2 && mixed && expert_budget.limit &&
                         estimate_metal_full_residency_bytes(o, model) > expert_budget.limit)
                         width = 3;
 #endif
                 }
-#ifdef SLAVE_HAS_METAL
-                if (const char *adaptive = std::getenv("SLAVE_DFLASH_ADAPTIVE"))
-                    adaptive_dflash_chain = df2 && devices.gpu && std::strcmp(adaptive, "0") != 0;
-#endif
                 taps = draft_weights->integers(draft_weights->architecture.key("target_layers"));
                 if (df2 && o.dflash_strategy == DFlashStrategy::Tree) {
 #ifdef SLAVE_HAS_METAL
@@ -332,7 +336,6 @@ struct Session::State {
                         throw std::invalid_argument("DFlash tree requires GPU KV and internal expert placement; use --dflash-strategy linear");
                     tree_dflash = true;
                     width = 7;
-                    adaptive_dflash_chain = false;
                     if (!o.kv_ssd_dir.empty() || cb.keep)
                         throw std::invalid_argument("DFlash tree does not support SSD KV or a prefix-only draft callback; use --dflash-strategy linear");
 #else
@@ -346,7 +349,7 @@ struct Session::State {
                 if (df2 && o.memory_report)
                     std::fprintf(stderr, "SLAVE_DFLASH_POLICY strategy=%s proposals=%d selection=%s\n",
                                  tree_dflash ? "tree" : "linear", width,
-                                 tree_dflash ? "splash-tree" : adaptive_dflash_chain ? "adaptive-chain" : o.width < 0 ? "memory-aware-default" : "explicit");
+                                 tree_dflash ? "splash-tree" : o.width < 0 ? "memory-aware-default" : "explicit");
             }
         }
 
@@ -513,11 +516,12 @@ struct Session::State {
         auto create_runners = [&](int ctx, int rows, bool measure_only = false) {
             target = std::make_unique<Runner>(devices, model, model, ctx, width, o.cpu_kv, cb, taps,
                                               nullptr, split.get(), mtp, rows, grow_q4_context, kv_ssd,
-                                              measure_only, tree_dflash);
+                                              measure_only, tree_dflash, o.kv_format);
             if (draft_weights)
                 draft = std::make_unique<Runner>(devices, *draft_weights, model, ctx, 0, o.cpu_kv, cb,
                                                  std::span<const int>{}, &target->memory, nullptr, false,
-                                                 rows, grow_q4_context, mtp ? kv_ssd : nullptr, measure_only);
+                                                 rows, grow_q4_context, mtp ? kv_ssd : nullptr, measure_only, false,
+                                                 mtp ? o.kv_format : QsaKvFormat::F16);
         };
         const bool measure_growth = auto_slots && (capacity != o.context || allocated_prefill != o.prefill_rows);
         create_runners(auto_slots ? o.context : capacity, auto_slots ? o.prefill_rows : allocated_prefill, measure_growth);
@@ -646,11 +650,10 @@ struct Session::State {
 #endif
         } else if (draft && !mtp && !modes.joined_round) {
             for (int n = 2; n <= verify_rows; ++n) {
-                size_t proposal = draft_bytes(cb.keep ? Pass::Propose : Pass::ProposeScored, n);
+                size_t proposal = draft_bytes(Pass::Propose, n);
                 if (drafter && drafter->architecture.dflash2() && !o.draft_full_vocab &&
                     vocab.size() == DFlashVocabulary::vocabulary)
-                    proposal = std::max(proposal, draft_bytes(
-                        cb.keep ? Pass::ProposeSubset : Pass::ProposeSubsetScored, n));
+                    proposal = std::max(proposal, draft_bytes(Pass::ProposeSubset, n));
                 bytes.decode += proposal;
             }
         }
@@ -715,11 +718,11 @@ struct Session::State {
             target.reset();
         }
         auto replacement = std::make_unique<Runner>(devices, model, model, cap, width, false, cb,
-                    std::span<const int>{}, nullptr, split.get(), mtp, next_rows, true);
+                    std::span<const int>{}, nullptr, split.get(), mtp, next_rows, true, nullptr, false, false, o.kv_format);
         std::unique_ptr<Runner> proposal;
         if (has_draft)
             proposal = std::make_unique<Runner>(devices, model, model, cap, 0, false, cb,
-                    std::span<const int>{}, &replacement->memory, nullptr, false, next_rows, true);
+                    std::span<const int>{}, &replacement->memory, nullptr, false, next_rows, true, nullptr, false, false, o.kv_format);
         if (!history.empty()) {
             target->memory.copy_to(replacement->memory, position);
             if (draft) draft->memory.copy_to(proposal->memory, position);
@@ -746,10 +749,8 @@ struct Session::State {
     }
     bool reuse_small_expert_pool() const {
 #ifdef SLAVE_HAS_METAL
-        const char *value = std::getenv("SLAVE_DEFER_POOL_SHRINK");
         return drafter && drafter->architecture.dflash2() &&
-               model.architecture.graph == native::BlockGraph::HyperConnection &&
-               (!value || std::strcmp(value, "0") != 0);
+               model.architecture.graph == native::BlockGraph::HyperConnection;
 #else
         return false;
 #endif
@@ -776,8 +777,6 @@ struct Session::State {
         deferred_rows = 0;
         started = false;
         faulted = false;
-        budget = {};
-        budget_window = 0;
         last_parsed = {};
     }
     void reset_for_trial(int prefetch, int cpu_cap) {
@@ -802,8 +801,6 @@ struct Session::State {
         deferred_rows = 0;
         started = false;
         faulted = false;
-        budget = {};
-        budget_window = 0;
     }
     slave_result append(const std::string &text, int limit, std::string_view tools_override = {},
                         std::string_view effort_override = {}, std::string_view role = "user");
@@ -1078,11 +1075,6 @@ slave_result Session::State::append(const std::string &text, int limit, std::str
     int rounds = 0, proposed = 0, accepted = 0, rollbacks = 0;
     if (split) split->decode_io(drafter && drafter->architecture.dflash2());
     int subset_rounds = 0, full_vocab_rounds = 0;
-    std::vector<float> confidence;
-    const bool score = adaptive_dflash_chain;
-    const bool adapt = score && !adaptive_dflash_chain && !cb.place;
-    const bool fixed = split && score && !adaptive_dflash_chain && model.architecture.accepts_feature_draft();
-    constexpr float min_confidence = 0.15f;
     splash::model::LookupIndex tree_lookup;
     // The vocabulary does not change between rounds. Avoid scanning all
     // 248k entries every time the GPU tree selector is prepared.
@@ -1096,11 +1088,9 @@ slave_result Session::State::append(const std::string &text, int limit, std::str
         }
     }
     size_t tree_history_seen = 0;
-    const char*warm_cost_env=std::getenv("SLAVE_DFLASH_COST_WARM_ONLY");
-    const bool warm_cost_only=tree_dflash&&warm_cost_env&&std::atoi(warm_cost_env)>0;
     while (active && int(history.size()) < prompt + limit) {
         const auto round_start = Clock::now();
-        const double build_before=warm_cost_only?target->build_milliseconds+draft->build_milliseconds:0;
+        const double build_before = tree_dflash ? target->build_milliseconds + draft->build_milliseconds : 0;
 
         inject_committed();
 
@@ -1156,8 +1146,7 @@ slave_result Session::State::append(const std::string &text, int limit, std::str
             std::memcpy(&tree, packed.data(), sizeof(tree));
             if (!tree.size || tree.size > 16 || !tree.live.rows || tree.live.rows > unsigned(physical))
                 throw std::runtime_error("Invalid tree row count");
-            const char *live_rows = std::getenv("SLAVE_DFLASH_LIVE_ROWS");
-            if (live_rows && std::atoi(live_rows) > 0) {
+            if (tree.live.rows < 8) {
                 // The selector packs a topologically ordered live prefix. The
                 // remaining rows repeat the root solely as padding; no live
                 // node can attend to them. Commit must use the actual snapshot
@@ -1208,9 +1197,8 @@ slave_result Session::State::append(const std::string &text, int limit, std::str
             // use. Mixing those samples with warm shapes can produce a zero
             // marginal row cost and permanently select the full eight rows.
             // Acceptance labels remain valid; only the cost sample is skipped.
-            const double cost_build_ms=warm_cost_only?
-                target->build_milliseconds+draft->build_milliseconds-build_before:0;
-            if (!warm_cost_only || cost_build_ms == 0)
+            const double cost_build_ms = target->build_milliseconds + draft->build_milliseconds - build_before;
+            if (cost_build_ms == 0)
                 tree_cost.observe(1, false, tree.live.rows, uint32_t(path.size()), ms);
             else {
                 // Splash explores every completed cycle, independently of
@@ -1231,7 +1219,6 @@ slave_result Session::State::append(const std::string &text, int limit, std::str
             continue;
         }
         int live = 0;
-        confidence.clear();
         auto mtp_rows = [&](std::span<const int> proposals) {
             int rows = 1;
             for (int token : proposals.first(k)) {
@@ -1295,10 +1282,8 @@ slave_result Session::State::append(const std::string &text, int limit, std::str
                                 vocab.size() == native::DFlashVocabulary::vocabulary &&
                                 native::DFlashVocabulary::use_subset(history);
             if (subset) ++subset_rounds; else ++full_vocab_rounds;
-            const Pass proposal_pass = subset ? (score ? Pass::ProposeSubsetScored : Pass::ProposeSubset)
-                                               : (score ? Pass::ProposeScored : Pass::Propose);
-            auto proposal = draft->run(proposal_pass, position, 0, block,
-                                       score ? &confidence : nullptr);
+            const Pass proposal_pass = subset ? Pass::ProposeSubset : Pass::Propose;
+            auto proposal = draft->run(proposal_pass, position, 0, block);
             if (proposal.size() != size_t(draft_width) ||
                 std::any_of(proposal.begin(), proposal.end(), [&](int id) { return id < 0 || id >= vocab.size(); }))
                 throw std::runtime_error("DFlash returned invalid proposal IDs");
@@ -1313,30 +1298,11 @@ slave_result Session::State::append(const std::string &text, int limit, std::str
             if (kept >= block.size())
                 throw std::runtime_error("Draft policy returned an invalid prefix");
             block.resize(kept + 1);
-        } else if (adaptive_dflash_chain && !confidence.empty()) {
-            block.resize(1 + chain_budget.choose(confidence, k));
-        } else if (!confidence.empty()) {
-            size_t end = 1;
-            while (end < block.size() && confidence[end - 1] >= min_confidence)
-                ++end;
-            if (adapt) {
-                const int window = kv_window(o.context, position + k + 1);
-                if (window != budget_window) {
-                    budget = {};
-                    budget_window = window;
-                }
-                end = 1 + budget.choose(confidence, end - 1);
-            }
-            block.resize(end);
         }
         if (!live) live = int(block.size());
         result.verified += live - 1;
         // The recurrent rollback distance counts physical rows, including the
         // causal tail skipped by resident kernels and padded CPU expert work.
-        if (fixed)
-            block.resize(std::min(width + 1, o.context - position), anchor);
-        else if (adaptive_dflash_chain && split && !confidence.empty())
-            block.resize(std::max(live, std::min(live <= 4 ? 4 : 8, o.context - position)), anchor);
         if (split)
             split->live_rows(live);
         const int physical = int(block.size());
@@ -1377,12 +1343,6 @@ slave_result Session::State::append(const std::string &text, int limit, std::str
             if (hits > 0.78 * trials) mtp_depth = width;
             else if (hits < 0.67 * trials) mtp_depth = 2;
         }
-        if (adapt && !confidence.empty())
-            budget.observe(confidence, live - 1, keep - 1,
-                           std::chrono::duration<double, std::milli>(verify_end - round_start).count());
-        if (adaptive_dflash_chain && !confidence.empty())
-            chain_budget.observe(confidence, live - 1, keep - 1, physical,
-                                 std::chrono::duration<double, std::milli>(verify_end - round_start).count());
         position += keep;
         if (seeded_mtp) target->commit_mtp(*draft, keep);
         deferred_rows = draft && !injected && !seeded_mtp ? keep : 0;

@@ -14,10 +14,7 @@
 
 // The system-scope release protocol follows Splash's host_step_wait kernel
 // (runtime/metal/kernels/host_step.metal), Apache-2.0; see LICENSE.splash.txt.
-extern "C" id<MTLComputePipelineState> sm_expert_awake_pipeline(id<MTLDevice> device) {
-    const char *enabled=std::getenv("SLAVE_EXPERT_AWAKE");
-    const char *host = std::getenv("SLAVE_EXPERT_HOST_STEP");
-    if ((!enabled || !std::atoi(enabled)) && (!host || !std::atoi(host))) return nil;
+extern "C" id<MTLComputePipelineState> sm_hoststep_wait_pipeline(id<MTLDevice> device) {
     static id<MTLComputePipelineState> pipeline=nil;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
@@ -38,7 +35,7 @@ kernel void slave_host_wait(volatile coherent(system) device const uint *release
         id<MTLFunction> function=[library newFunctionWithName:@"slave_host_wait"];
         id<MTLComputePipelineState> candidate=function ? [device newComputePipelineStateWithFunction:function error:&error] : nil;
         [function release]; [library release];
-        if (!candidate) { fprintf(stderr,"SLAVE_EXPERT_AWAKE unsupported: %s\n",error.localizedDescription.UTF8String); return; }
+        if (!candidate) { fprintf(stderr,"Metal host-step wait unsupported: %s\n",error.localizedDescription.UTF8String); return; }
         id<MTLCommandQueue> queue=[device newCommandQueue];
         id<MTLBuffer> counter=[device newBufferWithLength:4096 options:MTLResourceStorageModeShared];
         bool passed=false;
@@ -61,7 +58,7 @@ kernel void slave_host_wait(volatile coherent(system) device const uint *release
         }
         [counter release]; [queue release];
         if (passed) pipeline=candidate; else [candidate release];
-        fprintf(stderr,"SLAVE_EXPERT_AWAKE coherence_probe=%s\n",passed ? "passed" : "failed; event-only fallback");
+        fprintf(stderr,"Metal host-step coherence probe: %s\n",passed ? "passed" : "failed; host submission without spin");
     });
     return pipeline;
 }

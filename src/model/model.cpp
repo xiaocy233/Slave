@@ -7,6 +7,7 @@
 #include "ggml-cpu.h"
 #ifdef SLAVE_HAS_METAL
 #include "ggml-metal.h"
+#include "backend/metal/dispatch.h"
 #endif
 #ifdef SLAVE_HAS_CUDA
 #include "ggml-cuda.h"
@@ -312,10 +313,7 @@ class PleRowCache {
             // 16-job claim above 48 reads used only 4--8 of 24 workers for
             // a tree's 64--128 independent SSD pages. Large prefill batches
             // retain their amortized 16-job claim.
-            const char *balanced = std::getenv("SLAVE_PLE_BALANCED_IO");
-            const size_t step = balanced && std::atoi(balanced) > 0
-                ? std::clamp(cur_job_count / (2 * io_workers), size_t(1), size_t(16))
-                : (cur_job_count <= io_workers * 2 ? 1 : 16);
+            const size_t step = std::clamp(cur_job_count / (2 * io_workers), size_t(1), size_t(16));
             for (;;) {
                 const size_t j0 = next_job.fetch_add(step, std::memory_order_relaxed);
                 if (j0 >= cur_job_count) break;
@@ -697,14 +695,15 @@ void Weights::place_tensors(Devices &dev, int gpu_layers, bool cpu_experts, bool
     std::vector<std::pair<Tensor *, const uint32_t *>> compressible_routers;
 #ifdef SLAVE_HAS_METAL
     std::vector<Tensor *> plane_matrices;
-    const char *affine_only_env=std::getenv("SLAVE_DFLASH_AF4_ONLY");
-    const char *affine_env=std::getenv("SLAVE_DFLASH_AF4");
-    const bool affine_only=dev.gpu && architecture.dflash2() && affine_only_env && std::atoi(affine_only_env)>0 &&
-                           affine_env && std::atoi(affine_env)>0;
-    const char *affine_context_env=std::getenv("SLAVE_DFLASH_AF4_CONTEXT");
-    const char *affine_residency_env=std::getenv("SLAVE_DFLASH_AF4_RESIDENCY");
-    const bool affine_context_only=affine_only && affine_context_env && std::atoi(affine_context_env)>0 &&
-        affine_residency_env && std::atoi(affine_residency_env)>0;
+    const bool dense_planes_available = dev.gpu && !architecture.dflash2() && sm_device_has_dflash_mpp();
+    // Drop original device projections only when the replacement kernels exist.
+    // Other source formats and partial GPU placement retain their normal weights.
+    const bool affine_draft = dev.gpu && gpu_layers >= layers && architecture.dflash2() &&
+                              sm_device_has_dflash_affine();
+    const auto affine_source = [](const Tensor *t) {
+        return t && t->type == GGML_TYPE_BF16 && ggml_is_matrix(t) && ggml_is_contiguous(t) &&
+               t->ne[1] >= 32 && t->ne[0] % 64 == 0;
+    };
 #endif
     auto bind = [&](Part &part) {
         auto &file = part.file;
@@ -760,45 +759,37 @@ void Weights::place_tensors(Devices &dev, int gpu_layers, bool cpu_experts, bool
             host_expert = host_expert && (layer < main_layers || (mtp_slots && layer == main_layers));
             bool gpu = dev.gpu && gpu_layers > 0 && layer >= layers - gpu_layers && !host_expert;
 #ifdef SLAVE_HAS_METAL
-            const char *stream_embedding=std::getenv("SLAVE_EMBEDDING_ROWS");
             if (gpu && !draft && skip_mtp && separate_head && name=="token_embd.weight" &&
-                architecture.graph==BlockGraph::HyperConnection && stream_embedding && std::atoi(stream_embedding)>0) {
+                architecture.graph==BlockGraph::HyperConnection) {
                 gpu=false;
                 host_token_embedding=t;
                 host_token_embedding_bytes=ggml_nbytes(t);
                 file->advise(data,ggml_nbytes(t),MADV_RANDOM);
                 std::fprintf(stderr,"Token embedding: %zu bytes host-mapped; upload original selected rows\n",host_token_embedding_bytes);
             }
-            const char *head_planes=std::getenv("SLAVE_HEAD_PLANES");
-            const char *qkv_planes=std::getenv("SLAVE_QKV_PLANES");
-            const bool plane_head=name=="output.weight" && head_planes && std::atoi(head_planes)>0;
-            const bool plane_qkv=suffix=="attn_qkv_gate.weight" && qkv_planes && std::atoi(qkv_planes)>0;
-            const char *attn_planes=std::getenv("SLAVE_ATTN_PLANES");
-            const bool plane_attn=attn_planes && std::atoi(attn_planes)>0 &&
-                (suffix=="ssm_out.weight" || suffix=="attn_output.weight" || suffix=="attn_q.weight");
-            const char*hc_planes=std::getenv("SLAVE_HC_UP_PLANES");
-            const bool plane_hc=hc_planes && std::atoi(hc_planes)>0 && t->type==GGML_TYPE_Q8_0 &&
+            const bool plane_head=name=="output.weight";
+            const bool plane_qkv=suffix=="attn_qkv_gate.weight";
+            const bool plane_attn=suffix=="ssm_out.weight" || suffix=="attn_output.weight" || suffix=="attn_q.weight";
+            const bool plane_hc=t->type==GGML_TYPE_Q8_0 &&
                 t->ne[0]==256 && t->ne[1]==8192 &&
                 (suffix=="hc_attn_up.weight" || suffix=="hc_ffn_up.weight" || name=="output_hc_up.weight");
-            const char *hc_down=std::getenv("SLAVE_HC_DOWN_PLANES");
-            const bool plane_hc_down=hc_down && std::atoi(hc_down)>0 && t->type==GGML_TYPE_Q8_0 &&
+            const bool plane_hc_down=t->type==GGML_TYPE_Q8_0 &&
                 t->ne[0]==8192 && (suffix=="hc_attn_down_inject.weight" || suffix=="hc_ffn_down_inject.weight" || name=="output_hc_down.weight");
-            if (gpu && !architecture.dflash2() && (plane_head || plane_qkv || plane_attn || plane_hc || plane_hc_down) &&
+            if (gpu && dense_planes_available && (plane_head || plane_qkv || plane_attn || plane_hc || plane_hc_down) &&
                 (t->type==GGML_TYPE_Q6_K || t->type==GGML_TYPE_Q8_0) && t->ne[0]%256==0) {
                 gpu=false;
                 dense_plane_host_bytes+=ggml_nbytes(t);
                 plane_matrices.push_back(t);
             }
-            // These projections are used only by the proposal network. Context
-            // injection still uses BF16 fc/K/V; retain Q as well to preserve
-            // the existing joined QKV and KV views. Quantize the host-backed
-            // matrices below, then release their unused file-backed pages.
-            if (gpu && affine_only && t->type==GGML_TYPE_BF16 &&
+            // Proposal and context injection both consume AF4 projections.
+            // Quantize host-backed BF16 sources below, without uploading a
+            // second device copy, then discard their unused mapped pages.
+            if (gpu && affine_draft && affine_source(t) &&
                 (suffix=="ffn_gate.weight" || suffix=="ffn_up.weight" || suffix=="ffn_down.weight" ||
                  suffix=="attn_output.weight" || suffix=="attention_conv.weight" ||
                  suffix=="mlp_conv.weight" || name=="selector.weight" ||
-                 (affine_context_only && (name=="fc.weight" || suffix=="attn_q.weight" ||
-                  suffix=="attn_k.weight" || suffix=="attn_v.weight")))) {
+                 name=="fc.weight" || suffix=="attn_q.weight" ||
+                 suffix=="attn_k.weight" || suffix=="attn_v.weight")) {
                 gpu=false;
                 dflash_affine_host_bytes+=ggml_nbytes(t);
             }
@@ -1131,9 +1122,8 @@ void Weights::place_tensors(Devices &dev, int gpu_layers, bool cpu_experts, bool
         std::fprintf(stderr,"Lossless dense planes: %zu matrices, native %zu replaced by %zu device bytes\n",
             plane_matrices.size(),dense_plane_host_bytes,ggml_backend_buffer_get_size(dense_plane_buffer.get()));
     }
-    const char *af4 = std::getenv("SLAVE_DFLASH_AF4");
-    if (dev.gpu && architecture.dflash2() && af4 && std::atoi(af4) > 0) {
-        if (affine_only && group) {
+    if (affine_draft) {
+        if (group) {
             // Preserve the same fused gate/up projection shape after its BF16
             // source leaves the Metal residency set. This alias is never an
             // execution weight: the proposal graph substitutes its AF4 planes.
@@ -1150,7 +1140,7 @@ void Weights::place_tensors(Devices &dev, int gpu_layers, bool cpu_experts, bool
                 projections.emplace(u,ProjectionSlice{joint,g->ne[1]});
             }
         }
-        if (affine_context_only && group) {
+        if (group) {
             // Preserve the exact joined QKV/KV shapes without retaining a
             // second BF16 device copy after both consumers select AF4.
             for(int i=0;i<layers;++i){
@@ -1160,7 +1150,7 @@ void Weights::place_tensors(Devices &dev, int gpu_layers, bool cpu_experts, bool
                    q->ne[0]!=k->ne[0] || k->ne[0]!=v->ne[0] ||
                    static_cast<char*>(q->data)+ggml_nbytes(q)!=k->data ||
                    static_cast<char*>(k->data)+ggml_nbytes(k)!=v->data)
-                    throw std::runtime_error("AF4-only QKV requires adjacent host source rows");
+                    continue; // Nonadjacent or other-format sources project separately.
                 auto*joint=ggml_new_tensor_2d(projection_views.get(),q->type,q->ne[0],q->ne[1]+k->ne[1]+v->ne[1]);
                 auto*kv=ggml_new_tensor_2d(projection_views.get(),q->type,q->ne[0],k->ne[1]+v->ne[1]);
                 ggml_format_name(joint,"%s.joined",q->name);ggml_format_name(kv,"%s.kv",k->name);
@@ -1172,33 +1162,26 @@ void Weights::place_tensors(Devices &dev, int gpu_layers, bool cpu_experts, bool
                 kv_projections.emplace(k,ProjectionSlice{kv,0});kv_projections.emplace(v,ProjectionSlice{kv,k->ne[1]});
             }
         }
-        // BF16 source tensors remain host-readable. With context conversion,
-        // fc/KV and proposal QKV all consume their AF4 copies.
+        // BF16 sources remain host-readable; fc/KV and proposal QKV all use AF4.
         std::vector<Tensor *> matrices;
         for (const auto &[name, raw] : by_name) {
             if (!(name.starts_with("blk.") || name == "selector.weight") ||
-                raw->type != GGML_TYPE_BF16 || !ggml_is_matrix(raw) ||
-                raw->ne[1] < 32 || raw->ne[0] % 64 || !raw->buffer ||
-                (!affine_only && ggml_backend_buffer_is_host(raw->buffer))) continue;
+                !affine_source(raw) || !raw->buffer) continue;
             auto *w = raw;
             if (auto it=projections.find(raw); it!=projections.end()) w=it->second.matrix;
             if (std::find(matrices.begin(),matrices.end(),w)==matrices.end()) matrices.push_back(w);
         }
-        const char *affine_context=std::getenv("SLAVE_DFLASH_AF4_CONTEXT");
-        if(affine_context && std::atoi(affine_context)>0) {
-            // Splash quantizes fc and context K/V with the same AF4 format as
-            // its proposal QKV. Keep both paths on the same trained weights.
-            auto add=[&](Tensor *w) {
-                if(!w || w->type!=GGML_TYPE_BF16 || !ggml_is_matrix(w) || w->ne[0]%64)
-                    throw std::runtime_error("Unsupported DFlash context projection");
-                if(std::find(matrices.begin(),matrices.end(),w)==matrices.end())matrices.push_back(w);
-            };
-            add(get("fc.weight"));
-            for(int i=0;i<layers;++i)for(const char *name:{"attn_k.weight","attn_v.weight"}) {
-                auto *w=get(layer_name(i,name));
-                if(auto it=kv_projections.find(w);it!=kv_projections.end())w=it->second.matrix;
-                add(w);
-            }
+        // Context and proposal projections use the same quantization format.
+        // Q8/F16 sources continue to use their original representation.
+        auto add = [&](Tensor *w) {
+            if (affine_source(w) && std::find(matrices.begin(), matrices.end(), w) == matrices.end())
+                matrices.push_back(w);
+        };
+        add(get("fc.weight"));
+        for (int i = 0; i < layers; ++i) for (const char *name : {"attn_k.weight", "attn_v.weight"}) {
+            auto *w = get(layer_name(i, name));
+            if (auto it = kv_projections.find(w); it != kv_projections.end()) w = it->second.matrix;
+            add(w);
         }
         dflash_affine_views=arena((matrices.size()+1)*ggml_tensor_overhead());
         for (auto *w:matrices) {
@@ -1217,11 +1200,8 @@ void Weights::place_tensors(Devices &dev, int gpu_layers, bool cpu_experts, bool
         }
         std::fprintf(stderr,"DFlash AF4G64: %zu projections, %zu additional device bytes (included in budget)\n",
                      matrices.size(),ggml_backend_buffer_get_size(dflash_affine_buffer.get()));
-        if (affine_only) {
-            for (auto *w:matrices) if (ggml_backend_buffer_is_host(w->buffer)) discard_mapped_pages(*w);
-            std::fprintf(stderr,"DFlash AF4G64: skipped %zu unused BF16 device bytes; context source %s\n",
-                         dflash_affine_host_bytes,affine_context_only?"host-only":"device-retained");
-        }
+        for (auto *w:matrices) if (ggml_backend_buffer_is_host(w->buffer)) discard_mapped_pages(*w);
+        std::fprintf(stderr,"DFlash AF4G64: skipped %zu unused BF16 device bytes\n", dflash_affine_host_bytes);
     }
 #endif
 #ifdef SLAVE_HAS_CUDA

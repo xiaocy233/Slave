@@ -12,8 +12,7 @@ namespace slave::native {
 void Plan::commit_tree() {
 #ifdef SLAVE_HAS_METAL
     tree_commit_control = input(GGML_TYPE_I32, 4 + n);
-    const char *batched_env=std::getenv("SLAVE_DFLASH_COMMIT_BATCH");
-    const bool batched=batched_env && std::atoi(batched_env)>0 && mem.fast_buffer && !mem.host_buffer;
+    const bool batched = mem.fast_buffer && !mem.host_buffer;
     auto *state_base=batched?static_cast<char *>(ggml_backend_buffer_get_base(mem.fast_buffer.get())):nullptr;
     const size_t state_bytes=batched?ggml_backend_buffer_get_size(mem.fast_buffer.get()):0;
     auto add = [&](Tensor *storage, int kind, int columns, int start = 0, int slots = 0) {
@@ -36,7 +35,7 @@ void Plan::commit_tree() {
     for (int i = 0; i < s.layers; ++i) {
         auto &l = mem.layers[i];
         if (l.k) { add(l.k, 1, int(l.k->ne[0])); add(l.v, 1, int(l.v->ne[0])); }
-        if(l.qsa_qk){add(l.qsa_qk,1,int(l.qsa_qk->ne[0]));add(l.qsa_qv,1,int(l.qsa_qv->ne[0]));add(l.qsa_scales,1,int(l.qsa_scales->ne[0]));}
+        if (l.qsa_scales) add(l.qsa_scales, 1, int(l.qsa_scales->ne[0]));
         if (l.conv) add(l.conv, l.conv->ne[1]>mem.slots?4:2, int(l.conv->ne[0]));
         if (l.ple) add(l.ple, 2, int(l.ple->ne[0]));
         if (l.updates) add(l.updates, 3, s.v_groups * (2 * s.state_dim + 4),
@@ -96,8 +95,7 @@ void Plan::dflash2() {
         auto *dynamic = project(i, "attention_conv.weight", normed);
         auto *base = weight(i, "attention_conv.base_kernel");
         auto *input = dflash_conv(c, normed, dynamic, base, x, false);
-        const char *strided_env = std::getenv("SLAVE_DFLASH_STRIDED_QKV");
-        const bool strided = devices.gpu && n == 8 && strided_env && std::atoi(strided_env) > 0;
+        const bool strided = devices.gpu && n == 8;
         // The joined projection already holds Q/K/V in each token row.
         // RMS normalization accepts a row stride, and ring packing can read
         // V in place; copying each projection adds no useful computation.
@@ -111,8 +109,7 @@ void Plan::dflash2() {
         auto *v = project(i, "attn_v.weight", input, !strided);
         Tensor *attn = nullptr;
 #ifdef SLAVE_HAS_METAL
-        const char *ring = std::getenv("SLAVE_DFLASH_RING_ATTN");
-        if (devices.gpu && s.draft_causal && s.window == 2048 && ring && std::atoi(ring) > 0) {
+        if (devices.gpu && s.draft_causal && s.window == 2048) {
             attn = metal_dflash_attention(c, q, k, v, mem.layers[i].k, mem.layers[i].v, positions);
             if (attn) ggml_backend_sched_set_tensor_backend(sched, attn->view_src, devices.fast());
         }
@@ -167,6 +164,5 @@ void Plan::dflash2() {
         ids, model.number("dflash2.vocab_size"), model.real("dflash2.logit_softcap", 0), picks, confidence);
     ggml_set_output(picks);
     expand(picks);
-    if (pass == Pass::ProposeScored) { ggml_set_output(confidence); expand(confidence); }
 }
 } // namespace slave::native

@@ -170,6 +170,7 @@ int gguf_command(int argc, char **argv) {
                    "                         tree uses 7 draft positions; requires Metal\n"
                    "  --draft-full-vocab     disable DFlash2's recent-text vocabulary subset\n"
                    "  --memory-report        log Metal allocations at startup and during generation\n"
+                   "  --kv-q8 0|1           QSA KV format: 0 FP16 (default), 1 INT8 with FP32 scales\n"
                    "  --tokens N --ctx N     generation limit and context capacity (defaults: 32, 512)\n"
                    "  --ubatch N             prompt rows per physical batch (1..2048, default: 128)\n"
                    "  --thinking             enable reasoning in the chat template\n"
@@ -232,6 +233,11 @@ int gguf_command(int argc, char **argv) {
             o.model = v;
         else if (key == "--draft")
             o.draft = v;
+        else if (key == "--kv-q8") {
+            if (std::string_view(v) != "0" && std::string_view(v) != "1")
+                throw std::invalid_argument("--kv-q8 must be 0 or 1");
+            o.kv_format = std::string_view(v) == "1" ? QsaKvFormat::Q8 : QsaKvFormat::F16;
+        }
         else if (key == "--dflash-strategy") {
             const std::string_view strategy(v);
             if (strategy == "tree") o.dflash_strategy = DFlashStrategy::Tree;
@@ -409,6 +415,7 @@ int autotune_command(int argc, char **argv, int first_arg) {
                    "  --expert-threads N     CPU 专家并发线程数 (默认自动按物理核心测算)\n"
                    "  --draft-tokens N       每轮投机草稿步数 (默认自动: 3)\n"
                    "  --mtp-vocab-tiles N    MTP 草稿词表分块裁剪数 (Qwen4 默认自动: 256)\n"
+                   "  --kv-q8 0|1           QSA KV: 0 FP16 (default), 1 Q8 (Metal)\n"
                    "  --kv-ssd-dir DIR       配合 QSA KV SSD 分层卸载测算显存\n";
             return 0;
         }
@@ -435,6 +442,11 @@ int autotune_command(int argc, char **argv, int first_arg) {
             opts.base.model = v;
         else if (key == "--draft")
             opts.base.draft = v;
+        else if (key == "--kv-q8") {
+            if (std::string_view(v) != "0" && std::string_view(v) != "1")
+                throw std::invalid_argument("--kv-q8 must be 0 or 1");
+            opts.base.kv_format = std::string_view(v) == "1" ? QsaKvFormat::Q8 : QsaKvFormat::F16;
+        }
         else if (key == "--output" || key == "-o")
             opts.output_path = v;
         else if (key == "--prompt")

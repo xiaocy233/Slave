@@ -9,7 +9,7 @@ using namespace mpp::tensor_ops;
 #define SM_QSA_PREFETCH 0
 #endif
 
-// Experimental sparse attention for eight consecutive queries (GQA=8).
+// Grouped sparse attention for consecutive queries (GQA=8).
 // Union entries retain a bit for every query/token; no selected token is lost.
 // a[0..10] match sm_qsa_flash_mpp; a[11]=cache rows, a[12]=list stride in uints.
 template<uint QG>
@@ -52,28 +52,6 @@ kernel void sm_qsa_group_queries_impl(device const float *q [[buffer(0)]],device
     float4 v(0);
     if(row<a[0])v=*(device const float4*)(q+ulong(row)*a[3]+ulong(kv*8+h%8)*a[2]+c*4)*as_type<float>(a[8]);
     ((device half4*)packed)[ulong(g.y)*QG*8*64+i]=half4(clamp(v,float4(-65504),float4(65504)));
-}
-
-// Optional INT8 working copy. Persistent KV and decode retain FP16.
-kernel void sm_qsa_group_quantize(device const half *k,device const half *v,
-                                  device char *qk,device char *qv,device float2 *scales,
-                                  constant uint *a,uint2 group [[threadgroup_position_in_grid]],
-                                  ushort lane [[thread_index_in_simdgroup]]) {
-    uint token=group.x,head=group.y;
-    ulong base=ulong(token)*a[5]+head*a[4];
-    float4 k0=float4(*(device const half4*)(k+base+lane*8));
-    float4 k1=float4(*(device const half4*)(k+base+lane*8+4));
-    float4 v0=float4(*(device const half4*)(v+base+lane*8));
-    float4 v1=float4(*(device const half4*)(v+base+lane*8+4));
-    float4 km=max(abs(k0),abs(k1)),vm=max(abs(v0),abs(v1));
-    float ks=simd_max(max(max(km.x,km.y),max(km.z,km.w)))/127.f;
-    float vs=simd_max(max(max(vm.x,vm.y),max(vm.z,vm.w)))/127.f;
-    float ki=ks>0?1.f/ks:0,vi=vs>0?1.f/vs:0;
-    *(device char4*)(qk+base+lane*8)=char4(clamp(rint(k0*ki),-127.f,127.f));
-    *(device char4*)(qk+base+lane*8+4)=char4(clamp(rint(k1*ki),-127.f,127.f));
-    *(device char4*)(qv+base+lane*8)=char4(clamp(rint(v0*vi),-127.f,127.f));
-    *(device char4*)(qv+base+lane*8+4)=char4(clamp(rint(v1*vi),-127.f,127.f));
-    if(lane==0)scales[ulong(token)*a[9]+head]=float2(ks,vs);
 }
 
 template<typename Cache,uint QG,uint TN=QSA_TILE_N,uint SG=QG,bool Split=false,bool Packed=false>
