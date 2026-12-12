@@ -46,6 +46,7 @@ class PleWarmer;
 class WindowsPleReader;
 class WindowsPlePool;
 #endif
+enum class EmbeddedMtp { Load, Skip };
 struct Part {
     std::unique_ptr<Mapping> file;
     Owner<gguf_context, gguf_free> header;
@@ -58,6 +59,7 @@ struct Part {
 struct Weights : Part {
     std::vector<std::unique_ptr<Part>> parts;
     bool canonical_q6 = false, resident_backbone = false, mtp_full_vocab = false;
+    size_t skipped_mtp_bytes = 0;
     int mtp_vocab_tiles = 0, mtp_tile_width = 128;
     int minimum_graph_window = 0;
     std::unique_ptr<GpuMoe> gpu_moe;
@@ -67,6 +69,8 @@ struct Weights : Part {
     std::shared_ptr<MappedDflashCodebooks> mapped_dflash_codebooks;
     Arena dflash_codebook_views;
     Buffer dflash_codebook_buffer;
+    Tensor *host_token_embedding = nullptr;
+    size_t host_token_embedding_bytes = 0;
 #ifdef __APPLE__
     mutable std::unique_ptr<PleRowCache> ple_cache;
 #endif
@@ -82,7 +86,14 @@ struct Weights : Part {
         Tensor *matrix;
         int64_t offset;
     };
-    Arena projection_views, router_word_views;
+    Arena projection_views, router_word_views, dflash_affine_views;
+    Buffer dflash_affine_buffer;
+    Arena dense_plane_views;
+    Buffer dense_plane_buffer;
+    size_t dense_plane_host_bytes = 0;
+    std::unordered_map<const Tensor *, Tensor *> dense_plane_weights;
+    size_t dflash_affine_host_bytes = 0;
+    std::unordered_map<const Tensor *, Tensor *> dflash_affine_weights;
     Buffer router_word_buffer;
     std::unordered_map<const Tensor *, Tensor *> router_words;
     std::unordered_map<const Tensor *, ProjectionSlice> projections, kv_projections;
@@ -91,7 +102,9 @@ struct Weights : Part {
     const ModelDimensions dimensions;
     explicit Weights(const std::string &path);
     Weights(const std::string &path, Devices &dev, int gpu_layers, bool cpu_experts, bool draft = false);
-    void place_tensors(Devices &dev, int gpu_layers, bool cpu_experts, bool draft = false, bool load_mtp = true);
+    void place_tensors(Devices &dev, int gpu_layers, bool cpu_experts, bool draft = false,
+                       EmbeddedMtp embedded_mtp = EmbeddedMtp::Load);
+    size_t embedded_mtp_weight_bytes() const;
     size_t dflash_codebook_device_bytes(Devices &) const;
     bool place_dflash_codebooks_on_device(Devices &);
     void warm_host_ple();

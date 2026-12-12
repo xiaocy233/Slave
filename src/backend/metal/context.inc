@@ -45,6 +45,8 @@ static bool slave_metal_plan_graph(ggml_metal_t ctx, struct ggml_cgraph *gf) {
                 const int end = cuts[c];
                 id<MTLCommandBuffer> cb = [queue commandBufferWithUnretainedReferences];
                 [cb enqueue];
+                sm_expert_scope_begin(queue,ctx->cmd_bufs_ext,cb);
+
                 ggml_metal_op_t ctx_op = ggml_metal_op_init(
                     ctx->dev, cb, gf, ctx->finfo, start, end, ctx->use_concurrency, false, ctx->debug_graph);
                 for (int idx = 0; idx < ggml_metal_op_n_nodes(ctx_op); ++idx) {
@@ -53,11 +55,13 @@ static bool slave_metal_plan_graph(ggml_metal_t ctx, struct ggml_cgraph *gf) {
                     idx += res - 1;
                 }
                 ggml_metal_op_free(ctx_op);
-                [cb commit];
+                cb=sm_expert_scope_end();
+                sm_expert_scope_submit(cb);
                 [ctx->cmd_bufs_ext addObject:[cb retain]];
                 ctx->cmd_buf_last = cb;
                 start = end;
             }
+
             return true;
         }
     }

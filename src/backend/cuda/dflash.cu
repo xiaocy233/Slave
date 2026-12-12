@@ -39,8 +39,10 @@ __global__ void mask(__half *out, const int *pos, int columns, int rows, int sli
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= columns * rows) return;
     const int row = i / columns, col = i % columns;
-    const int last = min(pos[0], sliding - 1) + (causal ? row : rows - 1);
-    out[i] = __float2half_rn(col <= last ? 0.f : -INFINITY);
+    const int old = min(pos[0], sliding - 1);
+    const int first = max(0, old + row + 1 - sliding);
+    const int last = old + (causal ? row : rows - 1);
+    out[i] = __float2half_rn(col >= first && col <= last ? 0.f : -INFINITY);
 }
 
 __device__ bool better(float a, int ia, float b, int ib) {

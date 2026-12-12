@@ -17,7 +17,8 @@ def main():
     p.add_argument('output', type=Path)
     p.add_argument('--gguf-python', type=Path,
                    default=Path.home() / 'Library/Caches/llama_cpp_pinned/gguf-py')
-    p.add_argument('--quant', choices=['q8_0', 'f16'], default='q8_0')
+    p.add_argument('--quant', choices=['q8_0', 'f16', 'bf16'], default='q8_0',
+                   help='projection storage; bf16 preserves source weights without quantization')
     a = p.parse_args()
     sys.path.insert(0, str(a.gguf_python))
     import gguf
@@ -40,6 +41,7 @@ def main():
     w = gguf.GGUFWriter(str(temporary), 'dflash2', use_temp_file=True)
     w.add_custom_alignment(128)
     w.add_uint32('dflash2.converter_revision', 1)
+    w.add_string('dflash2.projection_dtype', a.quant)
     w.add_string('general.name', a.checkpoint.name)
     w.add_string('dflash2.target_architecture', 'qwen4exp')
     w.add_string('dflash2.target_capture', 'next_layer_mix')
@@ -68,7 +70,9 @@ def main():
             begin, end = entry['data_offsets']
             bits = np.frombuffer(data, '<u2', (end - begin) // 2,
                                  8 + size + begin).reshape(entry['shape'])
-            if codebook:
+            if np.any((bits & 0x7f80) == 0x7f80):
+                raise ValueError('Nonfinite source tensor: ' + src)
+            if codebook or (projection and a.quant == 'bf16'):
                 value = bits.copy()
                 w.add_tensor(dst, value, raw_dtype=gguf.GGMLQuantizationType.BF16)
             else:

@@ -5,10 +5,13 @@
 #include <string>
 #include <string_view>
 #include "model/chat_tools.hpp"
+#include "model/kv_format.hpp"
 #include "offload/autotune.hpp"
 #include "slave/inference.h"
 
 namespace slave {
+enum class DFlashStrategy { Tree, Linear, Default };
+
 struct GenerationOptions {
     std::string model, draft, prompt, kv_ssd_dir, tune_profile;
     std::string reasoning_effort, tools_json;
@@ -23,6 +26,9 @@ struct GenerationOptions {
     bool cpu_kv = false, chat = false, thinking = false;
     bool no_online_tune = false;
     bool prepare_decode = true; // CUDA DFlash: lazy preparation; false keeps preparation off
+    bool memory_report = false, draft_full_vocab = false;
+    DFlashStrategy dflash_strategy = DFlashStrategy::Default;
+    QsaKvFormat kv_format = QsaKvFormat::F16;
     bool threads_explicit = false;
     bool expert_threads_explicit = false;
     bool prefetch_explicit = false;

@@ -39,6 +39,9 @@ slave::GenerationOptions options(const slave_options *p, const slave_runtime_opt
         (!p->draft_tokens && p->draft && *p->draft))
         throw std::invalid_argument("Invalid model, capacity or placement options");
     slave::GenerationOptions o;
+    // Keep the existing C ABI and its linear DFlash default. The CLI and
+    // C++ Session options expose the explicit tree/linear strategy selector.
+    o.dflash_strategy = slave::DFlashStrategy::Linear;
     o.model = p->model;
     if (p->draft)
         o.draft = p->draft;

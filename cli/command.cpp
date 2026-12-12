@@ -171,9 +171,14 @@ int gguf_command(int argc, char **argv) {
                    "                         default: embedded MTP when present, otherwise history "
                    "lookup\n"
                    "  --draft-tokens N       maximum proposals per round, 0..15 (0: target only)\n"
-                   "  --draft-min-p P        truncate DFlash at cumulative probability < P (0..1, default 0)\n"
+                   "  --draft-min-p P        truncate linear DFlash at cumulative probability < P (0..1, default 0)\n"
                    "  --debug               reserved debug-module entry (no diagnostics installed)\n"
                    "  --decode-prepare MODE  CUDA DFlash preparation: lazy (default) or off\n"
+                   "  --dflash-strategy S    Qwen4 DFlash2: tree (Metal default) or linear (CUDA/CPU default)\n"
+                   "                         tree uses 7 draft positions; requires Metal\n"
+                   "  --draft-full-vocab     score the full DFlash2 draft vocabulary\n"
+                   "  --memory-report        log Metal allocations at startup and during generation\n"
+                   "  --kv-q8 0|1           QSA KV format: 0 FP16 (default), 1 INT8 with FP32 scales (Metal only)\n"
                    "  --tokens N --ctx N     generation limit and context capacity (defaults: 32, 512)\n"
                    "  --ubatch N             prompt rows per physical batch (1..2048, default: 128)\n"
                    "  --thinking             enable reasoning in the chat template\n"
@@ -217,6 +222,14 @@ int gguf_command(int argc, char **argv) {
             json_stdout = true;
             continue;
         }
+        if (key == "--memory-report") {
+            o.memory_report = true;
+            continue;
+        }
+        if (key == "--draft-full-vocab") {
+            o.draft_full_vocab = true;
+            continue;
+        }
         if (key == "--cpu-kv") {
             o.cpu_kv = true;
             continue;
@@ -234,6 +247,17 @@ int gguf_command(int argc, char **argv) {
             o.draft = v;
         else if (key == "--decode-prepare")
             o.prepare_decode = decode_preparation(v);
+        else if (key == "--kv-q8") {
+            if (std::string_view(v) != "0" && std::string_view(v) != "1")
+                throw std::invalid_argument("--kv-q8 must be 0 or 1");
+            o.kv_format = std::string_view(v) == "1" ? QsaKvFormat::Q8 : QsaKvFormat::F16;
+        }
+        else if (key == "--dflash-strategy") {
+            const std::string_view strategy(v);
+            if (strategy == "tree") o.dflash_strategy = DFlashStrategy::Tree;
+            else if (strategy == "linear") o.dflash_strategy = DFlashStrategy::Linear;
+            else throw std::invalid_argument("--dflash-strategy must be tree or linear");
+        }
         else if (key == "--prompt")
             o.prompt = v;
         else if (key == "--prompt-file")
@@ -414,6 +438,7 @@ int autotune_command(int argc, char **argv, int first_arg) {
                    "  --expert-threads N     CPU 专家并发线程数 (默认自动按物理核心测算)\n"
                    "  --draft-tokens N       每轮投机草稿步数上限 (默认: 3)\n"
                    "  --mtp-vocab-tiles N    MTP 草稿词表分块裁剪数 (Qwen4 默认自动: 256)\n"
+                   "  --kv-q8 0|1           QSA KV: 0 FP16 (default), 1 Q8 (Metal)\n"
                    "  --kv-ssd-dir DIR       配合 QSA KV SSD 分层卸载测算显存\n";
             return 0;
         }
@@ -444,6 +469,11 @@ int autotune_command(int argc, char **argv, int first_arg) {
             opts.base.model = v;
         else if (key == "--draft")
             opts.base.draft = v;
+        else if (key == "--kv-q8") {
+            if (std::string_view(v) != "0" && std::string_view(v) != "1")
+                throw std::invalid_argument("--kv-q8 must be 0 or 1");
+            opts.base.kv_format = std::string_view(v) == "1" ? QsaKvFormat::Q8 : QsaKvFormat::F16;
+        }
         else if (key == "--output" || key == "-o")
             opts.output_path = v;
         else if (key == "--prompt")
