@@ -17,10 +17,12 @@ struct GenerationOptions {
     int prefill_rows = 128;
     int expert_threads = 0;
     int mtp_vocab_tiles = -1;
+    float draft_min_p = 0; // optional confidence cutoff for feature drafts
     int kv_gpu_mb = -1, kv_host_mb = -1;
     std::optional<size_t> available_memory; // bytes available before loading model weights
     bool cpu_kv = false, chat = false, thinking = false;
     bool no_online_tune = false;
+    bool prepare_decode = true; // CUDA DFlash: lazy preparation; false keeps preparation off
     bool threads_explicit = false;
     bool expert_threads_explicit = false;
     bool prefetch_explicit = false;

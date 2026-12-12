@@ -19,6 +19,7 @@ struct alignas(64) TuneControl {
     int32_t sample_timings;    // 1 = record %%globaltimer copy & compute timestamps into ring
     int32_t round_slot;        // ring index [0 .. kTuneRingSlots - 1]
     int32_t n_layers;          // number of MoE layers per round slot
+    int32_t cpu_workers;       // automatic entry budget when dispatch exceeds worker capacity
 };
 
 // Per-layer route and hardware timing record stored in host-mapped pinned memory.

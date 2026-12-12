@@ -423,6 +423,7 @@ struct Work {
     enum Phase { Both, Gate, GateRows, Down } phase = Both;
     int tiles = 1;
     bool used_dual = false;
+    int gate_rows = 4;
 };
 enum PrefetchDependency { JoinAtConsumer = 1, WaitForProducer = 2 };
 struct CpuBranch {
@@ -531,23 +532,25 @@ struct Split final : Experts {
         int sm_count, major;
         require_cuda(cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, 0));
         require_cuda(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0));
-        const bool laptop_profile = major == 12 && sm_count == 26 &&
+        const bool hybrid_cache_pipeline = major >= 8 &&
             m.architecture.graph == BlockGraph::Hybrid && pin_layers >= 0 && width == 2048 && top == 8;
-        const bool q4_laptop = major >= 8 && mixed_iq_cache && pin_layers >= 0;
-        early_demand = q4_laptop;
-        if (q4_laptop && threads >= 4) {
+        const bool iq_cache_pipeline = major >= 8 && mixed_iq_cache && pin_layers >= 0;
+        early_demand = iq_cache_pipeline;
+        if (iq_cache_pipeline && threads >= 4) {
             pipeline_min_groups = 1;
             pipeline_gate_tiles = 8;
         }
-        const bool mapped_cpu_parts = laptop_profile || q4_laptop;
-        async_gate = laptop_profile || q4_laptop;
-        fuse_gate_q8 = laptop_profile;
-        router_four = laptop_profile;
+        const bool mapped_cpu_parts = hybrid_cache_pipeline || iq_cache_pipeline;
+        async_gate = hybrid_cache_pipeline || iq_cache_pipeline;
+        fuse_gate_q8 = hybrid_cache_pipeline;
+        router_four = hybrid_cache_pipeline;
         const int copy_blocks = std::max(2, sm_count / 4);
-        demand_blocks = (laptop_profile || q4_laptop) ? 12 : copy_blocks;
-        prefetch_blocks = (laptop_profile || q4_laptop) ? 4 : copy_blocks;
+        // Budget demand copies in two quarter-SM groups, leaving the other
+        // groups available to concurrent resident computation and prefetch.
+        demand_blocks = (hybrid_cache_pipeline || iq_cache_pipeline) ? 2 * copy_blocks : copy_blocks;
+        prefetch_blocks = (hybrid_cache_pipeline || iq_cache_pipeline) ? std::max(1, sm_count / 6) : copy_blocks;
         branch.init();
-        if (pin_layers >= 0 && cap && (laptop_profile || q4_laptop)) {
+        if (pin_layers >= 0 && cap && (hybrid_cache_pipeline || iq_cache_pipeline)) {
             resident_branch.init();
             resident_weights.allocate(size_t(std::min(rows, 16)) * top);
         }
@@ -639,13 +642,14 @@ struct Split final : Experts {
             shadow_tune_ctrl = {};
             shadow_tune_ctrl.prefetch_budget = prefetch;
             shadow_tune_ctrl.cpu_cap = cpu_max;
+            shadow_tune_ctrl.cpu_workers = std::max(1, threads);
             shadow_tune_ctrl.probe_cpu_cap = -1;
             shadow_tune_ctrl.n_layers = n_layers;
             *tune_ctrl.ptr = shadow_tune_ctrl;
             shadow_tune_valid = true;
             for (int i = 0; i < n_layers; ++i) {
                 if (layers[i]->dynamic()) {
-                    layers[i]->cache.ctrl = tune_ctrl.alias;
+                    layers[i]->cache.ctrl = gpu_tune_control();
                     layers[i]->cache.ring = tune_ring.alias;
                     layers[i]->cache.layer_index = i;
                 }
@@ -707,7 +711,7 @@ struct Split final : Experts {
             }
             mid.replace(fb_jobs * inner);
             gpu_mid.replace(max_jobs * inner / 32);
-            partial_rows = std::min(fb_rows, 128);
+            partial_rows = rows; // Fixed-order prefill needs one partial per routed token/expert.
             partial.replace(size_t(partial_rows) * top * width);
         }
         cpu_mid.resize(fb_jobs * inner);
@@ -787,7 +791,8 @@ struct Split final : Experts {
             if (!l.dual_map.ptr) l.dual_map.allocate(total);
             require_cuda(cudaMemcpy(l.dual_map.ptr, dual_host.data(), total * sizeof(int), cudaMemcpyHostToDevice));
             if (l.dynamic() && !l.seed_copies.ptr) {
-                l.seed_copies.allocate(std::max(1, cap_l));
+                // Deferred seeding can replace slots that were lent to the ring too.
+                l.seed_copies.allocate(std::max(size_t(1), l.contents.size()));
                 l.seed_count.allocate(1);
                 l.seed_votes.allocate(total);
             }
@@ -1212,8 +1217,10 @@ struct Split final : Experts {
         const int cap_l = l.dual_cap();
         const auto dk = classify_dual_quant(l.down.t->type);
         if (dk != DualQuantKind::Unsupported && (width % 32) == 0) {
+            auto *destination = partial.ptr;
             if (zero_output) {
-                require_cuda(cudaMemsetAsync(output, 0, size_t(rows) * width * sizeof(float), stream));
+                require_cuda(cudaMemsetAsync(destination, 0, size_t(rows) * width * sizeof(float) *
+                                              top, stream));
             }
             const dim3 grid(width / kDualRowTile, max_tiles);
             const dim3 block(32, 4);
@@ -1224,7 +1231,7 @@ struct Split final : Experts {
                     inner, width, l.down.t->nb[1], l.down.t->nb[2],
                     cap_l, loc_lo, loc_hi, ring_loc_base,
                     l.dual_map.ptr, gpu_mid.ptr, dual_tiles.ptr, dual_sorted_jobs.ptr,
-                    weights_dev, top, output);
+                    weights_dev, top, destination);
             };
             switch (dk) {
             case DualQuantKind::Iq3Xxs: dispatch_kind.template operator()<DualQuantKind::Iq3Xxs>(); break;
@@ -1233,6 +1240,9 @@ struct Split final : Experts {
             case DualQuantKind::Q4K:    dispatch_kind.template operator()<DualQuantKind::Q4K>();    break;
             default: break;
             }
+            if (loc_hi >= total)
+                reduce_all_routed<<<dim3((width + 127) / 128, rows), 128, 0, stream>>>(
+                    partial.ptr, top, width, output);
         } else {
             for (int first = 0; first < rows; first += partial_rows) {
                 const int tile = std::min(partial_rows, rows - first);
@@ -1671,7 +1681,7 @@ struct Split final : Experts {
             (l.down.t->type == GGML_TYPE_IQ4_XS || l.down.t->type == GGML_TYPE_IQ3_S);
     }
     bool parallel_mixed(const Work &w) const {
-        if (!mixed_iq_cache || !resident_branch.stream || !iq_scratch.ptr || w.rows > 4) return false;
+        if (!mixed_iq_cache || !resident_branch.stream || !iq_scratch.ptr || w.rows > 8) return false;
         const auto gate = w.layer->gate.t->type, down = w.layer->down.t->type;
         return gate == w.layer->up.t->type &&
             (gate == GGML_TYPE_IQ3_XXS || gate == GGML_TYPE_IQ3_S || gate == GGML_TYPE_IQ4_XS) &&
@@ -1683,7 +1693,7 @@ struct Split final : Experts {
         publish_cpu_routes<<<1, 256, 0, stream>>>(signal.alias, w.index, w.rows, width, top,
             x, routes, gates, l.map.ptr, l.dynamic(), input.alias, ids.alias, weights.alias,
             resident_ids.ptr, needs_cpu.ptr, w.rows <= 4 ? route_groups.ptr : nullptr,
-            resident_weights.ptr, l.dynamic() ? tune_ctrl.alias : nullptr,
+            resident_weights.ptr, l.dynamic() ? gpu_tune_control() : nullptr,
             l.dynamic() ? tune_ring.alias : nullptr);
     }
     static void stage_gpu(Tensor *t, cudaStream_t stream, void *opaque) {
@@ -1750,7 +1760,7 @@ struct Split final : Experts {
         }
         const bool packed_iq2 = s.has_iq2(w);
         const bool branch_demand = s.mixed_iq_cache && s.demand.stream && s.resident_branch.stream &&
-                                   (packed_iq2 || s.parallel_mixed(w)) && rows <= 4 && l.dynamic();
+                                   (packed_iq2 || s.parallel_mixed(w)) && rows <= 8 && l.dynamic();
         if (!staged && l.dynamic()) {
             if (branch_demand) {
                 require_cuda(cudaEventRecord(s.demand.ready, stream));
@@ -1775,7 +1785,7 @@ struct Split final : Experts {
         if (staged && !branch_demand) require_cuda(cudaStreamWaitEvent(stream, s.demand.done, 0));
         if (s.resident) {
             if (packed_iq2) {
-                const bool concurrent = s.resident_branch.stream && rows <= 4;
+                const bool concurrent = s.resident_branch.stream && rows <= 8;
                 cudaStream_t expert_stream = stream;
                 if (concurrent) {
                     // All GGML inputs can be released when this node returns.
@@ -1807,11 +1817,14 @@ struct Split final : Experts {
                 require_cuda(cudaEventRecord(s.resident_branch.ready, stream));
                 stream = s.resident_branch.stream;
                 require_cuda(cudaStreamWaitEvent(stream, s.resident_branch.ready, 0));
-                if (branch_demand) require_cuda(cudaStreamWaitEvent(stream, s.demand.done, 0));
+                if (branch_demand) require_cuda(cudaStreamWaitEvent(stream,
+                    s.demand.done, 0));
                 weights = s.resident_weights.ptr;
             }
             const auto gate_type = l.gate.t->type;
-            const bool cached_shape = s.mixed_iq_cache && s.iq_scratch.ptr && rows <= 4;
+            // The graph preparation step chose four- or eight-row weight reuse.
+            // Runtime replay only reads that stable choice.
+            const bool cached_shape = s.mixed_iq_cache && s.iq_scratch.ptr && rows <= 8;
             IqExpertFill fill{rows <= 4 && s.signal.ptr ? s.route_groups.ptr : nullptr, s.async_gate, false};
             bool packed_mid = false;
             if (cached_shape && gate_type == l.up.t->type &&
@@ -1821,10 +1834,11 @@ struct Split final : Experts {
                     gate_type == GGML_TYPE_IQ3_S ? IqGateFormat::iq3_s :
                     gate_type == GGML_TYPE_IQ4_XS ? IqGateFormat::iq4_xs : IqGateFormat::iq3_xxs;
                 packed_mid = true;
-                for (int first = 0; first < rows; first += 4) {
+                const int gate_rows = w.gate_rows;
+                for (int first = 0; first < rows; first += gate_rows) {
                     const int job = first * s.top;
                     require_cuda(run_cached_gate(format, l.gate.gpu.ptr, l.up.gpu.ptr, x_q8 + first * (s.width / 32),
-                                                 s.resident_ids.ptr + job, std::min(4, rows - first),
+                                                 s.resident_ids.ptr + job, std::min(gate_rows, rows - first),
                                                  s.mid.ptr + job * s.inner, stream,
                                                  s.gpu_mid.ptr + job * (s.inner / 32), fill));
                 }
@@ -1836,11 +1850,17 @@ struct Split final : Experts {
                 pack_rows<<<dim3((s.inner + 127) / 128, count), 128, 0, stream>>>(
                     s.mid.ptr, s.gpu_mid.ptr, s.inner,
                     parallel ? s.resident_ids.ptr : ids, parallel ? nullptr : l.map.ptr);
-            if (branch_demand && !parallel) require_cuda(cudaStreamWaitEvent(stream, s.demand.done, 0));
+            if (branch_demand && !parallel)
+                require_cuda(cudaStreamWaitEvent(stream, s.demand.done, 0));
             const int *down_ids = s.resident_ids.ptr;
             if (cached_shape && (l.down.t->type == GGML_TYPE_IQ3_S || l.down.t->type == GGML_TYPE_IQ4_XS)) {
-                require_cuda(run_cached_down(l.down.t->type == GGML_TYPE_IQ4_XS, l.down.gpu.ptr, s.gpu_mid.ptr,
-                                             down_ids, weights, rows, output, stream));
+                // Sparse resident caches seldom amortize the route checks and
+                // partial merge. Keep their single-launch reference path.
+                if (rows >= 5 && int(l.contents.size()) * 2 >= s.total && s.partial_rows >= rows)
+                    require_cuda(run_auto_down(l.down.t->type == GGML_TYPE_IQ4_XS, l.down.gpu.ptr, s.gpu_mid.ptr,
+                                                 down_ids, weights, rows, output, s.partial.ptr, stream));
+                else require_cuda(run_cached_down(l.down.t->type == GGML_TYPE_IQ4_XS, l.down.gpu.ptr, s.gpu_mid.ptr,
+                                                  down_ids, weights, rows, output, stream));
                 if (parallel) require_cuda(cudaEventRecord(s.resident_branch.done, stream));
                 return;
             }
@@ -1898,7 +1918,7 @@ struct Split final : Experts {
             wait_for_cpu<<<1, 1, 0, stream>>>(s.signal.alias, s.needs_cpu.ptr);
         else
             require_cuda(cudaStreamWaitEvent(stream, s.branch.done, 0));
-        if (s.resident_branch.stream && t->ne[1] <= 4) {
+        if (s.resident_branch.stream && t->ne[1] <= 8) {
             const auto *work = static_cast<const Work *>(slave_cuda_op(t->src[0]).context);
             if (s.has_iq2(*work) || s.parallel_mixed(*work))
                 require_cuda(cudaStreamWaitEvent(stream, s.resident_branch.done, 0));
@@ -1923,7 +1943,7 @@ struct Split final : Experts {
                 t->src[2] ? static_cast<const float *>(t->src[2]->data) : nullptr,
                 t->src[2] ? int(t->src[2]->nb[1] / sizeof(float)) : 0,
                 work.rows <= 4 ? work.layer->cache.latency : nullptr, work.layer->cache.trial,
-                (work.rows <= kTuneMaxRows && work.layer->dynamic()) ? s.tune_ctrl.alias : nullptr,
+                (work.rows <= kTuneMaxRows && work.layer->dynamic()) ? s.gpu_tune_control() : nullptr,
                 (work.rows <= kTuneMaxRows && work.layer->dynamic()) ? s.tune_ring.alias : nullptr,
                 work.index);
             require_cuda(cudaPeekAtLastError());
@@ -1935,7 +1955,7 @@ struct Split final : Experts {
             signaled ? s.host_sum.alias : s.device_sum.ptr,
             static_cast<const float *>(t->src[1]->data), static_cast<float *>(t->data), n,
             signaled ? s.needs_cpu.ptr : nullptr,
-            track_join ? s.tune_ctrl.alias : nullptr,
+            track_join ? s.gpu_tune_control() : nullptr,
             track_join ? s.tune_ring.alias : nullptr,
             track_join ? routed_work->index : -1);
         require_cuda(cudaPeekAtLastError());
@@ -1960,6 +1980,28 @@ struct Split final : Experts {
         if (t->type == GGML_TYPE_F32 && t->nb[0] == sizeof(float) && t->nb[1] % sizeof(float) == 0)
             return t;
         return ensure_cont(c, t);
+    }
+    void prepare_kernels(ggml_cgraph *graph) override {
+        if (!mixed_iq_cache || !resident || !iq_scratch.ptr ||
+            !IqExpertKernel::supports_weights(width, inner, top)) return;
+        for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
+            auto op = slave_cuda_op(ggml_graph_node(graph, i));
+            if (op.launch != start_gpu) continue;
+            auto &w = *static_cast<Work *>(op.context);
+            if (w.owner != this || w.rows < 5 || w.rows > 8 || has_iq2(w)) continue;
+            const auto type = w.layer->gate.t->type;
+            if (type != w.layer->up.t->type) continue;
+            IqGateFormat format;
+            switch (type) {
+            case GGML_TYPE_IQ2_S: format = IqGateFormat::iq2_s; break;
+            case GGML_TYPE_IQ3_S: format = IqGateFormat::iq3_s; break;
+            case GGML_TYPE_IQ3_XXS: format = IqGateFormat::iq3_xxs; break;
+            case GGML_TYPE_IQ4_XS: format = IqGateFormat::iq4_xs; break;
+            default: continue;
+            }
+            w.gate_rows = choose_cached_gate_rows(format, w.rows, async_gate,
+                w.layer->gate.gpu.ptr, w.layer->up.gpu.ptr, int(w.layer->contents.size()));
+        }
     }
     void link_prefetches(ggml_cgraph *graph) override {
         // In a single GPU graph the next layer's attention is independent of its
@@ -1997,7 +2039,9 @@ struct Split final : Experts {
         const int nargs = packed_x ? 6 : staged ? 5 : prediction ? 4 : 3;
         auto *t = ggml_custom_4d(c, GGML_TYPE_F32, width, rows, 1, 1, args, nargs,
                                  misplaced, 1, nullptr);
-        slave_cuda_attach(t, start_gpu, &w);
+        // Prefill stages a rolling expert ring and mutates host-side DMA state.
+        // Replaying it as a captured graph bypasses that per-chunk work.
+        slave_cuda_attach(t, start_gpu, &w, rows < kDualMinPrefillRows);
         return t;
     }
     bool supports_shared_join(int rows) const override {
@@ -2014,7 +2058,7 @@ struct Split final : Experts {
         Tensor *args[] = {routed, ensure_cont(c, shared), gate, keep_alive};
         const int nargs = keep_alive ? 4 : gate ? 3 : 2;
         auto *t = ggml_custom_4d(c, GGML_TYPE_F32, width, routed->ne[1], 1, 1, args, nargs, misplaced, 1, nullptr);
-        slave_cuda_attach(t, finish_gpu, this);
+        slave_cuda_attach(t, finish_gpu, this, routed->ne[1] < kDualMinPrefillRows);
         return t;
     }
     Tensor *finish(ggml_context *c, Tensor *routed, Tensor *shared) override {
@@ -2048,11 +2092,15 @@ struct Split final : Experts {
         r.gpu_assignments = gpu_jobs + (signal.ptr ? signal.ptr->all_resident : 0);
         r.captured_passes = captures;
     }
+    const TuneControl *gpu_tune_control() const {
+        return tune_ctrl.alias;
+    }
     void commit_shadow_ctrl(const TuneControl &next) {
         if (!tune_ctrl.ptr) return;
         if (!shadow_tune_valid || std::memcmp(&next, &shadow_tune_ctrl, sizeof(TuneControl)) != 0) {
             shadow_tune_ctrl = next;
             *tune_ctrl.ptr = next;
+            // Policy changes happen between completed verification passes.
             shadow_tune_valid = true;
         }
     }
@@ -2255,15 +2303,19 @@ ExpertBudget cuda_expert_budget(std::optional<size_t> requested) {
 std::unique_ptr<Experts> make_experts(const Weights &m, int layers, int top, int resident, int threads,
                                       int rows, bool movable, int prefetch, int cpu_cap,
                                       int prefill_rows, int decode_rows, bool staging, const MeasureExpertGraphs &measure,
-                                      const ExpertBudget &budget, int requested_pin_layers) {
+                                      const ExpertBudget &budget, int requested_pin_layers,
+                                      CodebookPlacement *codebooks) {
     int pin_layers = -1;
     ExpertWorkspace graphs;
     const int total = m.dimensions.experts;
-    if (resident >= 0) {
+    const bool fixed_capacity = resident >= 0;
+    if (fixed_capacity) {
         pin_layers = (requested_pin_layers >= 0 && !movable && resident > 0 && resident < total && total <= 1024)
                          ? std::min(requested_pin_layers, layers)
                          : choose_cuda_pin_layers(m, layers, resident, movable);
-    } else {
+    }
+    if (!fixed_capacity || codebooks) {
+        if (!measure) throw std::logic_error("Expert placement requires graph workspace measurements");
         size_t slot_bytes = 0;
         std::vector<size_t> layer_slot_bytes(layers, 0);
         std::array<size_t, 3> max_stride{};
@@ -2319,13 +2371,34 @@ std::unique_ptr<Experts> make_experts(const Weights &m, int layers, int top, int
                 }
                 return bytes;
             };
-            int chosen = representative == total || representative == 0
-                ? (expert_allocation_fits(budget.limit, graphs, cost(representative)) ? representative : -1)
-                : largest_expert_capacity(ceiling, budget.limit, graphs, cost);
+            auto capacity_for = [&](size_t extra) {
+                auto candidate_cost = [&](int cap) {
+                    auto a = cost(cap);
+                    a.resident = add_bytes(a.resident, extra);
+                    return a;
+                };
+                return fixed_capacity || representative == total || representative == 0
+                    ? (expert_allocation_fits(budget.limit, graphs, candidate_cost(representative)) ? representative : -1)
+                    : largest_expert_capacity(ceiling, budget.limit, graphs, candidate_cost);
+            };
+            int chosen = capacity_for(0);
+            if (codebooks) {
+                // Explicit slots can already rely on prefill borrowing their cache
+                // storage. Keep that behavior, but never add device codebooks unless
+                // the complete unborrowed peak fits the budget.
+                const int host_cap = fixed_capacity ? representative : chosen;
+                const int device_cap = capacity_for(codebooks->bytes);
+                codebooks->choose(host_cap, device_cap, total, top, dyn_slot_bytes);
+                chosen = codebooks->device ? device_cap : host_cap;
+            }
             if (chosen < 0 || (!chosen && representative)) return false;
             resident = chosen;
             pin_layers = pin;
-            log_expert_budget("CUDA", chosen, budget.limit, cost(chosen), graphs);
+            if (!fixed_capacity) {
+                auto allocation = cost(chosen);
+                if (codebooks && codebooks->device) allocation.resident = add_bytes(allocation.resident, codebooks->bytes);
+                log_expert_budget("CUDA", chosen, budget.limit, allocation, graphs);
+            }
             return true;
         };
         auto try_fit = [&](int representative, int ceiling, int pin) {
@@ -2336,16 +2409,25 @@ std::unique_ptr<Experts> make_experts(const Weights &m, int layers, int top, int
                 return false;
             }
         };
-        bool fitted = requested_pin_layers < 0 && supported && slot_bytes <= budget.limit / total &&
-                      try_fit(total, total, -1);
-        if (!fitted && supported && total > 1) {
-            const int dynamic = !movable && total <= 1024
-                                    ? (requested_pin_layers >= 0 ? std::min(requested_pin_layers, layers) : 0)
-                                    : -1;
-            fitted = try_fit(1, total - 1, dynamic);
+        if (fixed_capacity) {
+            if (!try_fit(resident, resident, pin_layers)) {
+                // The optional planner must not make an existing explicit-capacity
+                // configuration fail just because the sizing probe ran out of memory.
+                codebooks->device = false;
+            }
+            graphs = {}; // Preserve the explicit-capacity prefill borrowing policy.
+        } else {
+            bool fitted = requested_pin_layers < 0 && supported && slot_bytes <= budget.limit / total &&
+                          try_fit(total, total, -1);
+            if (!fitted && supported && total > 1) {
+                const int dynamic = !movable && total <= 1024
+                                        ? (requested_pin_layers >= 0 ? std::min(requested_pin_layers, layers) : 0)
+                                        : -1;
+                fitted = try_fit(1, total - 1, dynamic);
+            }
+            if (!fitted && !try_fit(0, 0, -1))
+                throw std::runtime_error("Insufficient memory for the CUDA inference workspace");
         }
-        if (!fitted && !try_fit(0, 0, -1))
-            throw std::runtime_error("Insufficient memory for the CUDA inference workspace");
     }
     auto split = std::make_unique<Split>(m, layers, top, resident, threads, rows, pin_layers, prefetch, cpu_cap);
     split->prefill_row_limit = prefill_rows;

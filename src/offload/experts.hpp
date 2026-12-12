@@ -2,6 +2,7 @@
 #include "model/model.hpp"
 #include "offload/tune_types.hpp"
 #include "expert_budget.hpp"
+#include "codebook_placement.hpp"
 #include "slave/inference.h"
 #include <vector>
 namespace slave::native {
@@ -29,6 +30,7 @@ class Experts {
     virtual bool ranks_predictions(int) const { return false; }
     virtual bool four_row_router() const { return false; }
     virtual void link_prefetches(ggml_cgraph *) {}
+    virtual void prepare_kernels(ggml_cgraph *) {}
     virtual Tensor *stage(ggml_context *, int, Tensor *, Tensor *, Tensor *) { return nullptr; }
     virtual Tensor *begin_predicted(ggml_context *c, int i, Tensor *x, Tensor *ids, Tensor *weights,
                                     Tensor *, Tensor * = nullptr, Tensor * = nullptr) {
@@ -98,6 +100,7 @@ ExpertBudget cuda_expert_budget(std::optional<size_t> requested);
 std::unique_ptr<Experts> make_experts(const Weights &, int layers, int used, int resident, int threads,
                                       int max_rows, bool movable, int prefetch, int cpu_cap,
                                       int prefill_rows, int decode_rows, bool staging, const MeasureExpertGraphs &,
-                                      const ExpertBudget &, int requested_pin_layers = -1);
+                                      const ExpertBudget &, int requested_pin_layers = -1,
+                                      CodebookPlacement *codebooks = nullptr);
 #endif
 } // namespace slave::native

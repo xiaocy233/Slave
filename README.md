@@ -58,7 +58,7 @@ Qwen4-35B-A3B 的两片 GGUF 放在同一目录，传入第一片即可使用内
 
 Metal 对满足分块条件的大词表 Q6_K MTP 草稿头先用四分之一隐藏维度筛选候选词，再用完整权重重算每个词表块的前四名。目标模型仍对完整词表做贪心验证。这个优化直接读取 GGUF 中的权重。
 
-全 GPU 的稠密混合注意力模型使用 Q4_K 前馈门投影和 MTP 时，默认先提议 2 个 token，近期接受率高时增至 6 个，接受率回落时缩回。最近 512 个 token 中出现过相同的至少 6 个 token 的后缀，且有完整后续片段时，可直接用该片段作为草稿。两种草稿都由同一个目标模型验证。4 到 8 行验证共用一次 K 量化权重解码，直接读取原有 GGUF 块，包括目标词表的 Q6_K。显式指定 `--draft-tokens N` 可以固定 MTP 宽度。
+MTP 的每轮草稿上限由 `--draft-tokens N` 指定，运行中保持固定。全 GPU 的稠密混合注意力模型在 4 至 8 行验证时可共用一次 K 量化权重解码，直接读取原有的 GGUF 块，包括目标词表的 Q6_K。
 
 全 GPU 稠密模型在 Metal 上验证多行时，128 维 GDN 保存首行的完整 FP32 状态，以及后续各行的 key、更新量和衰减系数。下一轮只恢复实际接受的前缀。M6 的少行 K 量化矩阵乘每个工作组计算 8 个输出通道。
 
@@ -79,7 +79,7 @@ build/slave-cli generate --model Qwen3.6-35B-A3B-UD-IQ3_S.gguf --draft Qwen3.6-3
 | 让目标、草稿、专家和 KV 全部驻留 GPU | 对上例模型传入 `--gpu-layers 99`，省略 `--gpu-experts` 和 `--cpu-kv`。512 上下文时，RTX 5090 上实测显存增量约 14.5 GiB。 |
 | 将 KV 放在主存 | `--cpu-kv` 将注意力 KV 和使用它的注意力计算放到 CPU。 |
 | 使用 MTP | 有内置 MTP 头时省略 `--draft`，独立 MTP 头通过 `--draft FILE` 指定。缺少草稿权重和内置头时使用历史文本提议。 |
-| 控制投机宽度 | `--draft-tokens N` 设置每轮最多提议的 token 数。Metal 的稠密 Q4_K 全 GPU MTP 默认在 2 和 6 之间切换。DFlash 在支持的驻 GPU 或混合专家路径上，Metal 默认提议 2 个，CUDA 默认提议 5 个。 |
+| 控制投机宽度 | `--draft-tokens N` 设置每轮草稿上限。支持的驻 GPU 或混合专家路径上，DFlash 默认在 Metal 提议 2 个、在 CUDA 提议 5 个，[Qwen4 DFlash2](docs/dflash2-qwen4.md) 默认提议 7 个。 |
 
 `slave-cli inspect MODEL.gguf` 查看架构、张量与量化类型。分片模型传入首个分片。`slave-cli generate --help` 列出生成参数。
 
@@ -122,7 +122,7 @@ Qwen4-35B-A3B 的 `qwen4exp` 路径支持四路超连接、Gated DeltaNet、稀�
 
 ## 硬件感知调优与在线参数搜索
 
-动态专家缓存卸载模式下不开启草稿置信度截断（固定 $\tau = 0$），离线与在线控制面在保持单张 CUDA Graph 重放拓扑不变的前提下联合优化显存槽位布局与 $(p, c) = (\text{跨层预取数}, \text{CPU 冷未命中分流上限})$：
+草稿置信度截断默认关闭。使用 DFlash2 时可通过 `--draft-min-p P` 指定累计置信度阈值，详见[自动性能策略](docs/automatic-performance-policy.md)。动态专家缓存的离线和在线调优共同选择显存槽位布局与 $(p, c) = (\text{跨层预取数}, \text{CPU 冷未命中分流上限})$。
 
 1. **离线硬件感知调优（`slave-autotune` / `slave-cli autotune` / `tools/硬件感知调优.ps1`）**：加载一次模型后自动探测可用显存与 CPU 核心数，扣除指定 `--ctx` 的 KV/递归状态与计算图安全余量自动测算 `--pin-expert-layers` 和 `--gpu-experts`；随后通过单次轨迹与硬件微探针采样标定设备耗时模型，在毫秒级有状态 C++ 缓存模拟器上穷举二维 $(p, c)$ 网格，并对 Top-3 候选及 `(0, 0)` 基线同进程无插桩复验，导出调优配置 JSON。
 2. **默认开启的两级在线参数搜索**：启用 CUDA 动态专家缓存（`--pin-expert-layers >= 0` 或加载 `--tune-profile`）时默认开启在线搜索（可通过 `--no-online-tune` 关闭用于消融对比）。运行期在捕获的 CUDA Graph 内稀疏采样跨流硬件时钟更新成本模型（当 $c = 0$ 时周期性轻载探测 CPU 争用是否解除），在请求间及请求内吞吐下降 $\ge 30\%$ 时触发有状态重放并热更新设备端 $(p, c)$。

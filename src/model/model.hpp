@@ -37,10 +37,15 @@ class Mapping;
 class GpuMoe;
 class DraftExpertCache;
 class MappedEmbedding;
+class MappedDflashCodebooks;
 #ifdef __APPLE__
 class PleRowCache;
 #endif
 class PleWarmer;
+#ifdef _WIN32
+class WindowsPleReader;
+class WindowsPlePool;
+#endif
 struct Part {
     std::unique_ptr<Mapping> file;
     Owner<gguf_context, gguf_free> header;
@@ -59,10 +64,20 @@ struct Weights : Part {
     std::shared_ptr<DraftExpertCache> mtp_cache;
     std::unique_ptr<Mapping> embedding_file_view;
     std::shared_ptr<MappedEmbedding> mapped_embedding;
+    std::shared_ptr<MappedDflashCodebooks> mapped_dflash_codebooks;
+    Arena dflash_codebook_views;
+    Buffer dflash_codebook_buffer;
 #ifdef __APPLE__
     mutable std::unique_ptr<PleRowCache> ple_cache;
 #endif
     std::unique_ptr<PleWarmer> ple_warmer;
+#ifdef _WIN32
+    std::unique_ptr<WindowsPleReader> windows_ple;
+    std::unique_ptr<WindowsPlePool> windows_ple_pool;
+    bool gather_windows_ple(const Tensor &, std::span<const int>, void *) const;
+    bool windows_ple_missing(std::span<const int>) const;
+    bool has_windows_ple() const { return bool(windows_ple) || bool(windows_ple_pool); }
+#endif
     struct ProjectionSlice {
         Tensor *matrix;
         int64_t offset;
@@ -76,7 +91,9 @@ struct Weights : Part {
     const ModelDimensions dimensions;
     explicit Weights(const std::string &path);
     Weights(const std::string &path, Devices &dev, int gpu_layers, bool cpu_experts, bool draft = false);
-    void place_tensors(Devices &dev, int gpu_layers, bool cpu_experts, bool draft = false);
+    void place_tensors(Devices &dev, int gpu_layers, bool cpu_experts, bool draft = false, bool load_mtp = true);
+    size_t dflash_codebook_device_bytes(Devices &) const;
+    bool place_dflash_codebooks_on_device(Devices &);
     void warm_host_ple();
     void wait_host_ple();
     bool is_ple_warm() const;

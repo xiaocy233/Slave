@@ -19,7 +19,8 @@ static ggml_tensor *node(ggml_context *c, ggml_tensor *src, slave_metal_op op, g
 ggml_tensor *round_mask(ggml_context *c, ggml_tensor *pos, int width, int sliding, bool bidir) {
     return node(c, pos, SM_MASK, GGML_TYPE_F16, width, pos->ne[0], width, pos->ne[0], sliding, bidir);
 }
-ggml_tensor *round_live(ggml_context *c, ggml_tensor *score) {
+ggml_tensor *round_live(ggml_context *c, ggml_tensor *score, float threshold) {
+    GGML_ASSERT(threshold == 0.15f);
     return node(c, score, SM_PREFIX, GGML_TYPE_I32, 1, 1, ggml_nelements(score), 0, 0, 0);
 }
 ggml_tensor *draft_top(ggml_context *c, ggml_tensor *logits, bool scored, ggml_tensor *&ids,

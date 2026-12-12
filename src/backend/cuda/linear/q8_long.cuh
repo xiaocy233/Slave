@@ -27,11 +27,11 @@ __global__ void hc_down_rows(const block_q8_0 *weights, const block_q8_1 *input,
     }
     for (int j = 0; j < Tokens; ++j) parts[j][warp][lane] = acc[j];
     __syncthreads();
-    if (warp < Tokens) {
-        float sum = parts[warp][0][lane];
-        for (int k = 1; k < Warps; ++k) sum += parts[warp][k][lane];
+    for (int token = warp; token < Tokens; token += Warps) {
+        float sum = parts[token][0][lane];
+        for (int k = 1; k < Warps; ++k) sum += parts[token][k][lane];
         sum = warp_reduce_sum<32>(sum);
-        if (!lane) output[warp * rows + row] = sum;
+        if (!lane) output[token * rows + row] = sum;
     }
 }
 } // namespace slave::native

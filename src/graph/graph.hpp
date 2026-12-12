@@ -58,6 +58,7 @@ class Plan {
     const Memory *source;
     Experts *split;
     Pass pass;
+    bool capture_decode = false;
     int n, window, max_nodes;
     int independent_queries = -1;
     Arena arena_;
@@ -124,9 +125,10 @@ class Plan {
     void hash(int, std::span<const int>, const std::function<void()> &after_signal = {});
 
   public:
+    ~Plan();
     Plan(Devices &, const Weights &, const Weights &target, const Shape &, Memory &,
          const Memory *source, Experts *, Pass, int, int, const DraftContext *draft = nullptr,
-         size_t *measure_bytes = nullptr, Schedule reused_sched = nullptr);
+         size_t *measure_bytes = nullptr, Schedule reused_sched = nullptr, bool capture_decode = false);
     Schedule detach_schedule(int &out_max_nodes) {
         out_max_nodes = max_nodes;
         return std::move(owned_schedule);
@@ -143,6 +145,7 @@ class Runner {
     const Memory *source;
     Experts *split;
     int bucket = 0;
+    bool capture_decode = false;
 
   public:
     uint64_t replays = 0;
@@ -165,6 +168,7 @@ class Runner {
     std::vector<int> next_ple_tokens;
     int next_ple_pos = 0;
     int prefill_window_hint = 0;
+    int decode_window_hint = 0;
 
   public:
     int builds = 0, runs = 0;
@@ -179,13 +183,14 @@ class Runner {
     void queue_ple_prefetch(int pos, std::span<const int> tokens);
     void wait_ple_prefetch();
     void set_prefill_window_hint(int hint) { prefill_window_hint = hint; }
+    void set_decode_window_hint(int hint) { decode_window_hint = hint; }
     void set_experts(Experts *ex) { split = ex; }
     size_t measure_graph(Pass, int rows, Experts *ex = nullptr, Runner *proposal = nullptr);
     void commit_mtp(Runner &draft, int accepted_rows);
     Runner(Devices &, Weights &, Weights &, int cap, int width, bool cpu_kv, const slave_callbacks &,
            std::span<const int> taps, const Memory *source = nullptr, Experts *split = nullptr,
            bool capture_final = false, int prefill_rows = prefill_chunk, bool growing = false,
-           std::shared_ptr<QsaSsdStore> kv_ssd = nullptr, bool measure_only = false);
+           std::shared_ptr<QsaSsdStore> kv_ssd = nullptr, bool measure_only = false, bool capture_decode = false);
     std::vector<int> run(Pass, int pos, int rollback, std::span<const int>,
                          std::vector<float> *confidence = nullptr, Runner *draft = nullptr,
                          int seed_offset = 0);

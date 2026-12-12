@@ -44,6 +44,37 @@ struct CacheState {
     int layer_index = -1;
 };
 
+__device__ __forceinline__ uint64_t cache_warp_min(uint64_t value) {
+    for (int offset = 16; offset; offset >>= 1) {
+        const uint64_t other = __shfl_xor_sync(0xffffffffu, value, offset);
+        value = value < other ? value : other;
+    }
+    return value;
+}
+
+// A cache miss usually needs only one or two request/victim pairs. Select
+// those pairs directly instead of sorting all 256 entries in that case.
+__device__ void rank_cache_few(uint64_t key, int id, int loads, int *requests, int *victims) {
+    __shared__ uint64_t warp_minimum[2][8], minimum[2];
+    const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+    for (int k = 0; k < loads; ++k) {
+        uint64_t request = key < (uint64_t(1) << 63) ? key : UINT64_MAX;
+        uint64_t victim = key >= (uint64_t(1) << 63) ? key : UINT64_MAX;
+        request = cache_warp_min(request);
+        victim = cache_warp_min(victim);
+        if (!lane) { warp_minimum[0][warp] = request; warp_minimum[1][warp] = victim; }
+        __syncthreads();
+        if (!warp) {
+            request = cache_warp_min(lane < 8 ? warp_minimum[0][lane] : UINT64_MAX);
+            victim = cache_warp_min(lane < 8 ? warp_minimum[1][lane] : UINT64_MAX);
+            if (!lane) { minimum[0] = request; minimum[1] = victim; }
+        }
+        __syncthreads();
+        if (key == minimum[0]) { requests[k] = id; key = UINT64_MAX; }
+        else if (key == minimum[1]) { victims[k] = id; key = UINT64_MAX; }
+    }
+}
+
 // Keep intra-warp exchanges in registers. Only the six cross-warp stages
 // of the 256-element network need a shared-memory round trip.
 __device__ void rank_cache_256(uint64_t key, int id, int misses, int loads,
@@ -164,13 +195,24 @@ __global__ void plan_expert_copies(CacheState cache, const int *ids, int rows, i
     const int slot = cache.slots[e], used = votes[e];
     const int epoch = *cache.epoch + int(predict);
     const bool recent = cache.last_routed[e] > 0 && cache.last_routed[e] == epoch - 1;
-    const bool candidate = cpu_cap && slot < 0 && used == 1 && !recent;
+    const bool entry_budget = has_ctrl && s_ctrl.cpu_workers > 0 && cpu_cap > s_ctrl.cpu_workers;
+    const int max_uses = entry_budget ? max(1, min(rows, cpu_cap)) : 1;
+    const bool candidate = cpu_cap && slot < 0 && used > 0 && used <= max_uses &&
+                           (max_uses > 1 || !recent);
     const int lane = e % 32, warp = e / 32;
     const unsigned mask = __ballot_sync(__activemask(), candidate);
     if (!lane) eligible[warp] = mask;
     __syncthreads();
     int rank_cpu = __popc(mask & ((1u << lane) - 1));
     for (int j = 0; candidate && j < warp; ++j) rank_cpu += __popc(eligible[j]);
+    if (entry_budget && candidate) {
+        rank_cpu = 0;
+        for (int j = 0; j < experts; ++j) {
+            const bool eligible_j = (eligible[j / 32] & (1u << (j % 32))) != 0;
+            if (eligible_j && (votes[j] < used || (votes[j] == used && first[j] < first[e])))
+                rank_cpu += votes[j];
+        }
+    }
     const bool use_bandit = !has_ctrl || !s_ctrl.fixed_policy;
     if (!predict && use_bandit && cache.latency && rows <= 4) {
         const int cold = __syncthreads_count(slot < 0 && used > 0);
@@ -194,11 +236,13 @@ __global__ void plan_expert_copies(CacheState cache, const int *ids, int rows, i
         __syncthreads();
         cpu_cap = chosen_cap;
     }
-    const bool cpu = candidate && rank_cpu < cpu_cap;
+    const bool cpu = candidate && (entry_budget ? rank_cpu + used <= cpu_cap : rank_cpu < cpu_cap);
     const bool protect_previous = predict && *cache.epoch > 0;
     const bool miss = used && slot < 0 && !cpu;
     const bool victim = !used && slot >= 0 && !(protect_previous && cache.last_use[e] >= *cache.epoch);
+    __syncthreads(); // Finish reading vote counts before marking CPU assignments.
     if (cpu) votes[e] = -used;
+    const int cpu_count = __syncthreads_count(cpu);
     if (miss) atomicAdd(&misses, 1);
     if (victim) atomicAdd(&available, 1);
     if (!predict && *cache.epoch > 1 && ((*cache.epoch - 1) & 7) == 0) cache.frequency[e] >>= 1;
@@ -215,7 +259,7 @@ __global__ void plan_expert_copies(CacheState cache, const int *ids, int rows, i
                 for (int w = 0; w < n_warps; ++w) total_cand += __popc(eligible[w]);
                 rec->demand_loads = int16_t(loads);
                 rec->cpu_candidates = int16_t(total_cand);
-                rec->cpu_dispatched = int16_t(min(total_cand, cpu_cap));
+                rec->cpu_dispatched = int16_t(cpu_count);
             }
         }
     }
@@ -226,7 +270,8 @@ __global__ void plan_expert_copies(CacheState cache, const int *ids, int rows, i
         if (victim)
             key = (uint64_t(1) << 63) | (uint64_t(cache.frequency[e]) << 42) |
                   (uint64_t(unsigned(cache.last_use[e])) << 10) | unsigned(slot);
-        rank_cache_256(key, e, misses, loads, requests, victims);
+        if (loads <= 3) rank_cache_few(key, e, loads, requests, victims);
+        else rank_cache_256(key, e, misses, loads, requests, victims);
     } else if (loads && (miss || victim)) {
         int rank = 0;
         for (int j = 0; j < experts; ++j) {

@@ -32,7 +32,8 @@ __device__ __forceinline__ float weighted_down_group(const void *w, int group, c
 template <int layout, int tile>
 __global__ void down_weighted_rows(const void *w, const block_q8_1 *__restrict__ x,
                                    const int *__restrict__ ids, const float *__restrict__ weights, int rows,
-                                   float *__restrict__ out, const int *active = nullptr) {
+                                   float *__restrict__ out, const int *active = nullptr, int auto_tokens = 0) {
+    if (auto_tokens && reuse_down_route(ids, auto_tokens * 8)) return;
     constexpr int top = IqExpertKernel::top, groups = IqExpertKernel::inner / 32;
     const int lane = threadIdx.x % groups, expert = threadIdx.x / groups;
     const int token = blockIdx.y, job = token * top + expert, first = blockIdx.x * tile;

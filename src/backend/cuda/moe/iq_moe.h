@@ -25,12 +25,17 @@ struct IqExpertFill {
     bool fused_output = false;
 };
 enum class IqGateFormat { iq2_s, iq3_s, iq3_xxs, iq4_xs };
+// Called before graph capture; results are cached by device/format/rows/staging.
+int choose_cached_gate_rows(IqGateFormat format, int rows, bool async_stage,
+                            const void *gate, const void *up, int slots);
 cudaError_t prepare_iq_input(const float *input, void *quantized, int elements, cudaStream_t stream);
 cudaError_t run_cached_gate(IqGateFormat format, const void *gate, const void *up, const void *input_q8,
                             const int *slots, int tokens, float *mid, cudaStream_t stream,
                             void *packed_mid = nullptr, IqExpertFill fill = {});
 cudaError_t run_cached_down(bool iq4, const void *down, const void *input_q8, const int *slots,
                             const float *weights, int tokens, float *out, cudaStream_t stream);
+cudaError_t run_auto_down(bool iq4, const void *down, const void *input_q8, const int *slots,
+                           const float *weights, int tokens, float *out, float *parts, cudaStream_t stream);
 std::size_t iq_expert_scratch_bytes(int tokens);
 cudaError_t run_iq_experts(const IqExpertWeights &, const float *x, const int *ids, const float *weights,
                            int tokens, float *out, void *scratch, std::size_t capacity, cudaStream_t stream,

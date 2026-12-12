@@ -1,4 +1,6 @@
 #include "iq_moe.h"
+#include "backend/cuda/kernel_probe.cuh"
+#include <algorithm>
 #include <type_traits>
 #include "ggml-cuda/vecdotq.cuh"
 #include "ggml-cuda/unary.cuh"
@@ -55,9 +57,11 @@ __global__ void down_weighted(const void *w, const block_q8_1 *x, const int *ids
     }
 }
 
+#include "down_policy.cuh"
 #include "iq_down_rows.cuh"
 #include "iq_gate_rows.cuh"
 #include "iq_gate_cache.cuh"
+#include "iq_down_cache.cuh"
 #include "iq_gate_pack.cuh"
 } // namespace
 
@@ -129,6 +133,15 @@ cudaError_t run_cached_gate(IqGateFormat format, const void *gate, const void *u
     const auto *qx = static_cast<const block_q8_1 *>(input_q8);
     auto *qh = static_cast<block_q8_1 *>(packed_mid);
     auto launch = [&]<class Block>() {
+        if (qh && tokens > 4 && tokens <= 8) {
+            if constexpr (std::is_same_v<Block, block_iq3_xxs> || std::is_same_v<Block, block_iq3_s>)
+                cached_gate_q8<Block, 8, true, 8><<<dim3(IqExpertKernel::inner / 32, jobs), 256, 0, stream>>>(gate, up, qx, slots, jobs, qh, fill);
+            else if constexpr (std::is_same_v<Block, block_iq4_xs>)
+                cached_gate_q8<Block, 8, false, 8><<<dim3(IqExpertKernel::inner / 32, jobs), 256, 0, stream>>>(gate, up, qx, slots, jobs, qh, fill);
+            else
+                cached_gate_q8<Block, 4, false, 8><<<dim3(IqExpertKernel::inner / 32, jobs), 128, 0, stream>>>(gate, up, qx, slots, jobs, qh, fill);
+            return;
+        }
         if (qh) {
             if constexpr (std::is_same_v<Block, block_iq3_xxs> || std::is_same_v<Block, block_iq3_s>)
                 cached_gate_q8<Block, 8, true><<<dim3(IqExpertKernel::inner / 32, jobs), 256, 0, stream>>>(gate, up, qx, slots, jobs, qh, fill);
@@ -149,11 +162,88 @@ cudaError_t run_cached_gate(IqGateFormat format, const void *gate, const void *u
     return cudaGetLastError();
 }
 
+namespace {
+__global__ void initialize_gate_inputs(block_q8_1 *q, int *slots, int rows, bool shared, int resident) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < rows * 64) {
+        int sum = 0;
+        for (int j = 0; j < 32; ++j) { int v = (i * 13 + j * 7) % 17 - 8; q[i].qs[j] = v; sum += v; }
+        q[i].ds = make_half2(.01f, sum * .01f);
+    }
+    if (i < rows * 8) slots[i] = (shared ? i % 8 : i) % resident;
+}
+slave::native::KernelChoice calibrate_gate(IqGateFormat format, int rows, bool async_stage,
+                                          const void *gate, const void *up, int resident) {
+    using namespace slave::native;
+    try {
+        KernelProbe probe;
+        const int qblocks = rows * 64, outblocks = rows * 8 * 16;
+        const size_t bytes = size_t(qblocks + outblocks) * sizeof(block_q8_1) + rows * 8 * sizeof(int);
+        if (!probe.initialize(bytes)) return {};
+        auto *q = probe.allocate<block_q8_1>(qblocks), *out = probe.allocate<block_q8_1>(outblocks);
+        auto *slots = probe.allocate<int>(rows * 8);
+        probe_check(cudaStreamSynchronize(probe.stream));
+        auto launch = [&](int tile) {
+            for (int first = 0; first < rows; first += tile)
+                probe_check(run_cached_gate(format, gate, up, q + first * 64, slots + first * 8,
+                    std::min(tile, rows - first), nullptr, probe.stream, out + first * 8 * 16,
+                    {nullptr, async_stage, false}));
+        };
+        auto reference = probe.capture([&] { launch(4); });
+        auto candidate = probe.capture([&] { launch(8); });
+        KernelChoice result;
+        bool repeatable = false, no_regression = true;
+        for (bool shared : {true, false}) {
+            initialize_gate_inputs<<<(qblocks + 255) / 256, 256, 0, probe.stream>>>(q, slots, rows, shared, resident);
+            probe_check(cudaStreamSynchronize(probe.stream));
+            auto sample = probe.compare(reference, candidate);
+            if (!sample.measured) return {};
+            result.reference_us += sample.reference_us / 2;
+            result.candidate_us += sample.candidate_us / 2;
+            result.uncertainty_us += sample.uncertainty_us / 2;
+            repeatable |= sample.accelerated;
+            no_regression &= sample.candidate_us - sample.reference_us <= sample.uncertainty_us;
+        }
+        result.measured = true;
+        result.accelerated = repeatable && no_regression &&
+            result.reference_us - result.candidate_us > result.uncertainty_us;
+        return result;
+    } catch (const ProbeMemoryUnavailable &) { return {}; }
+}
+}
+int choose_cached_gate_rows(IqGateFormat format, int rows, bool async_stage,
+                            const void *gate, const void *up, int slots) {
+    using namespace slave::native;
+    if (rows < 5 || rows > 8 || slots < 1 || !gate || !up) return 4;
+    slots = std::min(slots, rows * IqExpertKernel::top);
+    int device = 0; probe_check(cudaGetDevice(&device));
+    const KernelShape shape{device, KernelFamily::ExpertGate, rows, IqExpertKernel::inner,
+                            int(format), slots * 2 + int(async_stage)};
+    const auto choice = select_cuda_kernel(shape, [&] {
+        return calibrate_gate(format, rows, async_stage, gate, up, slots);
+    });
+    return choice.accelerated ? 8 : 4;
+}
+
 cudaError_t run_cached_down(bool iq4, const void *down, const void *input_q8, const int *slots,
                             const float *weights, int tokens, float *out, cudaStream_t stream) {
     IqExpertWeights w{nullptr, nullptr, down, iq4};
     auto *q = static_cast<const block_q8_1 *>(input_q8);
     if (iq4) launch_down<2>(w, q, slots, weights, tokens, out, stream, nullptr);
     else launch_down<1>(w, q, slots, weights, tokens, out, stream, nullptr);
+    return cudaGetLastError();
+}
+
+cudaError_t run_auto_down(bool iq4, const void *down, const void *input_q8, const int *slots,
+                          const float *weights, int tokens, float *out, float *parts, cudaStream_t stream) {
+    if (tokens < 5 || tokens > 8 || !parts)
+        return run_cached_down(iq4, down, input_q8, slots, weights, tokens, out, stream);
+    auto *q = static_cast<const block_q8_1 *>(input_q8);
+    if (iq4) down_weighted_rows<2, 8><<<dim3(256, tokens), 128, 0, stream>>>(down, q, slots, weights, 2048, out, nullptr, tokens);
+    else down_weighted_rows<1, 8><<<dim3(256, tokens), 128, 0, stream>>>(down, q, slots, weights, 2048, out, nullptr, tokens);
+    const dim3 grid(64, tokens * 8);
+    if (iq4) cached_down_parts<block_iq4_xs><<<grid, 512, 0, stream>>>(static_cast<const block_iq4_xs *>(down), q, slots, tokens * 8, parts);
+    else cached_down_parts<block_iq3_s><<<grid, 512, 0, stream>>>(static_cast<const block_iq3_s *>(down), q, slots, tokens * 8, parts);
+    finish_cached_down<<<dim3(16, tokens), 128, 0, stream>>>(parts, weights, out, tokens, slots);
     return cudaGetLastError();
 }

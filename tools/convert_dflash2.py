@@ -116,6 +116,7 @@ def main():
     for tensor in reader.tensors:
         if tensor.data_offset % 128 or tensor.data_offset + tensor.n_bytes > size_bytes:
             raise ValueError('Invalid tensor extent/alignment: ' + tensor.name)
+    del tensor
     del reader
     temporary.rename(a.output)
     manifest = dict(converter_revision=1, alignment=128, source=str(source.resolve()), source_bytes=source.stat().st_size,

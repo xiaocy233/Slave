@@ -1,4 +1,5 @@
 #include "model.hpp"
+#include "ple_windows.hpp"
 #include "backend/cuda/linear/dense.hpp"
 #include "backend/cuda/moe/gpu_moe.hpp"
 #include <algorithm>
@@ -8,6 +9,7 @@
 #endif
 #ifdef SLAVE_HAS_CUDA
 #include "ggml-cuda.h"
+#include "backend/cuda/dflash.hpp"
 #include <future>
 extern "C" { GGML_BACKEND_API void slave_cuda_prepare_prefill_blas(ggml_backend_t, int, int, int); }
 #endif
@@ -140,7 +142,7 @@ class Mapping {
     }
     ~Mapping() {
 #ifdef _WIN32
-        UnmapViewOfFile(base);
+        if (base) UnmapViewOfFile(base);
 #else
 #if defined(__APPLE__) && defined(F_RDADVISEV)
         release_hint_fd();
@@ -618,11 +620,11 @@ Weights::Weights(const std::string &path, Devices &dev, int gpu_layers, bool cpu
     : Weights(path) {
     place_tensors(dev, gpu_layers, cpu_experts, draft);
 }
-void Weights::place_tensors(Devices &dev, int gpu_layers, bool cpu_experts, bool draft) {
+void Weights::place_tensors(Devices &dev, int gpu_layers, bool cpu_experts, bool draft, bool load_mtp) {
     const int layers = dimensions.blocks;
     int mtp_slots = 0;
 #ifdef SLAVE_HAS_CUDA
-    if (dev.gpu && cpu_experts && !draft && architecture.graph == BlockGraph::HyperConnection &&
+    if (load_mtp && dev.gpu && cpu_experts && !draft && architecture.graph == BlockGraph::HyperConnection &&
         dimensions.mtp_blocks == 1 && dimensions.experts == 256 && dimensions.used == 8) {
         size_t available = 0, total = 0;
         ggml_backend_dev_memory(ggml_backend_get_device(dev.fast()), &available, &total);
@@ -675,6 +677,7 @@ void Weights::place_tensors(Devices &dev, int gpu_layers, bool cpu_experts, bool
         });
 #endif
     std::vector<std::pair<Tensor *, const uint32_t *>> compressible_routers;
+    bool deferred_codebooks = false;
     auto bind = [&](Part &part) {
         auto &file = part.file;
         auto &header = part.header;
@@ -720,6 +723,10 @@ void Weights::place_tensors(Devices &dev, int gpu_layers, bool cpu_experts, bool
             // Only target layers have CPU jobs. The trained MTP head has its own graph.
             host_expert = host_expert && (layer < main_layers || (mtp_slots && layer == main_layers));
             bool gpu = dev.gpu && gpu_layers > 0 && layer >= layers - gpu_layers && !host_expert;
+            // An external drafter never executes the target checkpoint's trained
+            // MTP block. Keep its immutable metadata/mapping, but allocate neither
+            // device weights nor an MTP expert cache for that unused block.
+            if (!load_mtp && layer >= main_layers && layer < layers) gpu = false;
 #if defined(SLAVE_HAS_CUDA) || (defined(SLAVE_HAS_METAL) && defined(__aarch64__))
 #ifdef SLAVE_HAS_CUDA
             const bool compress_router_ok = gpu && cpu_experts;
@@ -737,6 +744,13 @@ void Weights::place_tensors(Devices &dev, int gpu_layers, bool cpu_experts, bool
             }
 #endif
 #ifdef SLAVE_HAS_CUDA
+            if (gpu && architecture.dflash2() &&
+                (name == "selector.predecessor" || name == "selector.successor")) {
+                // Decide after target/draft state and graph workspaces are known.
+                // Keeping these separate also makes promotion transactional.
+                deferred_codebooks = true;
+                gpu = false;
+            }
             if (gpu && !draft && cpu_experts && name == "token_embd.weight" && separate_head &&
                 architecture.graph == BlockGraph::HyperConnection) {
                 // Register a distinct virtual view. Page rounding on the main
@@ -915,6 +929,12 @@ void Weights::place_tensors(Devices &dev, int gpu_layers, bool cpu_experts, bool
     bind(*this);
     for (auto &part : parts)
         bind(*part);
+#ifdef SLAVE_HAS_CUDA
+    if (deferred_codebooks) {
+        auto *pred = get("selector.predecessor"), *succ = get("selector.successor");
+        mapped_dflash_codebooks = map_dflash_codebooks(pred, succ);
+    }
+#endif
     if (!parts.empty() && size_t(number("split.tensors.count")) != by_name.size())
         throw std::runtime_error("Incomplete sharded GGUF");
     resident_backbone = dev.gpu && !cpu_experts && !draft && gpu_layers >= layers;
@@ -1083,9 +1103,53 @@ class PleWarmer {
     }
 };
 void Weights::warm_host_ple() {
+#ifdef _WIN32
+    if (windows_ple || windows_ple_pool) return;
+#endif
     if (ple_warmer) return;
     auto *ple = find("per_layer_token_embd.weight");
     if (!ple || !ple->buffer || !ggml_backend_buffer_is_host(ple->buffer)) return;
+#ifdef _WIN32
+    const auto exclusive_ple = [&](const Part &part) {
+        return part.file && part.file->base && part.host.get() == ple->buffer &&
+               gguf_get_n_tensors(part.header.get()) == 1 && ggml_get_first_tensor(part.directory.get()) == ple;
+    };
+    bool exclusive = exclusive_ple(*this);
+    for (const auto &part : parts) exclusive = exclusive || exclusive_ple(*part);
+    const size_t row_cache_bytes = size_t(131072) * ple->nb[1];
+    // Sparse row reads benefit from dropping an exclusive large mapped shard
+    // even when the whole table could nominally fit in available system RAM.
+    if (exclusive && ple->type == GGML_TYPE_IQ4_NL && ggml_is_contiguous(ple) &&
+        ggml_nbytes(ple) > 4 * row_cache_bytes && row_cache_bytes <= expert_pack_budget()) {
+        const auto source = tensor_source(*ple);
+        if (!source.path.empty()) {
+            const size_t cache_bytes = size_t(4) * 131072 * ple->nb[1];
+            if (std::thread::hardware_concurrency() >= 4 && cache_bytes <= expert_pack_budget() / 4) {
+                windows_ple_pool = std::make_unique<WindowsPlePool>(source.path, source.offset, ple->ne[1], ple->nb[1]);
+            } else {
+                windows_ple = std::make_unique<WindowsPleReader>(source.path, source.offset, ple->ne[1], ple->nb[1]);
+            }
+            // Keeping the file mapped increases unbuffered read latency.
+            // Only detach shards whose sole tensor is PLE.
+            auto detach = [&](Part &part) {
+                if (!part.file || !part.file->base || part.host.get() != ple->buffer ||
+                    gguf_get_n_tensors(part.header.get()) != 1 ||
+                    ggml_get_first_tensor(part.directory.get()) != ple) return false;
+                void *base = part.file->base;
+                if (!UnmapViewOfFile(base)) throw std::runtime_error("Cannot detach direct PLE mapping");
+                part.file->base = nullptr;
+                part.host.reset();
+                ple->buffer = nullptr;
+                ple->data = nullptr;
+                return true;
+            };
+            bool detached = detach(*this);
+            for (auto &part : parts) if (!detached) detached = detach(*part);
+            return;
+        }
+        // Unsupported storage uses the mapped reader below.
+    }
+#endif
     const size_t bytes = ggml_nbytes(ple);
     if (bytes < (128ull << 20) || expert_pack_budget() < (3ull << 30)) return;
     ple_warmer = std::make_unique<PleWarmer>(ple->data, bytes);
@@ -1096,6 +1160,18 @@ void Weights::wait_host_ple() {
 bool Weights::is_ple_warm() const {
     return ple_warmer && ple_warmer->done();
 }
+#ifdef _WIN32
+bool Weights::windows_ple_missing(std::span<const int> rows) const {
+    if (windows_ple_pool) return windows_ple_pool->missing(rows);
+    return windows_ple && windows_ple->missing(rows);
+}
+bool Weights::gather_windows_ple(const Tensor &table, std::span<const int> rows, void *dst) const {
+    if ((!windows_ple && !windows_ple_pool) || &table != find("per_layer_token_embd.weight")) return false;
+    if (windows_ple_pool) windows_ple_pool->gather(rows, dst);
+    else windows_ple->gather(rows, dst);
+    return true;
+}
+#endif
 Weights::~Weights() {
     ple_warmer.reset();
 }
@@ -1123,10 +1199,51 @@ size_t Weights::allocated_device_bytes() const {
     for (const auto &part : parts)
         bytes += buffers_size(*part);
     if (router_word_buffer) bytes += ggml_backend_buffer_get_size(router_word_buffer.get());
+    if (dflash_codebook_buffer) bytes += ggml_backend_buffer_get_size(dflash_codebook_buffer.get());
 #ifdef SLAVE_HAS_CUDA
     if (mtp_cache) bytes += mtp_cache->allocated_device_bytes();
 #endif
     return bytes;
+}
+size_t Weights::dflash_codebook_device_bytes(Devices &dev) const {
+    if (!dev.gpu || !mapped_dflash_codebooks) return 0;
+    auto buft = ggml_backend_get_default_buffer_type(dev.fast());
+    const size_t alignment = ggml_backend_buft_get_alignment(buft);
+    const size_t first = ggml_backend_buft_get_alloc_size(buft, get("selector.predecessor"));
+    const size_t second = ggml_backend_buft_get_alloc_size(buft, get("selector.successor"));
+    if (first > SIZE_MAX - alignment || (first + alignment - 1) / alignment * alignment > SIZE_MAX - second)
+        throw std::overflow_error("DFlash codebooks exceed address space");
+    return (first + alignment - 1) / alignment * alignment + second;
+}
+bool Weights::place_dflash_codebooks_on_device(Devices &dev) {
+    const size_t bytes = dflash_codebook_device_bytes(dev);
+    if (!bytes) return false;
+    auto buft = ggml_backend_get_default_buffer_type(dev.fast());
+    Buffer buffer(ggml_backend_buft_alloc_buffer(buft, bytes));
+    if (!buffer) return false; // Another process can consume memory after planning.
+    ggml_backend_buffer_set_usage(buffer.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    auto views = arena(2 * ggml_tensor_overhead());
+    auto *pred = get("selector.predecessor"), *succ = get("selector.successor");
+    auto *device_pred = ggml_dup_tensor(views.get(), pred);
+    auto *device_succ = ggml_dup_tensor(views.get(), succ);
+    ggml_set_name(device_pred, "selector.predecessor");
+    ggml_set_name(device_succ, "selector.successor");
+    const size_t alignment = ggml_backend_buft_get_alignment(buft);
+    const size_t first = ggml_backend_buft_get_alloc_size(buft, pred);
+    const size_t offset = (first + alignment - 1) / alignment * alignment;
+    auto *base = static_cast<char *>(ggml_backend_buffer_get_base(buffer.get()));
+    if (ggml_backend_tensor_alloc(buffer.get(), device_pred, base) != GGML_STATUS_SUCCESS ||
+        ggml_backend_tensor_alloc(buffer.get(), device_succ, base + offset) != GGML_STATUS_SUCCESS)
+        throw std::runtime_error("Cannot bind DFlash device codebooks");
+    ggml_backend_tensor_set(device_pred, pred->data, 0, ggml_nbytes(pred));
+    ggml_backend_tensor_set(device_succ, succ->data, 0, ggml_nbytes(succ));
+    ggml_backend_synchronize(dev.fast());
+    by_name.at("selector.predecessor") = device_pred;
+    by_name.at("selector.successor") = device_succ;
+    dflash_codebook_views = std::move(views);
+    dflash_codebook_buffer = std::move(buffer);
+    mapped_dflash_codebooks.reset();
+    return true;
 }
 Weights::TensorSource Weights::tensor_source(const Tensor &t) const {
     auto check = [&](const Part &part) -> TensorSource {

@@ -102,17 +102,23 @@ __device__ __forceinline__ float cached_projection(const Iq2Group &w, const bloc
     }
 }
 
-template<class Block, int Rows = 8, bool Local = false, bool SharedTable = false>
+template<class Mask>
+__device__ __forceinline__ int first_voter(Mask mask) {
+    if constexpr (sizeof(Mask) > sizeof(unsigned)) return __ffsll(mask) - 1;
+    else return __ffs(mask) - 1;
+}
+
+template<class Block, int Rows = 8, bool Local = false, bool SharedTable = false, class Mask = unsigned>
 __device__ __forceinline__ void gate_tile(const void *gate, const void *up, const block_q8_1 *inputs,
                                           const int *ids, int jobs, float *mid, IqExpertFill fill, int job, int tile_id,
-                                          int known_slot = 0, unsigned known_voters = 0,
+                                          int known_slot = 0, Mask known_voters = 0,
                                           const unsigned *table = nullptr) {
     constexpr int rows = Rows, width = 2048, inner = 512, top = 8, groups = width / 32;
     constexpr int tile_bytes = rows * width / 256 * sizeof(Block);
     constexpr int vectors = tile_bytes / sizeof(uint4);
     const int tid = threadIdx.x, lane = tid % 32, row = tid / 32;
     int slot;
-    unsigned voters;
+    Mask voters;
     if constexpr (Local) {
         slot = known_slot;
         voters = known_voters;
@@ -159,8 +165,8 @@ __device__ __forceinline__ void gate_tile(const void *gate, const void *up, cons
     const Iq2Group g1 = unpack_cached<Block, SharedTable>(wg, lane + 32, table);
     const Iq2Group u0 = unpack_cached<Block, SharedTable>(wu, lane, table);
     const Iq2Group u1 = unpack_cached<Block, SharedTable>(wu, lane + 32, table);
-    for (unsigned mask = voters; mask; mask &= mask - 1) {
-        const int j = __ffs(mask) - 1;
+    for (Mask mask = voters; mask; mask &= mask - 1) {
+        const int j = first_voter(mask);
         const auto *x = inputs + size_t(j / top) * groups + lane;
         const float g = warp_reduce_sum<32>(cached_projection<Block>(g0, x[0]) + cached_projection<Block>(g1, x[32]));
         const float u = warp_reduce_sum<32>(cached_projection<Block>(u0, x[0]) + cached_projection<Block>(u1, x[32]));
@@ -171,13 +177,14 @@ __device__ __forceinline__ void gate_tile(const void *gate, const void *up, cons
 
 // A CTA owns a full Q8 block. Multi-row weight tiles are reused by each
 // token routed to this expert, and the intermediate stays in shared memory.
-template<class Block = block_iq2_s, int rows = 4, bool SharedTable = false>
+template<class Block = block_iq2_s, int rows = 4, bool SharedTable = false, int MaxTokens = 4>
 __global__ void cached_gate_q8(const void *gate, const void *up, const block_q8_1 *inputs,
                                const int *ids, int jobs, block_q8_1 *out, IqExpertFill fill) {
     constexpr int top = IqExpertKernel::top, blocks = IqExpertKernel::inner / 32;
+    using Mask = std::conditional_t<(MaxTokens > 4), unsigned long long, unsigned>;
     const int job = blockIdx.y, group = blockIdx.x, tid = threadIdx.x;
     int slot;
-    unsigned voters;
+    Mask voters;
     if (fill.groups) {
         if (job >= fill.groups->count) return;
         slot = fill.groups->slot[job];
@@ -185,14 +192,17 @@ __global__ void cached_gate_q8(const void *gate, const void *up, const block_q8_
     } else {
         slot = ids[job];
         if (slot < 0) return;
-        __shared__ unsigned same;
+        __shared__ Mask same;
         if (tid < 32) {
             const unsigned mask = __ballot_sync(0xffffffffu, tid < jobs && ids[tid] == slot);
-            if (!tid) same = mask;
+            if constexpr (MaxTokens > 4) {
+                const unsigned high = __ballot_sync(0xffffffffu, tid + 32 < jobs && ids[tid + 32] == slot);
+                if (!tid) same = Mask(mask) | (Mask(high) << 32);
+            } else if (!tid) same = mask;
         }
         __syncthreads();
         voters = same;
-        if (job != __ffs(voters) - 1) return;
+        if (job != first_voter(voters)) return;
     }
     constexpr int entries = !SharedTable ? 1 : (std::is_same_v<Block, block_iq3_s> ? 512 : 256);
     __shared__ unsigned table[entries];
@@ -201,15 +211,15 @@ __global__ void cached_gate_q8(const void *gate, const void *up, const block_q8_
             table[k] = std::is_same_v<Block, block_iq3_s> ? iq3s_grid[k] : iq3xxs_grid[k];
         __syncthreads();
     }
-    __shared__ float mid[4 * 32];
+    __shared__ float mid[MaxTokens * 32];
     for (int i = 0; i < 32 / rows; ++i) {
-        gate_tile<Block, rows, true, SharedTable>(gate, up, inputs, ids, jobs, mid, fill, job,
+        gate_tile<Block, rows, true, SharedTable, Mask>(gate, up, inputs, ids, jobs, mid, fill, job,
                                                   group * (32 / rows) + i, slot, voters, table);
         __syncthreads();
     }
     if (tid < 32) {
-        for (unsigned mask = voters; mask; mask &= mask - 1) {
-            const int j = __ffs(mask) - 1;
+        for (Mask mask = voters; mask; mask &= mask - 1) {
+            const int j = first_voter(mask);
             const float v = mid[(j / top) * 32 + tid];
             const float a = warp_reduce_max<32>(fabsf(v)), sum = warp_reduce_sum<32>(v);
             const float d = a / 127.f;

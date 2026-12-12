@@ -1,4 +1,6 @@
+#include "runtime/performance_policy.hpp"
 #include "dense.hpp"
+#include "backend/cuda/kernel_probe.cuh"
 #include "backend/cuda/dispatch.hpp"
 #include "q6_compact.cuh"
 #include "q8_long.cuh"
@@ -98,6 +100,10 @@ void launch_hc_mix(Tensor *out, cudaStream_t stream, void *) {
     case 2: run.template operator()<2>(); break;
     case 3: run.template operator()<3>(); break;
     case 4: run.template operator()<4>(); break;
+    case 5: run.template operator()<5>(); break;
+    case 6: run.template operator()<6>(); break;
+    case 7: run.template operator()<7>(); break;
+    case 8: run.template operator()<8>(); break;
     default: GGML_ABORT("Unsupported HC row count");
     }
 }
@@ -145,9 +151,87 @@ void launch_q8_rows(Tensor *out, cudaStream_t stream, void *) {
     case 2: launch.template operator()<2>(); break;
     case 3: launch.template operator()<3>(); break;
     case 4: launch.template operator()<4>(); break;
+    case 5: launch.template operator()<5>(); break;
+    case 6: launch.template operator()<6>(); break;
+    case 7: launch.template operator()<7>(); break;
+    case 8: launch.template operator()<8>(); break;
     default: GGML_ABORT("Unsupported Q8 verification row count");
     }
     check(cudaPeekAtLastError());
+}
+
+__device__ __forceinline__ int q6_word(const block_q6_K &w, int sub, int word) {
+    const int pos = sub * 16 + word * 4;
+    const unsigned low = raw_q6::u32_a2(w.ql, ((pos / 128) * 64 + pos % 64) / 4);
+    const unsigned high = raw_q6::u32_a2(w.qh, ((pos / 128) * 32 + pos % 32) / 4);
+    const unsigned q = ((low >> ((pos % 128 >= 64) ? 4 : 0)) & 0x0f0f0f0fu) |
+                       (((high >> (2 * ((pos % 128) / 32))) << 4) & 0x30303030u);
+    return int((q + 0x60606060u) ^ 0x80808080u);
+}
+
+// Every 16-element Q6 subgroup has its own original signed scale. Integer
+// MMA evaluates that subgroup exactly; floating-point scaling follows it.
+__global__ void q6_mma_rows(const block_q6_K *weights, const block_q8_1 *x, float *out,
+                            int rows, int tokens, const int *indices) {
+#if __CUDA_ARCH__ >= 800
+    constexpr int Warps = 8, blocks = 8;
+    const int lane = threadIdx.x & 31, group = lane / 4, col = 2 * (lane & 3);
+    const int warp = threadIdx.x / 32, first = blockIdx.x * 16;
+    constexpr int row_words = blocks * sizeof(block_q6_K) / sizeof(uint4);
+    __shared__ uint4 packed[16 * row_words];
+    for (int i = threadIdx.x; i < 16 * row_words; i += blockDim.x) {
+        const auto *row = weights + size_t(indices[first + i / row_words]) * blocks;
+        const auto *source = reinterpret_cast<const uint4 *>(row) + i % row_words;
+        const unsigned address = static_cast<unsigned>(__cvta_generic_to_shared(packed + i));
+        asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(address), "l"(source) : "memory");
+    }
+    asm volatile("cp.async.commit_group;\n\tcp.async.wait_group 0;" ::: "memory");
+    __syncthreads();
+    const auto *w = reinterpret_cast<const block_q6_K *>(packed);
+    float accum[4]{};
+    for (int k = warp; k < blocks * 16; k += Warps) {
+        const int b6 = k / 16, sub = k % 16, offset = lane & 3;
+        const auto &a0 = w[group * blocks + b6];
+        const auto &a1 = w[(group + 8) * blocks + b6];
+        const int aa0 = q6_word(a0, sub, offset), aa1 = q6_word(a1, sub, offset);
+        const auto &b = x[(group < tokens ? group : 0) * blocks * 8 + k / 2];
+        const int bb = group < tokens ? get_int_b4(b.qs, (sub & 1) * 4 + offset) : 0;
+        int dot[4];
+        asm volatile("mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 "
+                     "{%0,%1,%2,%3}, {%4,%5}, {%6}, {0,0,0,0};"
+                     : "=r"(dot[0]), "=r"(dot[1]), "=r"(dot[2]), "=r"(dot[3])
+                     : "r"(aa0), "r"(aa1), "r"(bb));
+        const float d0 = __half2float(a0.d) * a0.scales[sub], d1 = __half2float(a1.d) * a1.scales[sub];
+        const float scale = group < tokens ? __low2float(b.ds) : 0.f;
+        const float s0 = __shfl_sync(0xffffffffu, scale, col * 4);
+        const float s1 = __shfl_sync(0xffffffffu, scale, (col + 1) * 4);
+        accum[0] = fmaf(float(dot[0]), d0 * s0, accum[0]);
+        accum[1] = fmaf(float(dot[1]), d0 * s1, accum[1]);
+        accum[2] = fmaf(float(dot[2]), d1 * s0, accum[2]);
+        accum[3] = fmaf(float(dot[3]), d1 * s1, accum[3]);
+    }
+    __shared__ float partial[Warps][128];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) partial[warp][lane * 4 + i] = accum[i];
+    __syncthreads();
+    if (warp) return;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        accum[i] = partial[0][lane * 4 + i];
+#pragma unroll
+        for (int v = 1; v < Warps; ++v) accum[i] += partial[v][lane * 4 + i];
+    }
+    if (col < tokens) {
+        out[col * rows + first + group] = accum[0];
+        out[col * rows + first + group + 8] = accum[2];
+    }
+    if (col + 1 < tokens) {
+        out[(col + 1) * rows + first + group] = accum[1];
+        out[(col + 1) * rows + first + group + 8] = accum[3];
+    }
+#else
+    asm("trap;");
+#endif
 }
 
 void launch_standard(Tensor *out, cudaStream_t stream, void *) {
@@ -275,6 +359,107 @@ Tensor *vocabulary_peaks(ggml_context *c, Tensor *logits, int width) {
     }, nullptr);
     return out;
 }
+namespace {
+__global__ void expand_vocabulary_tiles(const int *tiles, int *ids, int count, int width) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count) ids[i] = tiles[i / width] * width + i % width;
+}
+}
+Tensor *vocabulary_tile_ids(ggml_context *c, Tensor *tiles, int width) {
+    GGML_ASSERT(tiles->type == GGML_TYPE_I32 && ggml_is_vector(tiles) && width > 0);
+    auto *out = ggml_custom_4d(c, GGML_TYPE_I32, tiles->ne[0] * width, 1, 1, 1,
+                               &tiles, 1, require_cuda, 1, nullptr);
+    out->op_params[6] = width;
+    slave_cuda_attach(out, [](Tensor *t, cudaStream_t stream, void *) {
+        expand_vocabulary_tiles<<<int((t->ne[0] + 255) / 256), 256, 0, stream>>>(
+            static_cast<const int *>(t->src[0]->data), static_cast<int *>(t->data),
+            int(t->ne[0]), t->op_params[6]);
+        check(cudaPeekAtLastError());
+    }, nullptr);
+    return out;
+}
+namespace {
+void launch_indexed_head(const block_q6_K *w, const block_q8_1 *q, const int *ids,
+                         float *out, int columns, int rows, bool mma, cudaStream_t stream) {
+    if (mma) {
+        q6_mma_rows<<<columns / 16, 256, 0, stream>>>(w, q, out, columns, rows, ids);
+    } else {
+        auto launch = [&]<int T>() {
+            raw_q6::indexed_vocabulary<T><<<columns / 4, 128, 0, stream>>>(w, q, out, columns, ids);
+        };
+        switch (rows) {
+        case 1: launch.template operator()<1>(); break;
+        case 2: launch.template operator()<2>(); break;
+        case 3: launch.template operator()<3>(); break;
+        case 4: launch.template operator()<4>(); break;
+        case 5: launch.template operator()<5>(); break;
+        case 6: launch.template operator()<6>(); break;
+        case 7: launch.template operator()<7>(); break;
+        case 8: launch.template operator()<8>(); break;
+        default: GGML_ABORT("Invalid indexed vocabulary width");
+        }
+    }
+    check(cudaPeekAtLastError());
+}
+void indexed_head_gpu(Tensor *t, cudaStream_t stream, void *) {
+    launch_indexed_head(static_cast<const block_q6_K *>(t->src[0]->data),
+        static_cast<const block_q8_1 *>(t->src[1]->data), static_cast<const int *>(t->src[2]->data),
+        static_cast<float *>(t->data), int(t->ne[0]), int(t->ne[1]), t->op_params[6] > 0, stream);
+}
+__global__ void initialize_head_probe(block_q8_1 *q, int blocks, int *ids, int count, int width, int vocab) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < blocks) {
+        int sum = 0;
+        for (int j = 0; j < 32; ++j) { int value = (i * 13 + j * 7) % 17 - 8; q[i].qs[j] = value; sum += value; }
+        q[i].ds = make_half2(.01f, sum * .01f);
+    }
+    // Spread full vocabulary tiles over the resident head, like the actual indexed layout.
+    if (i < count) ids[i] = ((i / width * 17) % (vocab / width)) * width + i % width;
+}
+KernelChoice calibrate_indexed_head(Tensor *t) {
+    const int rows = int(t->ne[1]), columns = int(t->ne[0]), width = t->op_params[7];
+    if (!supports_dense_q6() || rows < 1 || rows > 8 || width < 1 ||
+        t->src[0]->ne[1] % width || !t->src[0]->data) return {};
+    try {
+        KernelProbe probe;
+        const int blocks = rows * 64;
+        if (!probe.initialize(size_t(blocks) * sizeof(block_q8_1) + columns * sizeof(int) +
+                              size_t(columns) * rows * sizeof(float))) return {};
+        auto *q = probe.allocate<block_q8_1>(blocks);
+        auto *ids = probe.allocate<int>(columns);
+        auto *out = probe.allocate<float>(size_t(columns) * rows);
+        initialize_head_probe<<<(std::max(columns, blocks) + 255) / 256, 256, 0, probe.stream>>>(
+            q, blocks, ids, columns, width, int(t->src[0]->ne[1]));
+        probe_check(cudaStreamSynchronize(probe.stream));
+        auto launch = [&](bool mma) {
+            launch_indexed_head(static_cast<const block_q6_K *>(t->src[0]->data), q, ids,
+                                out, columns, rows, mma, probe.stream);
+        };
+        auto reference = probe.capture([&] { launch(false); });
+        auto candidate = probe.capture([&] { launch(true); });
+        return probe.compare(reference, candidate);
+    } catch (const ProbeMemoryUnavailable &) { return {}; }
+}
+}
+Tensor *dense_indexed_vocabulary(ggml_context *c, Tensor *weight, Tensor *q8, Tensor *ids, int tile_width) {
+    GGML_ASSERT(weight->type == GGML_TYPE_Q6_K && weight->ne[0] == 2048 && ids->ne[0] % 16 == 0);
+    Tensor *args[]{weight, q8, ids};
+    auto *out = ggml_custom_4d(c, GGML_TYPE_F32, ids->ne[0], q8->ne[1], 1, 1, args, 3, require_cuda, 1, nullptr);
+    slave_cuda_attach(out, indexed_head_gpu, nullptr);
+    out->op_params[6] = -1; // Unresolved only during graph construction/sizing.
+    out->op_params[7] = tile_width;
+    return out;
+}
+void prepare_indexed_vocabulary(ggml_cgraph *graph) {
+    for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
+        auto *t = ggml_graph_node(graph, i);
+        if (slave_cuda_op(t).launch != indexed_head_gpu || t->op_params[6] != -1) continue;
+        int device = 0; probe_check(cudaGetDevice(&device));
+        KernelShape shape{device, KernelFamily::IndexedHead, int(t->ne[1]), int(t->ne[0]),
+                          t->op_params[7], int(t->src[0]->ne[1])};
+        t->op_params[6] = select_cuda_kernel(shape, [&] { return calibrate_indexed_head(t); }).accelerated;
+    }
+}
 Tensor *vocabulary_subset(ggml_context *c, Tensor *weight, Tensor *q8, Tensor *tiles, int width) {
     Tensor *args[]{weight, q8, tiles};
     auto *out = ggml_custom_4d(c, GGML_TYPE_F32, tiles->ne[0] * width, 1, 1, 1, args, 3, require_cuda, 1, nullptr);
@@ -305,34 +490,38 @@ Tensor *dense_standard(ggml_context *c, Tensor *w, Tensor *q, Tensor *live) {
     slave_cuda_attach(result, launch_standard, nullptr);
     return result;
 }
-Tensor *vocabulary_argmax(ggml_context *c, Tensor *weight, Tensor *q8, int tiles, Tensor *selected, int width) {
-    Tensor *args[]{weight, q8, selected};
-    const int64_t rows = selected ? selected->ne[0] * width : weight->ne[1];
-    const int groups = int((rows + tiles * 8 - 1) / (tiles * 8));
-    auto *partial = ggml_custom_4d(c, GGML_TYPE_I64, groups, q8->ne[1], 1, 1, args, selected ? 3 : 2, require_cuda, 1, nullptr);
-    partial->op_params[6] = width;
-    slave_cuda_attach(partial, [](Tensor *p, cudaStream_t stream, void *ctx) {
+Tensor *vocabulary_argmax(ggml_context *c, Tensor *weight, Tensor *q8) {
+    Tensor *args[]{weight, q8};
+    const int groups = int((weight->ne[1] + vocabulary_group_rows - 1) / vocabulary_group_rows);
+    auto *partial = ggml_custom_4d(c, GGML_TYPE_I64, groups, q8->ne[1], 1, 1, args, 2, require_cuda, 1, nullptr);
+    slave_cuda_attach(partial, [](Tensor *p, cudaStream_t stream, void *) {
         const auto *w = static_cast<const block_q6_K *>(p->src[0]->data);
         const auto *x = static_cast<const block_q8_1 *>(p->src[1]->data);
-        const auto *ids = p->src[2] ? static_cast<const int *>(p->src[2]->data) : nullptr;
         auto *out = static_cast<unsigned long long *>(p->data);
         const int groups = int(p->ne[0]), rows = int(p->src[0]->ne[1]);
         auto launch = [&]<int N>() {
-            switch (reinterpret_cast<intptr_t>(ctx)) {
-            case 1: raw_q6::vocabulary_best<1, N><<<groups, 256, 0, stream>>>(w, x, out, rows, ids, p->op_params[6]); break;
-            case 2: raw_q6::vocabulary_best<2, N><<<groups, 256, 0, stream>>>(w, x, out, rows, ids, p->op_params[6]); break;
-            case 8: raw_q6::vocabulary_best<8, N><<<groups, 256, 0, stream>>>(w, x, out, rows, ids, p->op_params[6]); break;
-            default: raw_q6::vocabulary_best<4, N><<<groups, 256, 0, stream>>>(w, x, out, rows, ids, p->op_params[6]); break;
-            }
+            raw_q6::vocabulary_best<vocabulary_group_rows / 8, N><<<groups, 256, 0, stream>>>(w, x, out, rows);
         };
-        switch (p->ne[1]) {
-        case 1: launch.template operator()<1>(); break;
-        case 2: launch.template operator()<2>(); break;
-        case 3: launch.template operator()<3>(); break;
-        default: launch.template operator()<4>();
+        if (wide_vocab_policy(int(p->ne[1]))) {
+            if (p->ne[1] == 5) launch.template operator()<5>();
+            else launch.template operator()<6>();
+            check(cudaPeekAtLastError());
+            return;
+        }
+        // Keep the four-row kernel's register footprint for wider verification
+        // batches. Each chunk has the same independent per-token reduction.
+        for (int first = 0; first < p->ne[1]; first += 4) {
+            switch (std::min<int64_t>(4, p->ne[1] - first)) {
+            case 1: launch.template operator()<1>(); break;
+            case 2: launch.template operator()<2>(); break;
+            case 3: launch.template operator()<3>(); break;
+            default: launch.template operator()<4>();
+            }
+            x += 4 * (p->src[0]->ne[0] / 32);
+            out += 4 * groups;
         }
         check(cudaPeekAtLastError());
-    }, reinterpret_cast<void *>(intptr_t(tiles)));
+    }, nullptr);
     auto *result = ggml_custom_4d(c, GGML_TYPE_I32, q8->ne[1], 1, 1, 1, &partial, 1, require_cuda, 1, nullptr);
     slave_cuda_attach(result, [](Tensor *o, cudaStream_t stream, void *) {
         raw_q6::vocabulary_finish<<<int(o->ne[0]), 256, 0, stream>>>(static_cast<const unsigned long long *>(o->src[0]->data),
@@ -361,7 +550,12 @@ Tensor *dense_bf16_rows(ggml_context *c, Tensor *weight, Tensor *x) {
         case 1: bf16_rows_mv<1><<<rows, 256, 0, stream>>>(w, x, y, pairs, rows, stride2); break;
         case 2: bf16_rows_mv<2><<<rows, 256, 0, stream>>>(w, x, y, pairs, rows, stride2); break;
         case 3: bf16_rows_mv<3><<<rows, 256, 0, stream>>>(w, x, y, pairs, rows, stride2); break;
-        default: bf16_rows_mv<4><<<rows, 256, 0, stream>>>(w, x, y, pairs, rows, stride2); break;
+        case 4: bf16_rows_mv<4><<<rows, 256, 0, stream>>>(w, x, y, pairs, rows, stride2); break;
+        case 5: bf16_rows_mv<5><<<rows, 256, 0, stream>>>(w, x, y, pairs, rows, stride2); break;
+        case 6: bf16_rows_mv<6><<<rows, 256, 0, stream>>>(w, x, y, pairs, rows, stride2); break;
+        case 7: bf16_rows_mv<7><<<rows, 256, 0, stream>>>(w, x, y, pairs, rows, stride2); break;
+        case 8: bf16_rows_mv<8><<<rows, 256, 0, stream>>>(w, x, y, pairs, rows, stride2); break;
+        default: GGML_ABORT("Unsupported BF16 row count");
         }
         check(cudaPeekAtLastError());
     }, nullptr);
@@ -380,7 +574,12 @@ Tensor *hc_q8_down(ggml_context *c, Tensor *weight, Tensor *q) {
         case 1: hc_down_rows<1, 4><<<rows, 128, 0, stream>>>(w, a, out, rows); break;
         case 2: hc_down_rows<2, 4><<<rows, 128, 0, stream>>>(w, a, out, rows); break;
         case 3: hc_down_rows<3, 4><<<rows, 128, 0, stream>>>(w, a, out, rows); break;
-        default: hc_down_rows<4, 4><<<rows, 128, 0, stream>>>(w, a, out, rows); break;
+        case 4: hc_down_rows<4, 4><<<rows, 128, 0, stream>>>(w, a, out, rows); break;
+        case 5: hc_down_rows<5, 4><<<rows, 128, 0, stream>>>(w, a, out, rows); break;
+        case 6: hc_down_rows<6, 4><<<rows, 128, 0, stream>>>(w, a, out, rows); break;
+        case 7: hc_down_rows<7, 4><<<rows, 128, 0, stream>>>(w, a, out, rows); break;
+        case 8: hc_down_rows<8, 4><<<rows, 128, 0, stream>>>(w, a, out, rows); break;
+        default: GGML_ABORT("Unsupported HC down row count");
         }
         check(cudaPeekAtLastError());
     }, nullptr);

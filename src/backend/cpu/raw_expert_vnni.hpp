@@ -3,12 +3,13 @@
 SLAVE_WIDE inline float half_to_float(uint16_t bits) {
     return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(bits)));
 }
+template<int Blocks = 2>
 SLAVE_WIDE inline float raw_iq4_down(const block_iq4_xs *x, const block_q8_K *y) {
     const __m128i table = _mm_setr_epi8(-127,-104,-83,-65,-49,-35,-22,-10,1,13,25,38,53,69,89,113);
     const __m512i lut = _mm512_broadcast_i32x4(table);
     const __m512i zeros = _mm512_setzero_si512();
     __m256 accum = _mm256_setzero_ps();
-    for (int b = 0; b < 2; ++b) {
+    for (int b = 0; b < Blocks; ++b) {
         __m512i isum = zeros;
         uint16_t sh = x[b].scales_h;
         for (int j = 0; j < 4; ++j) {
@@ -108,6 +109,17 @@ SLAVE_WIDE void raw_down_rows(const void *down, const void *input, float *out, i
     const auto *x = static_cast<const block_q8_K *>(input);
     for (int row = begin; row < end; ++row)
         out[row] = raw_iq4_down(w + 2 * row, x);
+}
+
+SLAVE_WIDE void raw_iq4_gate_one(const void *gate, const void *up, const void *input,
+                                float *out, int begin, int end) {
+    const auto *g = static_cast<const block_iq4_xs *>(gate);
+    const auto *u = static_cast<const block_iq4_xs *>(up);
+    const auto *x = static_cast<const block_q8_K *>(input);
+    for (int row = begin; row < end; ++row) {
+        const float gv = raw_iq4_down<8>(g + row * 8, x);
+        out[row] = (gv / (1.f + std::exp(-gv))) * raw_iq4_down<8>(u + row * 8, x);
+    }
 }
 
 // Decode each weight group once for both tokens that reached this expert.

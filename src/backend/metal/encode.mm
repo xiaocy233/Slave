@@ -311,12 +311,12 @@ extern "C" void slave_metal_encode(ggml_metal_encoder_t encoder, const ggml_tens
             a[0]=cols; a[1]=rows; a[2]=uint32_t(t->src[0]->ne[1]);
             a[3]=uint32_t(t->src[1]->ne[1]); a[4]=t->op_params[7];
         }
-        if (op == SM_DFLASH_MASK) { a[0]=cols; a[1]=rows; a[2]=t->op_params[7]; a[3]=t->op_params[8]; }
+        if (op == SM_DFLASH_MASK) { a[0]=cols; a[1]=rows; a[2]=t->op_params[7]; a[3]=t->op_params[15]; }
         if (op == SM_DFLASH_CANDIDATES) {
-            a[0]=t->op_params[7]; a[1]=rows; a[2]=t->op_params[8]; a[3]=t->op_params[9];
+            a[0]=t->op_params[7]; a[1]=rows; a[2]=cols/32; a[3]=uint32_t(t->src[0]->nb[1]/sizeof(float));
         }
         if (op == SM_DFLASH_SELECT) {
-            a[0]=uint32_t(t->src[1]->ne[1]); a[1]=t->op_params[7]; a[2]=t->op_params[9]; a[3]=t->op_params[10];
+            a[0]=uint32_t(t->src[1]->ne[1]); a[1]=t->op_params[7]; a[2]=uint32_t(t->src[0]->ne[0]/32); a[3]=t->op_params[15];
         }
         [enc setBytes:a length:sizeof(a) atIndex:sources+1];
         if (op == SM_DFLASH_CANDIDATES || op == SM_DFLASH_SELECT)

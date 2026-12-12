@@ -422,9 +422,9 @@ void launch_qsa_mask(ggml_tensor *out, cudaStream_t stream, void *) {
         static_cast<const int *>(out->src[1]->data),static_cast<unsigned short *>(out->data),
         count,int(out->ne[0]),out->op_params[6],out->op_params[7]);
 }
-__global__ void live_prefix(const float *scores, int *rows, int proposals) {
+__global__ void live_prefix(const float *scores, int *rows, int proposals, float threshold) {
     int prefix = 0;
-    while (prefix < proposals && scores[prefix] >= 0.15f)
+    while (prefix < proposals && scores[prefix] >= threshold)
         ++prefix;
     // Verify one low-confidence boundary token too. If correct it is free to commit.
     *rows = min(proposals + 1, prefix + 2);
@@ -432,7 +432,7 @@ __global__ void live_prefix(const float *scores, int *rows, int proposals) {
 void launch_prefix(ggml_tensor *out, cudaStream_t stream, void *) {
     auto *input = out->src[0];
     live_prefix<<<1, 1, 0, stream>>>(static_cast<const float *>(input->data), static_cast<int *>(out->data),
-                                     int(ggml_nelements(input)));
+                                     int(ggml_nelements(input)), reinterpret_cast<const float *>(out->op_params)[6]);
 }
 struct FeatureRows {
     const float *data[8];
@@ -702,9 +702,10 @@ ggml_tensor *join_features(ggml_context *c, ggml_tensor **rows, int count) {
     ggml_set_name(node, "dflash_features");
     return node;
 }
-ggml_tensor *round_live(ggml_context *c, ggml_tensor *confidence) {
+ggml_tensor *round_live(ggml_context *c, ggml_tensor *confidence, float threshold) {
     ggml_tensor *inputs[]{confidence};
     auto *node = ggml_custom_4d(c, GGML_TYPE_I32, 1, 1, 1, 1, inputs, 1, require_cuda, 1, nullptr);
+    std::memcpy(node->op_params + 6, &threshold, sizeof(threshold));
     slave_cuda_attach(node, launch_prefix, nullptr);
     ggml_set_name(node, "draft_live_rows");
     return node;

@@ -1,5 +1,8 @@
 #include "dflash_ops.hpp"
 #include "backend/metal/dispatch.h"
+#ifdef SLAVE_HAS_CUDA
+#include "backend/cuda/dflash.hpp"
+#endif
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -54,20 +57,21 @@ void evaluate(ggml_tensor *out, int ith, int nth, void *) {
         const int old = std::min(pos, out->op_params[7] - 1);
         auto *dst = static_cast<ggml_fp16_t *>(out->data);
         for (int row = ith; row < out->ne[1]; row += nth) {
-            const int last = old + (out->op_params[8] ? row : int(out->ne[1]) - 1);
+            const int last = old + (out->op_params[15] ? row : int(out->ne[1]) - 1);
             for (int col = 0; col < out->ne[0]; ++col)
                 dst[row * out->ne[0] + col] = col <= last ? ggml_fp16_t(0) : ggml_fp16_t(0xfc00);
         }
     } else if (kind == SM_DFLASH_CANDIDATES) {
-        const int vocab = out->op_params[7], shards = out->op_params[8];
+        const int vocab = out->op_params[7], shards = int(out->ne[0] / (2 * candidates));
         const int width = (vocab + shards - 1) / shards;
         auto *dst = static_cast<float *>(out->data);
         for (int job = ith; job < out->ne[1] * shards; job += nth) {
             const int row = job / shards, shard = job % shards;
             const auto *logits = reinterpret_cast<const float *>(static_cast<const char *>(a->data) + row * a->nb[1]);
             std::vector<Pair> values;
+            const auto *token_ids = b ? static_cast<const int32_t *>(b->data) : nullptr;
             for (int id = shard * width; id < std::min((shard + 1) * width, vocab); ++id)
-                if (std::isfinite(logits[id])) values.emplace_back(logits[id], id);
+                if (std::isfinite(logits[id])) values.emplace_back(logits[id], token_ids ? token_ids[id] : id);
             const int count = std::min(candidates, int(values.size()));
             std::partial_sort(values.begin(), values.begin() + count, values.end(), better);
             float *result = dst + job * 2 * candidates;
@@ -78,8 +82,8 @@ void evaluate(ggml_tensor *out, int ith, int nth, void *) {
             }
         }
     } else if (kind == SM_DFLASH_SELECT && ith == 0) {
-        const int rows = int(b->ne[1]), vocab = out->op_params[7], shards = out->op_params[9];
-        float cap; std::memcpy(&cap, out->op_params + 10, 4);
+        const int rows = int(b->ne[1]), vocab = out->op_params[7], shards = int(a->ne[0] / (2 * candidates));
+        float cap; std::memcpy(&cap, out->op_params + 15, 4);
         const auto *partial = static_cast<const float *>(a->data);
         const auto *hidden = static_cast<const float *>(b->data);
         const auto *pred = static_cast<const uint16_t *>(out->src[2]->data);
@@ -123,8 +127,13 @@ ggml_tensor *operation(ggml_context *c, slave_metal_op kind, ggml_type type, int
     auto *t = ggml_custom_4d(c, type, cols, rows, 1, 1, src, sources.size(), evaluate,
                             GGML_N_TASKS_MAX, nullptr);
     t->op_params[6] = kind;
+    // Parameters 0..5 contain the CPU callback; 8..13 are the CUDA callback.
+    // Keep DFlash metadata in 6, 7 and 15. Metal uses 14 for its dispatch tag.
 #ifdef SLAVE_HAS_METAL
     t->op_params[14] = SLAVE_METAL_TAG;
+#endif
+#ifdef SLAVE_HAS_CUDA
+    dflash_cuda_attach(t);
 #endif
     return t;
 }
@@ -155,27 +164,40 @@ ggml_tensor *dflash_gather_kv(ggml_context *c, ggml_tensor *ring, ggml_tensor *c
 }
 ggml_tensor *dflash_mask(ggml_context *c, ggml_tensor *positions, int columns, int sliding, bool causal) {
     auto *t = operation(c, SM_DFLASH_MASK, GGML_TYPE_F16, columns, ggml_nelements(positions), {positions});
-    t->op_params[7] = sliding; t->op_params[8] = causal;
+    t->op_params[7] = sliding; t->op_params[15] = causal;
     return t;
 }
-ggml_tensor *dflash_candidates(ggml_context *c, ggml_tensor *logits, int vocabulary, int shards) {
+ggml_tensor *dflash_candidates(ggml_context *c, ggml_tensor *logits, int vocabulary, int shards, ggml_tensor *token_ids) {
     GGML_ASSERT(vocabulary >= candidates && vocabulary <= logits->ne[0] && logits->type == GGML_TYPE_F32);
-    auto *t = operation(c, SM_DFLASH_CANDIDATES, GGML_TYPE_F32, shards * 2 * candidates, logits->ne[1], {logits});
-    t->op_params[7] = vocabulary; t->op_params[8] = shards;
-    t->op_params[9] = int(logits->nb[1] / sizeof(float));
+    GGML_ASSERT(!token_ids || (token_ids->type == GGML_TYPE_I32 && token_ids->ne[0] >= vocabulary));
+    auto *t = operation(c, SM_DFLASH_CANDIDATES, GGML_TYPE_F32, shards * 2 * candidates, logits->ne[1],
+                        token_ids ? std::initializer_list<ggml_tensor *>{logits, token_ids} : std::initializer_list<ggml_tensor *>{logits});
+    t->op_params[7] = vocabulary;
     return t;
 }
 ggml_tensor *dflash_select(ggml_context *c, ggml_tensor *partial, ggml_tensor *hidden,
                            ggml_tensor *pred, ggml_tensor *succ, ggml_tensor *anchor,
-                           int vocabulary, float softcap, ggml_tensor *&picks, ggml_tensor *&confidence) {
+                           int vocabulary, float softcap, ggml_tensor *&picks, ggml_tensor *&confidence,
+                           MappedDflashCodebooks *mapped) {
     GGML_ASSERT(hidden->type == GGML_TYPE_F32 && hidden->ne[0] == selector_rank && ggml_is_contiguous(hidden));
     GGML_ASSERT(pred->type == GGML_TYPE_BF16 && succ->type == GGML_TYPE_BF16);
     GGML_ASSERT(pred->ne[0] == selector_rank && pred->ne[1] == vocabulary && ggml_are_same_shape(pred, succ));
-    auto *t = operation(c, SM_DFLASH_SELECT, GGML_TYPE_I32, 2 * hidden->ne[1], 1,
-                         {partial, hidden, pred, succ, anchor});
-    t->op_params[7] = vocabulary; t->op_params[8] = selector_rank;
-    t->op_params[9] = int(partial->ne[0] / (2 * candidates));
-    std::memcpy(t->op_params + 10, &softcap, 4);
+    const int64_t rows = hidden->ne[1];
+    int64_t storage = 2 * rows;
+#ifdef SLAVE_HAS_CUDA
+    // Align the output, then reserve unary scores, candidate IDs and pair scores.
+    storage = (storage + 31) / 32 * 32 + rows * 2 * candidates + (1 + (rows - 1) * candidates) * candidates;
+#endif
+    auto *t = operation(c, SM_DFLASH_SELECT, GGML_TYPE_I32, storage, 1,
+                         mapped ? std::initializer_list<ggml_tensor *>{partial, hidden, anchor} :
+                                  std::initializer_list<ggml_tensor *>{partial, hidden, pred, succ, anchor});
+#ifdef SLAVE_HAS_CUDA
+    if (mapped) dflash_cuda_attach(t, mapped);
+#else
+    GGML_ASSERT(!mapped);
+#endif
+    t->op_params[7] = vocabulary;
+    std::memcpy(t->op_params + 15, &softcap, 4);
     picks = ggml_view_1d(c, t, hidden->ne[1], 0);
     confidence = ggml_view_1d(c, t, hidden->ne[1], hidden->ne[1] * sizeof(int32_t));
     confidence->type = GGML_TYPE_F32;

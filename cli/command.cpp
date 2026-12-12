@@ -21,6 +21,11 @@
 
 namespace slave {
 namespace {
+bool decode_preparation(std::string_view value) {
+    if (value == "lazy") return true;
+    if (value == "off") return false;
+    throw std::invalid_argument("--decode-prepare must be lazy or off");
+}
 void inspect(const char *path) {
     using Header = std::unique_ptr<gguf_context, decltype(&gguf_free)>;
     std::map<std::string, int> types;
@@ -166,6 +171,9 @@ int gguf_command(int argc, char **argv) {
                    "                         default: embedded MTP when present, otherwise history "
                    "lookup\n"
                    "  --draft-tokens N       maximum proposals per round, 0..15 (0: target only)\n"
+                   "  --draft-min-p P        truncate DFlash at cumulative probability < P (0..1, default 0)\n"
+                   "  --debug               reserved debug-module entry (no diagnostics installed)\n"
+                   "  --decode-prepare MODE  CUDA DFlash preparation: lazy (default) or off\n"
                    "  --tokens N --ctx N     generation limit and context capacity (defaults: 32, 512)\n"
                    "  --ubatch N             prompt rows per physical batch (1..2048, default: 128)\n"
                    "  --thinking             enable reasoning in the chat template\n"
@@ -174,7 +182,7 @@ int gguf_command(int argc, char **argv) {
                    "  --tools-file FILE      JSON file containing tool definitions\n"
                    "  --json                 print structured JSON output (reasoning, content, tool_calls)\n"
                    "  --output-json FILE     write structured JSON output to FILE\n"
-                   "  --mtp-vocab-tiles N    restrict GPU MTP proposals to N predicted vocabulary tiles\n"
+                   "  --mtp-vocab-tiles N    restrict GPU MTP / CUDA DFlash proposals to N dynamic vocabulary tiles\n"
                    "                         (default: auto, 0: score full vocabulary in draft head)\n"
                    "  --gpu-layers N         override automatic placement (0 forces CPU)\n"
                    "  --gpu-experts N        resident expert slots per layer (0: all routed experts on CPU)\n"
@@ -192,6 +200,10 @@ int gguf_command(int argc, char **argv) {
                    "  --cpu-kv               keep attention KV and its attention computation on CPU\n"
                    "  --threads N            CPU threads (default: 8)\n";
             return 0;
+        }
+        if (key == "--debug") {
+            std::fputs("--debug is reserved for the debug module.\n", stderr);
+            continue;
         }
         if (key == "--chat") {
             o.chat = true;
@@ -220,6 +232,8 @@ int gguf_command(int argc, char **argv) {
             o.model = v;
         else if (key == "--draft")
             o.draft = v;
+        else if (key == "--decode-prepare")
+            o.prepare_decode = decode_preparation(v);
         else if (key == "--prompt")
             o.prompt = v;
         else if (key == "--prompt-file")
@@ -257,6 +271,13 @@ int gguf_command(int argc, char **argv) {
         }
         else if (key == "--draft-tokens")
             o.width = integer(v, 0, 15);
+        else if (key == "--draft-min-p") {
+            const std::string_view value(v);
+            const auto parsed = std::from_chars(value.data(), value.data() + value.size(), o.draft_min_p);
+            if (parsed.ec != std::errc{} || parsed.ptr != value.data() + value.size() ||
+                !std::isfinite(o.draft_min_p) || o.draft_min_p < 0 || o.draft_min_p > 1)
+                throw std::invalid_argument("--draft-min-p must be a number between 0 and 1");
+        }
         else if (key == "--gpu-layers")
             o.gpu_layers = integer(v, 0, 1000);
         else if (key == "--gpu-experts")
@@ -373,6 +394,8 @@ int autotune_command(int argc, char **argv, int first_arg) {
                    "核心选项:\n"
                    "  --model FILE.gguf      目标 GGUF 模型路径（分片模型传第 1 片）\n"
                    "  --draft FILE.gguf      可选外部草稿模型（省略则自动使用内置 MTP）\n"
+                   "  --debug               reserved debug-module entry (no diagnostics installed)\n"
+                   "  --decode-prepare MODE  CUDA DFlash preparation: lazy (default) or off\n"
                    "  --output FILE.json     导出调优配置文件路径 (默认: hardware-tune.json)\n"
                    "  --prompt TEXT          可选校准提示词（默认内置算法与推理综合提示词）\n"
                    "  --prompt-file FILE     从文件读取校准提示词\n"
@@ -389,10 +412,14 @@ int autotune_command(int argc, char **argv, int first_arg) {
                    "  --gpu-experts N        其余层 GPU 专家缓存槽位数 (默认自动按剩余显存测算)\n"
                    "  --threads N            主干 CPU 线程数 (默认自动: 1)\n"
                    "  --expert-threads N     CPU 专家并发线程数 (默认自动按物理核心测算)\n"
-                   "  --draft-tokens N       每轮投机草稿步数 (默认自动: 3)\n"
+                   "  --draft-tokens N       每轮投机草稿步数上限 (默认: 3)\n"
                    "  --mtp-vocab-tiles N    MTP 草稿词表分块裁剪数 (Qwen4 默认自动: 256)\n"
                    "  --kv-ssd-dir DIR       配合 QSA KV SSD 分层卸载测算显存\n";
             return 0;
+        }
+        if (key == "--debug") {
+            std::fputs("--debug is reserved for the debug module.\n", stderr);
+            continue;
         }
         if (key == "--chat") {
             opts.base.chat = true;
@@ -432,6 +459,8 @@ int autotune_command(int argc, char **argv, int first_arg) {
             opts.base.context = integer(v, 256, 262144);
         else if (key == "--ubatch")
             opts.base.prefill_rows = integer(v, 1, 2048);
+        else if (key == "--decode-prepare")
+            opts.base.prepare_decode = decode_preparation(v);
         else if (key == "--tokens")
             opts.calibration_tokens = integer(v, 48, 32768);
         else if (key == "--confirm-tokens")

@@ -1,3 +1,4 @@
+#include "runtime/performance_policy.hpp"
 #include "graph.hpp"
 #ifdef SLAVE_HAS_METAL
 #include "backend/metal/dispatch.h"
@@ -34,13 +35,15 @@ Tensor *Plan::qwen4_pick(Tensor *x) {
 #ifdef SLAVE_HAS_CUDA
     auto *subset = source && s.first_layer ? source->proposal_tiles : nullptr;
     const bool collect = mem.proposal_tiles && (pass == Pass::Prefill || pass == Pass::Verify);
-    constexpr int tiles = 8;
-    if (!subset && !collect && devices.gpu && target.canonical_q6 && x->ne[1] <= 4 &&
+    const bool compact_peaks = collect && compact_vocab_policy(int(x->ne[1]), int(w->ne[1])) &&
+                               target.mtp_tile_width % vocabulary_group_rows == 0 && w->ne[1] % target.mtp_tile_width == 0;
+    if (!subset && (!collect || compact_peaks) && devices.gpu && target.canonical_q6 && x->ne[1] <= 8 &&
         x->type == GGML_TYPE_F32 && ggml_is_matrix(x) && x->ne[0] == 2048 && dense_q6_weight(w)) {
         auto *packed = round_quantize(c, x);
-        auto *picked = vocabulary_argmax(c, w, packed, tiles, nullptr, target.mtp_tile_width);
+        auto *picked = vocabulary_argmax(c, w, packed);
         for (auto *node : {packed, picked->src[0], picked})
             ggml_backend_sched_set_tensor_backend(sched, node, devices.fast());
+        if (compact_peaks) select_proposal_tiles(picked->src[0], target.mtp_tile_width / vocabulary_group_rows);
         return picked;
     }
     if (subset) {
@@ -140,7 +143,7 @@ Tensor *Plan::mix(Tensor *&x, int i, std::string name, Tensor **inject, Tensor *
         Tensor *both = nullptr;
 #ifdef SLAVE_HAS_CUDA
         if (packed) {
-            both = (rows <= 4 && merged->ne[0] == 8192) ? hc_q8_down(c, merged, packed)
+            both = (rows <= 8 && merged->ne[0] == 8192) ? hc_q8_down(c, merged, packed)
                                                        : round_q8_product(c, merged, packed);
             ggml_backend_sched_set_tensor_backend(sched, both, devices.fast());
         }
@@ -150,7 +153,7 @@ Tensor *Plan::mix(Tensor *&x, int i, std::string name, Tensor **inject, Tensor *
         if (devices.gpu && (rows <= 8 ||
             (prefill &&
              both->type == GGML_TYPE_F32 && ggml_is_contiguous(both)))) {
-            const bool pack = rank % 32 == 0 && rows <= 4;
+            const bool pack = rank % 32 == 0 && rows <= 8;
             auto *node = hc_activate(c, both, s.hc, lo, injection, pack ? &packed_low : nullptr);
             ggml_backend_sched_set_tensor_backend(sched, node, devices.fast());
             if (inject) *inject = injection;
@@ -201,7 +204,7 @@ Tensor *Plan::mix(Tensor *&x, int i, std::string name, Tensor **inject, Tensor *
     }
 #endif
 #ifdef SLAVE_HAS_CUDA
-    if (devices.gpu && rows <= 4 && s.hidden == 2048 && s.hc == 4 && up->ne[0] == 256 &&
+    if (devices.gpu && rows <= 8 && s.hidden == 2048 && s.hc == 4 && up->ne[0] == 256 &&
         up->ne[1] == 8192 && up->type == GGML_TYPE_Q8_0 && up->buffer && !ggml_backend_buffer_is_host(up->buffer) &&
         ggml_is_contiguous(normalized) && ggml_is_contiguous(up)) {
         auto *a = packed_low ? packed_low : round_quantize(c, lo);
@@ -271,6 +274,7 @@ static void prefetch_ple_pages(const char *base, size_t stride, std::span<const 
 #endif
 }
 static void read_ple_rows(Tensor *table, std::span<const int> rows, float *dst, bool packed = false, bool warm = false) {
+
     if (!warm) prefetch_ple_pages(static_cast<const char *>(table->data), table->nb[1], rows);
     const auto width = size_t(table->ne[0]);
     auto decode = ggml_get_type_traits(table->type)->to_float;
@@ -294,6 +298,14 @@ void Plan::hash(int pos, std::span<const int> tokens, const std::function<void()
     const auto bytes = ggml_nbytes(ple_input);
     auto *dst = ple_staging ? static_cast<float *>(ggml_backend_buffer_get_base(ple_staging.get())) : ple_values.data();
     const bool packed = ple_input->type == GGML_TYPE_IQ4_NL;
+#ifdef _WIN32
+    if (packed && model.gather_windows_ple(*ple_table, rows, dst)) {
+        if (ple_staging) ggml_backend_tensor_set_async(devices.fast(), ple_input, dst, 0, bytes);
+        else ggml_backend_tensor_set(ple_input, dst, 0, bytes);
+        if (after_signal) after_signal();
+        return;
+    }
+#endif
 #ifdef __APPLE__
 #ifdef SLAVE_HAS_METAL
     if (packed && pass == Pass::Verify && split && s.ple_layer > 0 &&
@@ -316,12 +328,18 @@ void Plan::hash(int pos, std::span<const int> tokens, const std::function<void()
     if (after_signal) after_signal();
 }
 void Runner::advise_ple(int pos, std::span<const int> tokens) {
-#ifdef __APPLE__
+#if defined(__APPLE__) || defined(_WIN32)
     if (shape.ple_layer < 0 || shape.ple_layer >= shape.layers || memory.token_history.empty() || tokens.empty())
         return;
     auto *table = model.find("per_layer_token_embd.weight");
+#ifdef _WIN32
+    if (tokens.size() > 8 ||
+        !table || !model.has_windows_ple() || table->type != GGML_TYPE_IQ4_NL)
+        return;
+#else
     if (!table || !table->buffer || !ggml_backend_buffer_is_host(table->buffer))
         return;
+#endif
     const size_t total = tokens.size() * shape.moduli.size();
     int small_rows[128];
     std::vector<int> large_rows;
@@ -345,9 +363,19 @@ void Runner::advise_ple(int pos, std::span<const int> tokens) {
         return;
 #endif
     wait_ple_prefetch();
+#ifdef _WIN32
+    // A cached row has no I/O to overlap; avoid a thread and duplicate gathers.
+    if (!model.windows_ple_missing({rows, total})) return;
+#endif
     std::vector<int> rows_copy(rows, rows + total);
     ple_prefetch_future = std::async(std::launch::async, [m = &model, table, r = std::move(rows_copy)] {
+#ifdef _WIN32
+        std::vector<unsigned char> staging(r.size() * table->nb[1]);
+        if (!m->gather_windows_ple(*table, r, staging.data()))
+            throw std::runtime_error("PLE draft prefetch reader became unavailable");
+#else
         m->advise_ple_uncached(*table, r);
+#endif
     });
 #else
     (void)pos;
@@ -422,6 +450,12 @@ void service_ple_lookup(PleGraphLookup &p) {
     const int pos = p.host_box->pos;
     const int count = std::clamp(int(p.host_box->count), 1, p.tokens);
     hash_ple_rows(p.shape, pos, {p.host_box->tokens, size_t(count)}, p.history, p.rows);
+#ifdef _WIN32
+    if (p.owner && p.owner->gather_windows_ple(*p.table, p.rows, p.host_rows)) {
+        completed.store(target, std::memory_order_release);
+        return;
+    }
+#endif
     const auto *base = static_cast<const char *>(p.table->data);
     const size_t stride = p.table->nb[1];
     if (!p.owner || !p.owner->is_ple_warm())
@@ -444,6 +478,10 @@ void check_ple_lookup(const PleGraphLookup &p) {
 #endif
 Tensor *Plan::ple_embedding(Tensor *dependency, Tensor *published) {
     auto *table = ple_table = model.get("per_layer_token_embd.weight");
+    bool direct_host = false;
+#ifdef _WIN32
+    direct_host = model.has_windows_ple();
+#endif
     for (size_t h = 0; h < s.offsets.size(); ++h) {
         if (s.offsets[h] > uint64_t(table->ne[1]) || s.moduli[h] > uint64_t(table->ne[1]) - s.offsets[h] ||
             s.offsets[h] + s.moduli[h] > uint64_t(INT32_MAX))
@@ -452,7 +490,7 @@ Tensor *Plan::ple_embedding(Tensor *dependency, Tensor *published) {
     Tensor *selected;
 #ifdef SLAVE_HAS_CUDA
     if (devices.gpu && table->type == GGML_TYPE_IQ4_NL &&
-        table->buffer && ggml_backend_buffer_is_host(table->buffer) && ggml_is_contiguous(table)) {
+        (direct_host || (table->buffer && ggml_backend_buffer_is_host(table->buffer))) && ggml_is_contiguous(table)) {
         if (pass == Pass::Verify && draft_ids && control && !mem.host_buffer && n <= 16) {
             if (!published) {
                 ple_graph_lookup = std::make_shared<PleGraphLookup>(s, &model, table, mem.token_history, n);
@@ -610,7 +648,8 @@ void Plan::qwen4() {
         // Qwen4 DFlash2 was trained on the next layer's normalized HC attention mix.
         if (i > 0 && mem.layers[i - 1].feature) {
             auto *f = mem.layers[i - 1].feature;
-            expand(ggml_cpy(c, a, ggml_view_2d(c, f, s.hidden, n, f->nb[1], 0)));
+            if (!captured_features.empty()) captured_features[i - 1] = a;
+            else expand(ggml_cpy(c, a, ggml_view_2d(c, f, s.hidden, n, f->nb[1], 0)));
         }
         next_norm = nullptr;
         x = combine(x, s.recurrent[i] ? linear(i, a) : attention(i, a), inj);

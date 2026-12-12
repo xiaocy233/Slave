@@ -571,7 +571,7 @@ __global__ __launch_bounds__(128, 2) void dual_gate_up_mma_q8(
     }
 }
 
-// Fused Dual-Base Grouped Down Projection + Weighted Reduction (INT8 TensorCore MMA, kDualSuperTokens/CTA).
+// Write each weighted expert contribution separately for the ordered reduction.
 // Launch: grid((rows_out + 31) / 32, max_tiles), block(32, 4), dynamic smem = sizeof(DualMmaSmem).
 template <DualQuantKind Kind>
 __global__ __launch_bounds__(128, 3) void dual_down_mma(
@@ -643,17 +643,15 @@ __global__ __launch_bounds__(128, 3) void dual_down_mma(
             const int t1 = t0 + 1;
             if (t0 < sub_cnt) {
                 const int job0 = s.jobs[job_base + t0];
-                const int tok0 = job0 / top;
                 const float w0 = weights[job0];
-                if (out_r0 < rows_out) atomicAdd(&output[size_t(tok0) * rows_out + out_r0], w0 * down_acc[ch][n][0]);
-                if (out_r1 < rows_out) atomicAdd(&output[size_t(tok0) * rows_out + out_r1], w0 * down_acc[ch][n][2]);
+                if (out_r0 < rows_out) output[size_t(job0) * rows_out + out_r0] = w0 * down_acc[ch][n][0];
+                if (out_r1 < rows_out) output[size_t(job0) * rows_out + out_r1] = w0 * down_acc[ch][n][2];
             }
             if (t1 < sub_cnt) {
                 const int job1 = s.jobs[job_base + t1];
-                const int tok1 = job1 / top;
                 const float w1 = weights[job1];
-                if (out_r0 < rows_out) atomicAdd(&output[size_t(tok1) * rows_out + out_r0], w1 * down_acc[ch][n][1]);
-                if (out_r1 < rows_out) atomicAdd(&output[size_t(tok1) * rows_out + out_r1], w1 * down_acc[ch][n][3]);
+                if (out_r0 < rows_out) output[size_t(job1) * rows_out + out_r0] = w1 * down_acc[ch][n][1];
+                if (out_r1 < rows_out) output[size_t(job1) * rows_out + out_r1] = w1 * down_acc[ch][n][3];
             }
         }
     }

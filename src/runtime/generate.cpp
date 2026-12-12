@@ -1,4 +1,6 @@
+#include "performance_policy.hpp"
 #include "options.hpp"
+#include "draft_prefix.hpp"
 #ifdef SLAVE_HAS_METAL
 #include "backend/metal/replay.h"
 #include <unistd.h>
@@ -6,12 +8,14 @@
 #include "graph/graph.hpp"
 #ifdef SLAVE_HAS_CUDA
 #include "backend/cuda/moe/gpu_moe.hpp"
+#include "backend/cuda/linear/dense.hpp"
 #endif
 #include "graph/execution_limits.hpp"
-#include "draft_budget.hpp"
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <climits>
+#include <cstdio>
 #include <iomanip>
 #include <ostream>
 
@@ -68,10 +72,13 @@ native::ExpertBudget initial_expert_budget(const GenerationOptions &o, const nat
                                           const native::Devices &devices) {
     if (o.available_memory && !devices.gpu)
         throw std::invalid_argument("--available-memory-gib requires a visible GPU");
-    if (!devices.gpu || !model.dimensions.used || o.resident >= 0) return {};
+    if (!devices.gpu) return {};
 #ifdef SLAVE_HAS_CUDA
+    // A DFlash drafter needs a budget even when expert capacity is explicit.
+    if ((!model.dimensions.used || o.resident >= 0) && o.draft.empty()) return {};
     return native::cuda_expert_budget(o.available_memory);
 #else
+    if (!model.dimensions.used || o.resident >= 0) return {};
     size_t free = 0, total = 0;
     ggml_backend_dev_memory(ggml_backend_get_device(devices.fast()), &free, &total);
     return native::ExpertBudget::from_device(free, total, o.available_memory);
@@ -143,7 +150,7 @@ native::Vocab load_target(native::Devices &devices, native::Weights &model, cons
     // Tokenization tables read immutable GGUF metadata; uploads only bind tensor storage.
     auto policy = devices.gpu ? std::launch::async | std::launch::deferred : std::launch::deferred;
     auto tokenizer = std::async(policy, [&model] { return Vocab(model); });
-    model.place_tensors(devices, o.gpu_layers, mixed);
+    model.place_tensors(devices, o.gpu_layers, mixed, false, o.draft.empty());
     bool warm_hc = false;
 #ifdef SLAVE_HAS_METAL
     warm_hc = model.architecture.graph == BlockGraph::HyperConnection && model.resident_backbone;
@@ -212,11 +219,9 @@ struct Session::State {
     std::unique_ptr<Runner> target, draft;
     std::vector<int> history;
     int width, mask = -1, position = 0, rollback = 0, deferred_rows = 0;
-    bool mtp = false, auto_mtp = false, started = false, faulted = false;
+    bool mtp = false, started = false, faulted = false;
     bool grow_q4_context = false, compact_q4 = false;
     int allocated_prefill = 0, expert_workspace_rows = 0, trim_experts_above = 0;
-    Budget<16> budget;
-    int budget_window = 0;
     HardwareOffloadPlan hw_plan{};
     AutotuneController autotune{};
     uint64_t last_decode_cpu_assignments = 0;
@@ -252,13 +257,6 @@ struct Session::State {
             if (mtp) {
                 if (draft_weights->dimensions.mtp_blocks != 1)
                     throw std::runtime_error("No compatible trained MTP head");
-#ifdef SLAVE_HAS_METAL
-                auto *gate = model.find(Weights::layer_name(0, "ffn_gate.weight"));
-                auto_mtp = o.width < 0 && devices.gpu && resident_round(model) && !model.dimensions.used &&
-                           !mixed && !o.cpu_kv && !cb.host_kv && !cb.place && !cb.keep &&
-                           gate && gate->type == GGML_TYPE_Q4_K;
-                if (auto_mtp) width = 6;
-#endif
             } else {
                 const bool df2 = draft_weights->architecture.dflash2();
                 if (df2) {
@@ -321,6 +319,16 @@ struct Session::State {
         }
 #endif
 #if defined(SLAVE_HAS_METAL) || defined(SLAVE_HAS_CUDA)
+        CodebookPlacement codebooks;
+#ifdef SLAVE_HAS_CUDA
+        if (drafter && drafter->mapped_dflash_codebooks) {
+            codebooks.bytes = drafter->dflash_codebook_device_bytes(devices);
+            codebooks.host_read_bytes = selector_codebook_traffic(width,
+                drafter->number("dflash2.selector_top_k"),
+                ggml_row_size(GGML_TYPE_BF16, drafter->number("dflash2.selector_rank")));
+            codebooks.verify_rows = width + 1;
+        }
+#endif
         auto make_split = [&](const MeasureExpertGraphs &measure) {
             const bool staging = o.context >= kDualPrefillThreshold;
 #ifdef SLAVE_HAS_METAL
@@ -344,7 +352,8 @@ struct Session::State {
             int work_rows = std::min(std::max(o.prefill_rows, width + 1), o.context);
             if (grow_q4_context) work_rows = std::min(work_rows, 128);
             expert_workspace_rows = work_rows;
-            if (grow_q4_context || (use_kv_ssd && compact_q4)) trim_experts_above = 256;
+            if (grow_q4_context || (use_kv_ssd && compact_q4) ||
+                (compact_q4 && drafter && drafter->architecture.dflash2())) trim_experts_above = 256;
             // A short append can retain any workspace up to the trim threshold.
             const int peak_rows = std::min(o.prefill_rows, o.context);
             const int decode_rows = trim_experts_above ? std::max(width + 1, std::min(peak_rows, trim_experts_above))
@@ -354,7 +363,8 @@ struct Session::State {
                                  model.dimensions.used, req_resident, eff_expert_threads,
                                  work_rows, cb.place != nullptr, o.prefetch,
                                  eff_cpu_cap,
-                                 peak_rows, decode_rows, staging, measure, expert_budget, o.pin_layers);
+                                 peak_rows, decode_rows, staging, measure, expert_budget, o.pin_layers,
+                                 codebooks.bytes ? &codebooks : nullptr);
             if (split) hw_plan.gpu_experts = split->resident_slots();
             if (split && split->supports_autotune()) {
                 const auto *init_costs = has_loaded_profile ? &loaded_profile.costs : nullptr;
@@ -379,12 +389,13 @@ struct Session::State {
 #else
         const bool auto_slots = devices.gpu && mixed && model.dimensions.used && o.resident < 0;
 #endif
-        if (devices.gpu && mixed && model.dimensions.used && !auto_slots) make_split({});
+        const bool plan_codebooks = codebooks.bytes != 0;
+        if (devices.gpu && mixed && model.dimensions.used && !auto_slots && !plan_codebooks) make_split({});
 #else
         constexpr bool auto_slots = false;
 #endif
 #ifdef SLAVE_HAS_CUDA
-        model.warm_host_ple();
+        if (devices.gpu) model.warm_host_ple();
 #endif
 #ifdef SLAVE_HAS_METAL
         model.mtp_tile_width = 256;
@@ -393,10 +404,14 @@ struct Session::State {
         const auto valid_mtp_head_dim = [](int64_t d) { return d == 2048; };
 #endif
         model.mtp_full_vocab = (o.mtp_vocab_tiles == 0);
+        bool tiled_draft = mtp;
+#ifdef SLAVE_HAS_CUDA
+        tiled_draft = tiled_draft || (draft_weights && draft_weights->architecture.dflash2());
+#endif
         if (o.mtp_vocab_tiles > 0) {
 #if defined(SLAVE_HAS_CUDA) || defined(SLAVE_HAS_METAL)
             auto *v = model.output_weight();
-            if (!devices.gpu || !mtp || width < 1 || model.architecture.graph == BlockGraph::FeatureDraft ||
+            if (!devices.gpu || !tiled_draft || width < 1 || model.architecture.graph == BlockGraph::FeatureDraft ||
                 v->type != GGML_TYPE_Q6_K || !valid_mtp_head_dim(v->ne[0]) || v->ne[1] % model.mtp_tile_width ||
                 o.mtp_vocab_tiles > v->ne[1] / model.mtp_tile_width)
                 throw std::invalid_argument("Unsupported MTP vocabulary tile configuration");
@@ -404,7 +419,7 @@ struct Session::State {
 #else
             throw std::invalid_argument("MTP vocabulary tiles require GPU");
 #endif
-        } else if (o.mtp_vocab_tiles < 0 && devices.gpu && mtp && width >= 1 &&
+        } else if (o.mtp_vocab_tiles < 0 && devices.gpu && tiled_draft && width >= 1 &&
                    model.architecture.graph != BlockGraph::FeatureDraft) {
 #if defined(SLAVE_HAS_CUDA) || defined(SLAVE_HAS_METAL)
             auto *v = model.output_weight();
@@ -448,23 +463,24 @@ struct Session::State {
         allocated_prefill = grow_q4_context ? std::min(o.prefill_rows, 128) : o.prefill_rows;
 #endif
         auto create_runners = [&](int ctx, int rows, bool measure_only = false) {
+            const bool capture_decode = o.prepare_decode && draft_weights && draft_weights->architecture.dflash2();
             target = std::make_unique<Runner>(devices, model, model, ctx, width, o.cpu_kv, cb, taps,
-                                              nullptr, split.get(), mtp, rows, grow_q4_context, kv_ssd, measure_only);
+                                              nullptr, split.get(), mtp, rows, grow_q4_context, kv_ssd, measure_only, capture_decode);
             if (draft_weights)
                 draft = std::make_unique<Runner>(devices, *draft_weights, model, ctx, 0, o.cpu_kv, cb,
                                                  std::span<const int>{}, &target->memory, nullptr, false,
-                                                 rows, grow_q4_context, mtp ? kv_ssd : nullptr, measure_only);
+                                                 rows, grow_q4_context, mtp ? kv_ssd : nullptr, measure_only, capture_decode);
         };
         const bool measure_growth = auto_slots && (capacity != o.context || allocated_prefill != o.prefill_rows);
         create_runners(auto_slots ? o.context : capacity, auto_slots ? o.prefill_rows : allocated_prefill, measure_growth);
 #if defined(SLAVE_HAS_METAL) || defined(SLAVE_HAS_CUDA)
-        if (auto_slots) {
+        if (auto_slots || (plan_codebooks && mixed && model.dimensions.used)) {
             const size_t available = o.available_memory.value_or(expert_budget.initial_free);
             std::fprintf(stderr, "Expert budget source=%s available=%zu reserve=%zu limit=%zu free_at_start=%zu physical=%zu (bytes)\n",
                          o.available_memory ? "cli" : "device", available, available - expert_budget.limit, expert_budget.limit,
                          expert_budget.initial_free, expert_budget.physical);
             std::map<std::pair<Pass, int>, size_t> draft_sizes;
-            make_split([&](Experts &ex) { return measure_expert_graphs(ex, draft_sizes); });
+            make_split([&](Experts &ex) { return measure_expert_graphs(&ex, draft_sizes); });
             if (measure_growth) {
                 draft.reset();
                 target.reset();
@@ -475,6 +491,18 @@ struct Session::State {
         }
 #endif
 #ifdef SLAVE_HAS_CUDA
+        if (plan_codebooks) {
+            if (!split) {
+                std::map<std::pair<Pass, int>, size_t> draft_sizes;
+                auto graphs = measure_expert_graphs(nullptr, draft_sizes);
+                graphs.committed = std::max(graphs.weights + graphs.state - graphs.unallocated_state,
+                    expert_budget.committed(cuda_expert_budget({}).initial_free));
+                codebooks.device = expert_peaks(graphs, {codebooks.bytes, 0}).maximum() <= expert_budget.limit;
+            }
+            // Allocation can still fall back to mapped codebooks if available memory has changed.
+            if (codebooks.device && !drafter->place_dflash_codebooks_on_device(devices))
+                std::fputs("DFlash device allocation failed, using mapped codebooks.\n", stderr);
+        }
         model.wait_host_ple();
 #endif
     }
@@ -498,8 +526,11 @@ struct Session::State {
                      experts->resident_slots() < model.dimensions.experts &&
                      (model.architecture.graph == BlockGraph::Hybrid || q4_proposal);
 #endif
-        const bool joined_round = devices.gpu && draft && !(drafter && drafter->architecture.dflash2()) && width > 0 && width < 8 &&
-                                  ((!split_active && resident_round(model)) || joined_mtp) &&
+        const bool joined_dflash2 = drafter && drafter->architecture.dflash2() && split_active &&
+                                   q4_graph && o.draft_min_p == 0;
+        const bool joined_round = devices.gpu && draft && width > 0 && width < 8 &&
+                                  ((!split_active && resident_round(model) && !(drafter && drafter->architecture.dflash2())) ||
+                                   joined_mtp || joined_dflash2) &&
                                   !cb.keep && !cb.place && !target->memory.host_buffer &&
                                   !draft->memory.host_buffer;
         const bool split_proposal = joined_mtp && joined_round && q4_proposal && (!q4_graph || (kv_ssd && o.cpu_kv));
@@ -518,7 +549,7 @@ struct Session::State {
         if (!split_active || (expert_budget.limit > 0 && expert_budget.limit < (size_t{7} << 30))) return 512;
 #elif defined(SLAVE_HAS_CUDA)
         if (split_active && q4_graph && draft) {
-            if (grow_q4_context) return 512;
+            if (grow_q4_context || (compact_q4 && drafter && drafter->architecture.dflash2())) return 512;
             if (kv_ssd && query_free) {
                 size_t available = 0, total = 0;
                 ggml_backend_dev_memory(ggml_backend_get_device(devices.fast()), &available, &total);
@@ -533,7 +564,7 @@ struct Session::State {
         return new_rows >= kDualPrefillThreshold && (grow_q4_context || kv_ssd) && mtp && model.mtp_cache;
     }
 #endif
-    ExpertWorkspace measure_expert_graphs(Experts &ex, std::map<std::pair<Pass, int>, size_t> &draft_sizes) {
+    ExpertWorkspace measure_expert_graphs(Experts *ex, std::map<std::pair<Pass, int>, size_t> &draft_sizes) {
         const int rows = std::min(o.prefill_rows, o.context);
         auto draft_bytes = [&](Pass p, int n) {
             const auto key = std::pair{p, n};
@@ -542,17 +573,17 @@ struct Session::State {
         };
         ExpertWorkspace bytes;
         bytes.weights = model.allocated_device_bytes() + (drafter ? drafter->allocated_device_bytes() : 0);
-        const auto modes = round_modes(&ex);
+        const auto modes = round_modes(ex);
         constexpr int kMtpSeedSliceRows = 256;
         auto prefill_graph = [&](int n) {
-            const size_t target_bytes = target->measure_graph(Pass::Prefill, n, &ex);
+            const size_t target_bytes = target->measure_graph(Pass::Prefill, n, ex);
             if (!draft) return target_bytes;
             const auto seed = mtp ? Pass::MtpSeed : Pass::Inject;
             const auto seed_bytes = draft_bytes(seed, mtp ? std::min(n, kMtpSeedSliceRows) : n);
-            const int serial = serial_prefill_rows(true, modes.q4_graph, false);
+            const int serial = serial_prefill_rows(ex != nullptr, modes.q4_graph, false);
             if (serial && n >= serial) {
                 // A short final chunk can retain both arenas even when full chunks release each in turn.
-                auto tail = target->measure_graph(Pass::Prefill, serial - 1, &ex) + draft_bytes(seed, serial - 1);
+                auto tail = target->measure_graph(Pass::Prefill, serial - 1, ex) + draft_bytes(seed, serial - 1);
                 return std::max({target_bytes, seed_bytes, tail});
             }
             return add_bytes(target_bytes, seed_bytes);
@@ -563,11 +594,11 @@ struct Session::State {
         size_t cached_seed = 0;
         for (int n = 1; n <= verify_rows; ++n) {
             if (modes.split_proposal && n > 1) {
-                bytes.decode += target->measure_graph(Pass::MtpPropose, n, &ex, draft.get());
-                bytes.decode += target->measure_graph(Pass::VerifyKnown, n, &ex, draft.get());
+                bytes.decode += target->measure_graph(Pass::MtpPropose, n, ex, draft.get());
+                bytes.decode += target->measure_graph(Pass::VerifyKnown, n, ex, draft.get());
             } else {
                 auto *joined = modes.joined_round && n > 1 ? draft.get() : nullptr;
-                bytes.decode += target->measure_graph(Pass::Verify, n, &ex, joined);
+                bytes.decode += target->measure_graph(Pass::Verify, n, ex, joined);
             }
             if (draft) cached_seed += draft_bytes(mtp ? Pass::MtpSeed : Pass::Inject, n);
         }
@@ -694,8 +725,6 @@ struct Session::State {
         deferred_rows = 0;
         started = false;
         faulted = false;
-        budget = {};
-        budget_window = 0;
         last_parsed = {};
     }
     void reset_for_trial(int prefetch, int cpu_cap) {
@@ -720,8 +749,6 @@ struct Session::State {
         deferred_rows = 0;
         started = false;
         faulted = false;
-        budget = {};
-        budget_window = 0;
     }
     slave_result append(const std::string &text, int limit, std::string_view tools_override = {},
                         std::string_view effort_override = {}, std::string_view role = "user");
@@ -758,9 +785,6 @@ slave_result Session::State::append(const std::string &text, int limit, std::str
     if (text.empty() || limit < 1 || limit > o.context)
         throw std::invalid_argument("Invalid prompt or generation limit");
     const auto [q4_graph, q4_proposal, joined_mtp, joined_round, split_proposal] = round_modes(split.get());
-    const bool choose_depth = auto_mtp && joined_round;
-    int mtp_depth = choose_depth ? 2 : width;
-    double hits = 3, trials = 4;
     ReasoningEffort eff = effort_override.empty() ? default_effort : parse_reasoning_effort(effort_override);
     native::ToolRegistry override_tools;
     const native::ToolRegistry *active_tools = &default_tools;
@@ -793,6 +817,18 @@ slave_result Session::State::append(const std::string &text, int limit, std::str
     if (grow_q4_context)
         reserve_q4_context(std::min(o.context, int(history.size() + tokens.size()) + limit + width),
                            int(history.size() + tokens.size()) - position);
+    else if (split && trim_experts_above) {
+        const int rows = std::min(o.prefill_rows, int(history.size() + tokens.size()) - position);
+        if (rows > expert_workspace_rows) {
+            // A prior append may have released its large prefill workspace.
+            // Retire captured pointers before restoring it for the new input.
+            ggml_backend_synchronize(devices.fast());
+            target->release_plans();
+            if (draft) draft->release_plans();
+            split->reserve_rows(rows);
+            expert_workspace_rows = rows;
+        }
+    }
     started = true;
     history.insert(history.end(), tokens.begin(), tokens.end());
     const int prompt = int(history.size());
@@ -891,7 +927,7 @@ slave_result Session::State::append(const std::string &text, int limit, std::str
             && int(chunk.size()) < 1024
 #endif
         )
-            target->start_recording(prompt, std::min(mtp_depth + 1, o.context - prompt), *draft);
+            target->start_recording(prompt, std::min(width + 1, o.context - prompt), *draft);
         const bool discard_stage = serial_prefill && int(chunk.size()) >= serial_prefill;
         if (position > 0 && int(chunk.size()) < o.prefill_rows) {
             target->recycle_prefill_plans();
@@ -913,6 +949,22 @@ slave_result Session::State::append(const std::string &text, int limit, std::str
     }
 #if defined(SLAVE_HAS_CUDA) || defined(SLAVE_HAS_METAL)
     dual_guard.finish();
+#endif
+#ifdef SLAVE_HAS_CUDA
+    if (devices.gpu && draft && drafter && drafter->architecture.dflash2() &&
+        o.prepare_decode && limit > 1 && !kv_ssd) {
+        if (split && trim_experts_above && expert_workspace_rows > trim_experts_above) {
+            ggml_backend_synchronize(devices.fast());
+            target->release_plans();
+            draft->release_plans();
+            expert_workspace_rows = std::max(width + 1, std::min(128, trim_experts_above));
+            split->reserve_rows(expert_workspace_rows, true);
+        }
+        const int end = std::min(o.context, prompt + limit);
+        target->set_decode_window_hint(end);
+        draft->set_decode_window_hint(end);
+        // Plans are built and cached by Runner::run only when their shape is used.
+    }
 #endif
     std::string raw_emitted;
     bool stopped_at_eos = false;
@@ -979,13 +1031,16 @@ slave_result Session::State::append(const std::string &text, int limit, std::str
 #endif
     }
     int rounds = 0, proposed = 0, accepted = 0, rollbacks = 0;
+    const bool dflash_suffix = draft && !mtp && drafter && drafter->architecture.dflash2() &&
+                               !cb.keep;
     std::vector<float> confidence;
-    // Draft confidence truncation is intentionally disabled (tau = 0).
-    const bool score = false;
-    const bool adapt = score && !cb.place;
-    const bool fixed = split && score && model.architecture.accepts_feature_draft();
-    constexpr float min_confidence = 0.15f;
+    const bool score = draft && !mtp && o.draft_min_p > 0;
+    const bool fixed = split && score && model.architecture.accepts_feature_draft() &&
+                       !(drafter && drafter->architecture.dflash2());
+    const float min_confidence = o.draft_min_p;
+    SuffixPolicy suffix_policy;
     while (active && int(history.size()) < prompt + limit) {
+
         const auto round_start = Clock::now();
         inject_committed();
         if (split)
@@ -994,12 +1049,14 @@ slave_result Session::State::append(const std::string &text, int limit, std::str
         // The final output position never needs a draft or another expert row.
         const int remaining = prompt + limit - int(history.size()) - 1;
         const int ceiling = std::min(width, o.context - position - 1);
-        auto continuation = choose_depth && remaining > 0 ? lookup(history, ceiling, 6) : std::vector<int>{};
+        auto continuation = (dflash_suffix && suffix_policy.use(rounds)) && remaining > 0 ? consensus_suffix(history, ceiling) : std::vector<int>{};
         const bool reuse = !continuation.empty() && int(continuation.size()) == ceiling;
-        const int depth = reuse ? ceiling : mtp_depth;
+        const int depth = reuse ? ceiling : width;
         const int k = std::min(depth, remaining);
         const int draft_width = joined_round ? std::min(depth, ceiling) : k;
         const int anchor = history.back();
+        if (draft && !mtp && drafter && drafter->architecture.dflash2())
+            target->advise_ple(position, std::span<const int>(&anchor, 1));
         bool injected = false;
         bool seeded_mtp = false;
         std::vector<int> block{anchor}, picks;
@@ -1081,17 +1138,10 @@ slave_result Session::State::append(const std::string &text, int limit, std::str
                 throw std::runtime_error("Draft policy returned an invalid prefix");
             block.resize(kept + 1);
         } else if (!confidence.empty()) {
-            size_t end = 1;
-            while (end < block.size() && confidence[end - 1] >= min_confidence)
-                ++end;
-            if (adapt) {
-                const int window = kv_window(o.context, position + k + 1);
-                if (window != budget_window) {
-                    budget = {};
-                    budget_window = window;
-                }
-                end = 1 + budget.choose(confidence, end - 1);
-            }
+            if (confidence.size() < block.size() - 1)
+                throw std::runtime_error("Incomplete draft confidence vector");
+            size_t end = 1 + draft_prefix(std::span<const float>(confidence).first(block.size() - 1),
+                                         min_confidence);
             block.resize(end);
         }
         if (!live) live = int(block.size());
@@ -1131,17 +1181,7 @@ slave_result Session::State::append(const std::string &text, int limit, std::str
         rollback = physical - keep;
         const double round_us = std::chrono::duration<double, std::micro>(verify_end - round_start).count();
         autotune.finish_round(rounds - 1, physical, keep, round_us);
-        if (choose_depth && !reuse && active && live > 1) {
-            // A rejection tests one prediction. Its unvisited suffix supplies
-            // no evidence about the next draft. Hysteresis keeps both graphs hot.
-            hits = 0.85 * hits + keep - 1;
-            trials = 0.85 * trials + std::min(live - 1, keep);
-            if (hits > 0.78 * trials) mtp_depth = width;
-            else if (hits < 0.67 * trials) mtp_depth = 2;
-        }
-        if (adapt && !confidence.empty())
-            budget.observe(confidence, live - 1, keep - 1,
-                           std::chrono::duration<double, std::milli>(verify_end - round_start).count());
+        if (dflash_suffix) suffix_policy.observe(reuse, keep, round_us, rounds - 1);
         position += keep;
         if (seeded_mtp) target->commit_mtp(*draft, keep);
         deferred_rows = draft && !injected && !seeded_mtp ? keep : 0;

@@ -1,5 +1,9 @@
 #include "graph.hpp"
 #include "dflash_ops.hpp"
+#ifdef SLAVE_HAS_CUDA
+#include "backend/cuda/linear/dense.hpp"
+#include "backend/cuda/round.hpp"
+#endif
 #include <algorithm>
 #include <cmath>
 
@@ -41,11 +45,28 @@ void Plan::dflash2() {
     x = norm(x, model.get("output_norm.weight"));
     x = ggml_view_2d(c, x, s.hidden, n - 1, x->nb[1], x->nb[1]);
     auto *head = target.output_weight();
-    auto *logits = mm(head, x);
+    Tensor *logits = nullptr;
+    Tensor *candidate_ids = nullptr;
+    int candidate_count = model.number("dflash2.vocab_size");
+#ifdef SLAVE_HAS_CUDA
+    if (auto *tiles = source ? source->proposal_tiles : nullptr) {
+        // Use the target's latest MTP vocabulary tiles, refreshed after prefill
+        // and verification. Expand on device on every replay, never on the host.
+        candidate_ids = vocabulary_tile_ids(c, tiles, target.mtp_tile_width);
+        candidate_count = int(candidate_ids->ne[0]);
+        auto *packed = round_quantize(c, x);
+        logits = dense_indexed_vocabulary(c, head, packed, candidate_ids, target.mtp_tile_width);
+        ggml_backend_sched_set_tensor_backend(sched, candidate_ids, devices.fast());
+        ggml_backend_sched_set_tensor_backend(sched, packed, devices.fast());
+        ggml_backend_sched_set_tensor_backend(sched, logits, devices.fast());
+    } else
+#endif
+        logits = mm(head, x);
     auto *hidden = mm(model.get("selector.weight"), x);
-    auto *partial = dflash_candidates(c, logits, model.number("dflash2.vocab_size"));
+    auto *partial = dflash_candidates(c, logits, candidate_count, 64, candidate_ids);
     dflash_select(c, partial, hidden, model.get("selector.predecessor"), model.get("selector.successor"),
-        ids, model.number("dflash2.vocab_size"), model.real("dflash2.logit_softcap", 0), picks, confidence);
+        ids, model.number("dflash2.vocab_size"), model.real("dflash2.logit_softcap", 0), picks, confidence,
+        model.mapped_dflash_codebooks.get());
     ggml_set_output(picks);
     expand(picks);
     if (pass == Pass::ProposeScored) { ggml_set_output(confidence); expand(confidence); }

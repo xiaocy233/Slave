@@ -8,6 +8,11 @@ function(slave_graph_replace before after)
     set(code "${result}" PARENT_SCOPE)
 endfunction()
 
+slave_graph_replace([=[static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {]=]
+[=[static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
+    for (int i = 0; i < cgraph->n_nodes; ++i)
+        if (!slave_cuda_capture_supported(cgraph->nodes[i])) return false;]=])
+
 slave_graph_replace("static void ggml_cuda_graph_evaluate_and_capture(" [=[static thread_local bool slave_record_only = false;
 extern "C" { GGML_BACKEND_API void slave_cuda_record_only(bool active); }
 extern "C" void slave_cuda_record_only(bool active) { slave_record_only = active; }

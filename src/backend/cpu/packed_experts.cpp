@@ -56,14 +56,14 @@ bool has_expert_vnni() {
     __cpuid(regs, 1);
     if (!(regs[2] & (1 << 29)) || !(regs[2] & (1 << 27)) || (_xgetbv(0) & 0xe6) != 0xe6) return false;
     __cpuidex(regs, 7, 0);
-    constexpr unsigned needed = (1u << 16) | (1u << 17) | (1u << 30);
+    constexpr unsigned needed = (1u << 8) | (1u << 16) | (1u << 17) | (1u << 30);
     return (unsigned(regs[1]) & needed) == needed && (regs[2] & (1 << 11));
 }
 #elif defined(__GNUC__)
-#define SLAVE_WIDE __attribute__((target("f16c,avx512f,avx512bw,avx512dq,avx512vnni")))
+#define SLAVE_WIDE __attribute__((target("f16c,bmi2,avx512f,avx512bw,avx512dq,avx512vnni")))
 bool has_expert_vnni() {
     return __builtin_cpu_supports("f16c") && __builtin_cpu_supports("avx512bw") && __builtin_cpu_supports("avx512dq") &&
-           __builtin_cpu_supports("avx512vnni");
+           __builtin_cpu_supports("avx512vnni") && __builtin_cpu_supports("bmi2");
 }
 #endif
 #ifdef SLAVE_WIDE
@@ -328,6 +328,8 @@ RawExpertOps raw_expert_ops(ggml_type gate, ggml_type up, ggml_type down, int wi
             ops.gate = raw_gate_up_rows;
             ops.pair = raw_gate_two_rows;
         }
+        if (gate == GGML_TYPE_IQ4_XS && up == GGML_TYPE_IQ4_XS)
+            ops.gate = raw_iq4_gate_one;
         if (down == GGML_TYPE_IQ4_XS) ops.down = raw_down_rows;
     }
 #endif

@@ -19,6 +19,8 @@ python3 tools/convert_dflash2.py /path/to/DFlash2 /path/to/dflash2-q8_0.gguf \
 
 模型分片时，`--model` 指向第一片。DFlash2 最多提出 7 个候选，加上 anchor 对应训练 block size 8；可用 `--draft-tokens 1` 到 `7` 调整。转换器拒绝覆盖已有输出，采用 128 字节对齐，并在发布 GGUF 前检查各 tensor 的范围与对齐。引擎校验转换版本、目标架构、词表、特征和草稿结构。
 
+`--draft-min-p` 使用累计置信度截断，默认 0（不截断）。草稿数量与阈值由 CLI 指定，不自动调节。其他性能选择见[自动性能策略](automatic-performance-policy.md)，不再通过性能环境变量控制。
+
 ## 实现
 
 - 捕获目标层 19/23/27/31/35 的下一层 HC attention mix，作为草稿条件特征。
@@ -27,9 +29,4 @@ python3 tools/convert_dflash2.py /path/to/DFlash2 /path/to/dflash2-q8_0.gguf \
 - GPU 完成分片 top-16 和前驱/后继 codebook 条件重排，每轮回传候选 token ID。
 - 仅注入目标验证后接受的前缀，复用 GDN 紧凑回滚记录。
 - Metal 草稿管线按需编译，特征拼接和大批量上下文投影复用 GPU 融合路径。
-
-当前实现为单链 greedy 投机验证，没有移植 Splash 的自适应多分支树策略。激活精度也与 Splash 的 BF16 路径不同，因此不保证草稿 token、接受率或速度相同。
-
-## 验证边界
-
-2026-12-10：本地 Release 构建和选定 Metal 管线编译通过；Q8_0 草稿转换、short 生成、4k 输入的取消/续写及 reset 状态检查通过。短生成确认为 `dflash2`，包含成功接受的草稿 token。尚未做完整性能对比，不能据此宣称超过 MTP 或 Splash。
+- CUDA 草稿头可复用目标模型最近一次 Prefill 或验证选出的动态词表块。用 `--mtp-vocab-tiles N` 设置块数，传入 0 可使用完整词表。目标模型始终使用完整词表做贪心验证。

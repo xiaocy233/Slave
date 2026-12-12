@@ -27,6 +27,7 @@ target_sources(slave_inference PRIVATE
     src/offload/experts.cu
     src/offload/kv_ssd_cuda.cu
     src/backend/cpu/packed_experts.cpp
+    src/backend/cuda/kernel_selection.cpp
     src/backend/cuda/linear/dense.cu
     src/backend/cuda/gdn_conv.cu
     src/backend/cuda/gdn_prefill.cu
@@ -36,7 +37,9 @@ target_sources(slave_inference PRIVATE
     src/backend/cuda/moe/iq_moe.cu
     src/backend/cuda/moe/gpu_moe.cpp
     src/backend/cuda/draft_top.cu
+    src/backend/cuda/dflash.cu
     src/backend/cuda/round.cu)
+set_property(SOURCE src/backend/cuda/dflash.cu APPEND PROPERTY COMPILE_OPTIONS --fmad=false)
 set_property(SOURCE
     src/backend/cuda/gdn_conv.cu
     src/backend/cuda/gdn_prefill_kernel.cu
