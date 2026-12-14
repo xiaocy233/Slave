@@ -21,11 +21,14 @@ ggml_tensor *ple_convolution(ggml_context *, ggml_tensor *history, ggml_tensor *
                              ggml_tensor *gated, ggml_tensor *residual);
 ggml_tensor *ple_state_convolution(ggml_context *, ggml_tensor *normed, ggml_tensor *state,
                                    ggml_tensor *back, ggml_tensor *taps, ggml_tensor *gated,
-                                   ggml_tensor *residual, int ngram, int slots);
+                                   ggml_tensor *residual, int ngram, int slots, ggml_tensor *tree = nullptr);
 ggml_tensor *hc_norm_q8(ggml_context *, ggml_tensor *x, ggml_tensor *scale, float eps,
                         ggml_tensor *&normalized, ggml_tensor *&packed, ggml_tensor **combined = nullptr);
 ggml_tensor *hc_activate(ggml_context *, ggml_tensor *projection, int branches,
                          ggml_tensor *&low, ggml_tensor *&injection, ggml_tensor **packed = nullptr);
+ggml_tensor *cuda_qsa_cache_q8(ggml_context *, ggml_tensor *k, ggml_tensor *v, ggml_tensor *positions,
+                                ggml_tensor *qk, ggml_tensor *qv, ggml_tensor *scales, int window);
+ggml_tensor *qsa_relu_sum(ggml_context *, ggml_tensor *raw, int heads);
 ggml_tensor *qsa_block_mask(ggml_context *, ggml_tensor *scores, ggml_tensor *positions,
                             int window, int pool, int top, ggml_tensor *dep = nullptr);
 ggml_tensor *round_add_norm(ggml_context *, ggml_tensor *residual, ggml_tensor *branch, ggml_tensor *scale,

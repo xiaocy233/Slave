@@ -258,7 +258,7 @@ void launch(ggml_tensor *out, cudaStream_t stream, void *context) {
         const int pred_count = 1 + (rows - 1) * top;
         selector_pairs<<<pred_count, 256, 0, stream>>>(unary, choices,
             static_cast<const float *>(b->data), pred, succ, anchor, vocab, cap, pairs);
-        selector_walk<<<1, 32, 0, stream>>>(result, pairs, choices, anchor, rows, vocab);
+        if (!out->op_params[14]) selector_walk<<<1, 32, 0, stream>>>(result, pairs, choices, anchor, rows, vocab);
         break;
     }
     default: GGML_ABORT("Unknown DFlash CUDA operation");

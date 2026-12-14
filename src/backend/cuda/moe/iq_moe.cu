@@ -182,7 +182,6 @@ slave::native::KernelChoice calibrate_gate(IqGateFormat format, int rows, bool a
         if (!probe.initialize(bytes)) return {};
         auto *q = probe.allocate<block_q8_1>(qblocks), *out = probe.allocate<block_q8_1>(outblocks);
         auto *slots = probe.allocate<int>(rows * 8);
-        probe_check(cudaStreamSynchronize(probe.stream));
         auto launch = [&](int tile) {
             for (int first = 0; first < rows; first += tile)
                 probe_check(run_cached_gate(format, gate, up, q + first * 64, slots + first * 8,
@@ -195,7 +194,7 @@ slave::native::KernelChoice calibrate_gate(IqGateFormat format, int rows, bool a
         bool repeatable = false, no_regression = true;
         for (bool shared : {true, false}) {
             initialize_gate_inputs<<<(qblocks + 255) / 256, 256, 0, probe.stream>>>(q, slots, rows, shared, resident);
-            probe_check(cudaStreamSynchronize(probe.stream));
+            probe_check(cudaPeekAtLastError());
             auto sample = probe.compare(reference, candidate);
             if (!sample.measured) return {};
             result.reference_us += sample.reference_us / 2;

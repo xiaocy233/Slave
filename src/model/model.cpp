@@ -1008,7 +1008,7 @@ void Weights::place_tensors(Devices &dev, int gpu_layers, bool cpu_experts, bool
     if (!parts.empty() && size_t(number("split.tensors.count")) != by_name.size() + skipped_tensors)
         throw std::runtime_error("Incomplete sharded GGUF");
     if (skipped_tensors)
-        std::fprintf(stderr, "Skipped embedded MTP: tensors=%zu bytes=%zu (external draft)\n",
+        std::fprintf(stderr, "Skipped embedded MTP: tensors=%zu bytes=%zu\n",
                      skipped_tensors, skipped_mtp_bytes);
     resident_backbone = dev.gpu && !cpu_experts && !draft && gpu_layers >= layers;
 #ifdef __APPLE__

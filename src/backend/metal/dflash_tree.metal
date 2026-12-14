@@ -598,7 +598,7 @@ kernel void draft_select_tree(
   threadgroup TreeRows rows;
 
   const ulong origin = ulong(lane) * Positions * Candidates;
-  if (thread_index < Positions * Candidates) {
+  if (thread_index < params.depth[lane] * Candidates) {
     const uint position = thread_index / Candidates;
     const uint predecessor = thread_index % Candidates;
     lattice.ids[position][predecessor] = candidates[origin + thread_index];
@@ -775,133 +775,6 @@ kernel void draft_select_tree(
       next[at * Candidates + i] = rows.next[thread_index][i];
   }
 }
-
-// One threadgroup lays out a decode cycle's rows (VerifyRowsParams) from the
-// trees the selector grew, lane l's sizes[l] rows from row l *
-// SPLASH_TARGET_VERIFY_ROWS of tree_tokens, trees and scores: each lane's
-// rows, and its rows' tokens, tree rows and sources (the row of its lane's
-// tree each is), packed in lane order, and after them the rows of no lane,
-// each lane 0's anchor and no source (SPLASH_NO_TOKEN). A lane's rows are
-// numbered in preorder, the earlier-taken (likelier) child first, so that
-// the likeliest path of its tree lies on its first rows. Every candidate row
-// ranks itself among the others in a thread of its own, the cap and floor
-// walk the ranks in one thread, and each lane lays out its rows in one; one
-// thread did all of it, 10 us at one lane and 60 at four on an M5 Pro.
-kernel void draft_verify_rows(device const uint *tree_tokens [[buffer(0)]],
-                              device const SplashTreeRow *trees [[buffer(1)]],
-                              device const float2 *scores [[buffer(2)]],
-                              device const uint *sizes [[buffer(3)]],
-                              device uint *tokens [[buffer(4)]],
-                              device SplashTreeRow *tree [[buffer(5)]],
-                              device SplashLaneRows *lane_rows [[buffer(6)]],
-                              device uint *sources [[buffer(7)]],
-                              constant VerifyRowsParams &params [[buffer(8)]],
-                              uint index [[thread_position_in_threadgroup]]) {
-  constexpr uint Lanes = SPLASH_MAXIMUM_BATCH_WIDTH;
-  constexpr uint Rows = SPLASH_TARGET_VERIFY_ROWS;
-  constexpr uint Candidates = Lanes * (Rows - 1);
-  static_assert(Candidates <= SPLASH_VERIFY_ROWS_THREADS && Lanes * Rows <= SPLASH_VERIFY_ROWS_THREADS,
-                "a thread a candidate row and a step row");
-  threadgroup uint first_candidate[Lanes + 1];
-  threadgroup float estimate_of[Candidates];
-  threadgroup float ranked[Candidates];
-  threadgroup uint owner_of[Candidates];
-  threadgroup uint rows[Lanes], first_row[Lanes + 1];
-  // Every lane's rows past its anchor, lane by lane in tree order.
-  if (index == 0) {
-    first_candidate[0] = 0;
-    for (uint lane = 0; lane < params.lanes; ++lane)
-      first_candidate[lane + 1] = first_candidate[lane] + sizes[lane] - 1;
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  const uint count = first_candidate[params.lanes];
-  uint own_lane = 0;
-  if (index < count) {
-    while (index >= first_candidate[own_lane + 1])
-      ++own_lane;
-    estimate_of[index] = scores[own_lane * Rows + 1 + index - first_candidate[own_lane]].y;
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  // Their order by estimate, an earlier one first among equal ones.
-  if (index < count) {
-    const float estimate = estimate_of[index];
-    uint rank = 0;
-    for (uint other = 0; other < count; ++other)
-      rank += estimate_of[other] > estimate || (estimate_of[other] == estimate && other < index);
-    ranked[rank] = estimate;
-    owner_of[rank] = own_lane;
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  // The best of them that the cycle's rows and the lanes' cap hold, none
-  // below the floor: they fall, so the first below it ends them.
-  if (index == 0) {
-    for (uint lane = 0; lane < params.lanes; ++lane)
-      rows[lane] = 1;
-    uint taken = params.lanes;
-    for (uint i = 0; i < count && taken < params.rows; ++i) {
-      if (ranked[i] < params.floor)
-        break;
-      if (rows[owner_of[i]] == params.lane_cap)
-        continue;
-      ++rows[owner_of[i]];
-      ++taken;
-    }
-    first_row[0] = 0;
-    for (uint lane = 0; lane < params.lanes; ++lane)
-      first_row[lane + 1] = first_row[lane] + rows[lane];
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  // Preorder: a row's children follow it, each with its subtree, in the
-  // order the tree took them. A thread a lane's row finds its place: the rows
-  // before it are its ancestors and, below its deepest common ancestor with
-  // another, the other's branch where that one's child of the ancestor was
-  // taken first. A row's ancestors' mask holds it and every row on its path,
-  // each taken after its parent, so the deepest common ancestor is the masks'
-  // highest common row and a branch's child of it the branch's lowest row
-  // past it.
-  threadgroup uint placed[Lanes][Rows];
-  const uint lane = index / Rows, row = index % Rows;
-  const bool laid = lane < params.lanes && row < rows[lane];
-  device const SplashTreeRow *lane_tree = trees + lane * Rows;
-  const uint path = laid ? lane_tree[row].ancestors : 0u;
-  if (laid) {
-    uint place = 0;
-    for (uint other = 0; other < rows[lane]; ++other) {
-      const uint other_path = lane_tree[other].ancestors;
-      if (other == row || other_path & (1u << row))
-        continue;
-      if (path & (1u << other)) {
-        ++place;
-        continue;
-      }
-      const uint common = 31u - clz(path & other_path);
-      const uint below = ~((2u << common) - 1u);
-      place += ctz(other_path & below) < ctz(path & below);
-    }
-    placed[lane][row] = place;
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (laid) {
-    const uint first = first_row[lane], at = placed[lane][row];
-    uint ancestors = 0;
-    for (uint bits = path; bits; bits &= bits - 1)
-      ancestors |= 1u << placed[lane][ctz(bits)];
-    const uint up = row ? placed[lane][lane_tree[row].parent] : uint(SPLASH_TREE_ROOT);
-    tokens[first + at] = tree_tokens[lane * Rows + row];
-    tree[first + at] = {ancestors, ushort(up), ushort(popcount(path) - 1)};
-    sources[first + at] = row;
-    if (!row)
-      lane_rows[lane] = {first, rows[lane]};
-  }
-  // The rows of no lane (VerifyRowsParams), which the embedding gathers by
-  // their token, on no path and of no parent: none of an earlier cycle's.
-  if (index >= first_row[params.lanes] && index < params.rows) {
-    tokens[index] = tree_tokens[0];
-    tree[index] = {0u, ushort(SPLASH_TREE_ROOT), ushort(0)};
-    sources[index] = SPLASH_NO_TOKEN;
-  }
-}
-
 
 // Slave's contiguous KV stores use physical row addresses. RoPE positions
 // carry logical depth; the optional sparse mask is expressed in that depth.

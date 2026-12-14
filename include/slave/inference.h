@@ -22,11 +22,11 @@ typedef struct slave_runtime_options {
     uint32_t struct_size;
     int32_t pin_expert_layers; /* deprecated/ignored: dynamic expert caching is always enabled */
     int32_t expert_prefetch, cpu_expert_cap, expert_threads;
-    int32_t prefill_rows, mtp_vocab_tiles; /* MTP / CUDA DFlash dynamic tiles: -1 auto, 0 full vocabulary */
+    int32_t prefill_rows, mtp_vocab_tiles; /* MTP / CUDA DFlash dynamic tiles: -1 auto, 0 full vocabulary (MTP only) */
     uint8_t thinking;
     const char *kv_ssd_dir; /* optional directory for SSD-backed QSA KV archive */
-    int32_t kv_gpu_mb;      /* -1 automatic GPU QSA KV slot budget, 0 disables persistent slots */
-    int32_t kv_host_mb;     /* -1 automatic host QSA KV page cache budget, 0 disables host cache */
+    int32_t kv_gpu_mb;      /* GPU KV MiB: -1 auto, 0 host KV or SSD staging only */
+    int32_t kv_host_mb;     /* host KV MiB: -1 auto, 0 no host KV or SSD page cache */
     uint8_t no_online_tune; /* nonzero disables default online (p, c) search in dynamic cache mode */
     const char *tune_profile; /* optional path to hardware-aware autotune JSON profile */
     const char *reasoning_effort; /* optional: "off", "low", "medium", "high", "xhigh" */

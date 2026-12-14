@@ -4,8 +4,9 @@ Source: https://github.com/incoai/splash
 Local source commit: `fff7d4e0e6ad34ffb47ed743f824c5727e7915dd`
 License: Apache-2.0 (LICENSE).
 
-The copied host policy and ABI files retain upstream algorithms; local include paths are flattened.
-`src/backend/metal/dflash_tree.metal` copies the selector and tree layout kernels from `runtime/metal/kernels/decode/sampling.metal`. Changes: draft logits omit the anchor row; selector hidden is FP32, matching Slave; identifiers retain upstream names. Target tree state handling is implemented separately for Slave layouts.
+Source hashes below identify the original inputs. Local changes preserve candidate calibration and remove the independent row budget and timing policy.
+`src/graph/cuda_tree.hpp` adapts the greedy, single-lane tree selection from the Metal port to host C++. CUDA computes candidate IDs and edge logits and commits the selected path in Slave's device state layout.
+`src/backend/metal/dflash_tree.metal` adapts the selector kernels from `runtime/metal/kernels/decode/sampling.metal`. Changes: draft logits omit the anchor row; selector hidden is FP32, matching Slave; dispatch follows the requested proposal count. Both backends lay out the entire selected tree in preorder on the host. Target tree state handling is implemented separately for Slave layouts.
 
 - `runtime/metal/abi/ExecutionGeometry.h` SHA256 `ed99fe61bce8ac34252cad1abe999027a19ae6d0d0782691501570df4654b77c`
 - `runtime/metal/abi/VerifyTree.h` SHA256 `80227c4940b120ceba5dc6424ee9132b88f52b8b0074409a3c8efb77947c1011`
@@ -15,8 +16,6 @@ The copied host policy and ABI files retain upstream algorithms; local include p
 - `runtime/model/VerifyBudget.cpp` SHA256 `6b38d4408c6ded64327d1a94b4e6468bb023be4dfeab5942e63b84dc2a695404`
 - `runtime/model/LookupProposals.hpp` SHA256 `a0364dadc90ef2ef7025d2370c6e9e1a2298662c7cd21c730468308cd6275e00`
 - `runtime/model/LookupProposals.cpp` SHA256 `1c2e53def9d301745d3594e624f188a9159793a0d5a61369695c14da87af081b`
-- `runtime/model/StepCosts.hpp` SHA256 `253e3560e2d840b2de57c9425a24f1cfe51009e059cb3857a0c0ca44afe4e2e8`
-- `runtime/model/StepCosts.cpp` SHA256 `278f13aa314841e1ebd7c61be2ac9c434c1e13d6ac1229f0689e7aa5af0a24ed`
 - `runtime/metal/kernels/decode/sampling.metal` SHA256 `4b227af8dd57e67ac741f31b02668aee75d45f6ca39c53f5ce30d28b2390821a`
 
 ## Additional DFlash execution adaptations (2026-12-10)
@@ -53,5 +52,3 @@ The QuantFormat/QuantTables/format-decoder headers below are copied under Apache
 SlotRecycler is copied without algorithm changes. Slave keeps its existing physical pools and Prefill floors; the integration pins in-flight prefetch and currently routed slots. Prefetch insertions enter the scan list and do not teach ghost frequency.
 - `runtime/model/SlotRecycler.hpp` SHA256 `a78a362c61888e0b2da743fccad4f8be3e3d21a628bdcd46223217ae752d4dc2`
 - `runtime/model/SlotRecycler.cpp` SHA256 `fbdb4f1e24480d53f990b3f3de07cfd3a3b21508aa0018e0dd20b6280d907d24`
-
-CostLine integration adds `skipTiming`: a completed Slave cycle excluded from timing regression because its GGML graph was newly built still advances upstream's every-32-cycle exploration clock. Its samples, seed, fit, decay and exploration interval are unchanged.

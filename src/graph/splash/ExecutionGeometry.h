@@ -20,7 +20,7 @@
 // The rows of a lane's verify block and of its pending path that the narrow
 // GDN decode kernels hold (kernels/decode/gdn.metal, those without _r16, which
 // hold SPLASH_TARGET_VERIFY_ROWS): a draft's block, a chain or a tree. A step
-// takes them when none of its lanes may hold more rows (ops::verifyLaneCap)
+// takes them when none of its lanes may hold more rows
 // and none of its pending paths holds more (ops::GDN::addDecode).
 #define SPLASH_GDN_NARROW_ROWS 8u
 // The KV ceiling: four times the targets' native window of 262,144 tokens,

@@ -37,9 +37,11 @@ target_sources(slave_inference PRIVATE
     src/backend/cuda/moe/iq_moe.cu
     src/backend/cuda/moe/gpu_moe.cpp
     src/backend/cuda/draft_top.cu
+    src/backend/cuda/tree.cu
     src/backend/cuda/dflash.cu
+    src/backend/cuda/sampling.cu
     src/backend/cuda/round.cu)
-set_property(SOURCE src/backend/cuda/dflash.cu APPEND PROPERTY COMPILE_OPTIONS --fmad=false)
+set_property(SOURCE src/backend/cuda/dflash.cu src/backend/cuda/sampling.cu APPEND PROPERTY COMPILE_OPTIONS --fmad=false)
 set_property(SOURCE
     src/backend/cuda/gdn_conv.cu
     src/backend/cuda/gdn_prefill_kernel.cu

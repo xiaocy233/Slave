@@ -17,7 +17,7 @@ static int run(int argc, char **argv) {
             const std::string_view command(argv[1]);
             if (command == "generate" || command == "inspect")
                 return slave::gguf_command(argc, argv);
-            if (command == "autotune" || command == "tune" || command == "硬件感知调优")
+            if (command == "autotune")
                 return slave::autotune_command(argc, argv, 2);
             if (command == "version" && argc == 2) {
                 std::cout << "slave 0.1.0 native single-sequence inference\n";

@@ -1,4 +1,5 @@
 #pragma once
+#include <cstdint>
 #include <iosfwd>
 #include <memory>
 #include <optional>
@@ -12,7 +13,16 @@
 namespace slave {
 enum class DFlashStrategy { Tree, Linear, Default };
 
+struct SamplingOptions {
+    bool greedy = true;
+    double temperature = 1, top_p = 1, min_p = 0, repeat_penalty = 1;
+    int top_k = 0;
+    std::optional<uint64_t> seed;
+    bool needs_logits() const { return !greedy || repeat_penalty != 1; }
+};
+
 struct GenerationOptions {
+    SamplingOptions sampling;
     std::string model, draft, prompt, kv_ssd_dir, tune_profile;
     std::string reasoning_effort, tools_json;
     int tokens = 32, context = 512, threads = 8, width = -1, gpu_layers = -1, resident = -1;
@@ -25,8 +35,7 @@ struct GenerationOptions {
     std::optional<size_t> available_memory; // bytes available before loading model weights
     bool cpu_kv = false, chat = false, thinking = false;
     bool no_online_tune = false;
-    bool prepare_decode = true; // CUDA DFlash: lazy preparation; false keeps preparation off
-    bool memory_report = false, draft_full_vocab = false;
+    bool memory_report = false, debug = false;
     DFlashStrategy dflash_strategy = DFlashStrategy::Default;
     QsaKvFormat kv_format = QsaKvFormat::F16;
     bool threads_explicit = false;
@@ -40,10 +49,6 @@ struct AutotuneOptions {
     GenerationOptions base;
     std::string output_path = "hardware-tune.json";
     int calibration_tokens = 192;
-    int confirm_tokens = 160;
-    int max_finalists = 3;
-    int top_display = 10;
-    bool skip_trials = false;
 };
 class Session {
     struct State;

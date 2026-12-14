@@ -505,7 +505,6 @@ struct Split final : Experts {
     bool dual_chunk_active = false;
     bool dual_seed_chunk = false;
     bool dual_seeded_any = false;
-    bool dual_need_prime = false;
     bool ring_has_consumer[3]{false, false, false};
     // VRAM regions backing the ring, per matrix (gate, up, down): the dedicated ring_buf and
     // the trailing slots lent by `donors` while `borrow_active`.
@@ -1143,7 +1142,12 @@ struct Split final : Experts {
         dual_chunk_active = true;
         // Seeding copies out of a single contiguous ring and writes into cache slots: not while slots are lent.
         dual_seed_chunk = seed_decode_cache && !borrow_active;
-        dual_need_prime = !mapped_zero_ring;
+        // The first slice is independent of routing. Start it before graph
+        // setup and attention; ring_free still protects the previous chunk.
+        if (!mapped_zero_ring) {
+            const auto first = make_ring_slice(next_dynamic_layer(-1), 0);
+            for (int m = 0; m < 3; ++m) issue_ring_dma_slice(first, m);
+        }
     }
     void end_prefill() override {
         if (!ring_allocated) {
@@ -1231,7 +1235,7 @@ struct Split final : Experts {
                     inner, width, l.down.t->nb[1], l.down.t->nb[2],
                     cap_l, loc_lo, loc_hi, ring_loc_base,
                     l.dual_map.ptr, gpu_mid.ptr, dual_tiles.ptr, dual_sorted_jobs.ptr,
-                    weights_dev, top, destination);
+                    weights_dev, destination);
             };
             switch (dk) {
             case DualQuantKind::Iq3Xxs: dispatch_kind.template operator()<DualQuantKind::Iq3Xxs>(); break;
@@ -1267,19 +1271,6 @@ struct Split final : Experts {
         const int cap_l = l.dual_cap();
         const bool is_dyn = l.dynamic();
         const bool seed_now = is_dyn && dual_seed_chunk;
-
-        if (dual_need_prime) {
-            dual_need_prime = false;
-            if (!mapped_zero_ring) {
-                const int first_dyn = next_dynamic_layer(-1);
-                if (first_dyn >= 0) {
-                    const auto sl = make_ring_slice(first_dyn, 0);
-                    issue_ring_dma_slice(sl, 0);
-                    issue_ring_dma_slice(sl, 1);
-                    issue_ring_dma_slice(sl, 2);
-                }
-            }
-        }
 
         if (!ext_q8) {
             pack_rows<<<dim3((width + 127) / 128, rows), 128, 0, stream>>>(

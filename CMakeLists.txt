@@ -44,7 +44,6 @@ add_library(slave_inference STATIC
     src/graph/dflash.cpp
     src/graph/splash/VerifyBudget.cpp
     src/graph/splash/LookupProposals.cpp
-    src/graph/splash/StepCosts.cpp
     src/graph/splash/SlotRecycler.cpp
     src/model/chat_tools.cpp
     src/model/vocab.cpp)

@@ -47,6 +47,7 @@ slave::GenerationOptions options(const slave_options *p, const slave_runtime_opt
         o.draft = p->draft;
     o.context = p->context;
     o.threads = p->threads;
+    o.threads_explicit = true;
     o.width = p->draft_tokens;
     o.gpu_layers = p->gpu_layers;
     // The last byte of the v1 options ABI used to request zero resident experts.
@@ -64,6 +65,7 @@ slave::GenerationOptions options(const slave_options *p, const slave_runtime_opt
         o.prefetch = runtime->expert_prefetch;
         o.cpu_expert_cap = runtime->cpu_expert_cap;
         o.expert_threads = runtime->expert_threads;
+        o.expert_threads_explicit = true;
         o.prefill_rows = runtime->prefill_rows;
         o.mtp_vocab_tiles = runtime->mtp_vocab_tiles;
         o.thinking = runtime->thinking != 0;

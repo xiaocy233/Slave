@@ -136,7 +136,8 @@ __global__ void plan_expert_copies(CacheState cache, const int *ids, int rows, i
         }
     }
     __shared__ int selected[8 * 8];
-    if (predicted_logits) {
+    // A zero transfer budget only needs ranked IDs for route recording.
+    if (predicted_logits && (limit > 0 || !predict || (rec && s_ctrl.record_routes))) {
         const int warp = e / 32, lane = e % 32;
         if (warp < rows) {
             float values[8];
@@ -178,12 +179,8 @@ __global__ void plan_expert_copies(CacheState cache, const int *ids, int rows, i
         }
         return;
     }
-    __shared__ int misses, available;
     __shared__ unsigned eligible[32];
-    if (e == 0) {
-        misses = available = 0;
-        if (!predict) ++*cache.epoch;
-    }
+    if (e == 0 && !predict) ++*cache.epoch;
     votes[e] = 0;
     first[e] = rows * top;
     __syncthreads();
@@ -243,10 +240,11 @@ __global__ void plan_expert_copies(CacheState cache, const int *ids, int rows, i
     __syncthreads(); // Finish reading vote counts before marking CPU assignments.
     if (cpu) votes[e] = -used;
     const int cpu_count = __syncthreads_count(cpu);
-    if (miss) atomicAdd(&misses, 1);
-    if (victim) atomicAdd(&available, 1);
+    // One block plans the whole layer. Avoid a contended counter per
+    // resident victim and skip both ranking barriers for an all-hit layer.
+    const int misses = __syncthreads_count(miss);
     if (!predict && *cache.epoch > 1 && ((*cache.epoch - 1) & 7) == 0) cache.frequency[e] >>= 1;
-    __syncthreads();
+    const int available = __syncthreads_count(victim);
     const int loads = min(available, predict ? min(misses, limit) : misses);
     if (e == 0) {
         *cache.count = loads;
@@ -286,15 +284,17 @@ __global__ void plan_expert_copies(CacheState cache, const int *ids, int rows, i
         }
         if (rank < loads) (miss ? requests : victims)[rank] = e;
     }
-    __syncthreads();
-    if (e < loads) {
-        const int src = requests[e], old = victims[e], dst = cache.slots[old];
-        cache.copies[e] = {src, dst};
-        cache.slots[old] = -1;
-        cache.slots[src] = dst;
-        cache.last_use[src] = *cache.epoch;
+    if (loads) {
+        __syncthreads();
+        if (e < loads) {
+            const int src = requests[e], old = victims[e], dst = cache.slots[old];
+            cache.copies[e] = {src, dst};
+            cache.slots[old] = -1;
+            cache.slots[src] = dst;
+            cache.last_use[src] = *cache.epoch;
+        }
+        __syncthreads();
     }
-    __syncthreads();
     if (!predict && used) {
         if (cache.slots[e] >= 0) {
             cache.frequency[e] += used;

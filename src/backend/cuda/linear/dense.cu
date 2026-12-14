@@ -17,6 +17,40 @@ void check(cudaError_t status) {
         throw std::runtime_error(cudaGetErrorString(status));
 }
 
+// AF4G64: each group has eight 32-bit words of low/high nibbles,
+// followed by BF16 scale and offset. Eight lanes share one group.
+// Keep the contribution of the affine offset in the same Q8 domain.
+template<int Tokens>
+__global__ void af4_rows(const uint32_t *weights, const block_q8_1 *x, float *out,
+                         int groups, int rows, int tokens) {
+    const int row = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
+    if (row >= rows) return;
+    const int lane = threadIdx.x % 32, pair = 2 * (lane % 4);
+    const int first = blockIdx.y * Tokens;
+    float sum[Tokens]{};
+    for (int g = lane / 8; g < groups; g += 4) {
+        const auto *group = weights + (size_t(row) * groups + g) * 9;
+        const uint32_t meta = group[8], bits = group[lane % 8];
+        const float scale = __uint_as_float(meta << 16);
+        const float bias = __uint_as_float(meta & 0xffff0000u);
+        const int lo = bits & 0x0f0f0f0f, hi = (bits >> 4) & 0x0f0f0f0f;
+#pragma unroll
+        for (int t = 0; t < Tokens; ++t) {
+            if (first + t >= tokens) break;
+            const auto &a = x[((first + t) * groups + g) * 2 + (lane % 8) / 4];
+            int u = get_int_b4(a.qs, pair), v = get_int_b4(a.qs, pair + 1);
+            const int dot = __dp4a(hi, v, __dp4a(lo, u, 0));
+            const int total = __dp4a(0x01010101, v, __dp4a(0x01010101, u, 0));
+            sum[t] += __low2float(a.ds) * (scale * dot + bias * total);
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < Tokens && first + t < tokens; ++t) {
+        const float v = warp_reduce_sum<32>(sum[t]);
+        if (!lane) out[(first + t) * rows + row] = v;
+    }
+}
+
 // One warp owns an output row. Load each eight-weight group once for the
 // entire verification prefix. Warps in a block share the packed input rows.
 template<int Tokens>
@@ -52,9 +86,9 @@ __global__ void q8_small_rows(const block_q8_0 *w, const block_q8_1 *x, float *o
 
 // The HC low rank is 256. All eight Q8 blocks of one output row
 // fit in a subwarp. Consume four branches while the scores are local.
-template<int Tokens>
-__global__ void mix_hc_rows(const block_q8_0 *w, const block_q8_1 *x, const float *normalized, float *out) {
-    constexpr int hidden = 2048, blocks = 8, features = 4, branches = 4;
+template<int Tokens, bool Pack>
+__global__ void __launch_bounds__(Pack ? 1024 : 128) mix_hc_rows(const block_q8_0 *w, const block_q8_1 *x, const float *normalized, float *out) {
+    constexpr int hidden = 2048, blocks = 8, features = Pack ? 32 : 4, branches = 4;
     constexpr int words = features * blocks * sizeof(block_q8_0) / sizeof(uint4);
     __shared__ uint4 tile[branches][words];
     __shared__ float gate[Tokens][branches][features];
@@ -86,14 +120,39 @@ __global__ void mix_hc_rows(const block_q8_0 *w, const block_q8_1 *x, const floa
 #pragma unroll
         for (int j = 0; j < branches; ++j)
             sum = fmaf(normalized[(t * branches + j) * hidden + col], gate[t][j][tid % features], sum);
-        out[t * hidden + col] = .25f * sum;
+        const float value = .25f * sum;
+        out[t * hidden + col] = value;
+        if constexpr (Pack) {
+            // A full warp owns one contiguous activation block. Round exactly
+            // as in standard_quant for the shared FFN and narrow routed batches.
+            const float maximum = warp_reduce_max<32>(fabsf(value));
+            const float scale = __fdividef(maximum, 127.f);
+            const float total = warp_reduce_sum<32>(value);
+            auto *packed = reinterpret_cast<block_q8_1 *>(out + Tokens * hidden);
+            auto &dst = packed[(t * hidden + col) / 32];
+            dst.qs[col % 32] = maximum == 0.f ? 0 : int8_t(roundf(__fdividef(value, scale)));
+            if (col % 32 == 0) dst.ds = make_half2(scale, total);
+            if constexpr (Tokens > 4) {
+                // Wider routed batches use pack_rows' precise division. Reuse
+                // the warp reductions without changing either branch's rounding.
+                auto &routed = packed[(Tokens * hidden + t * hidden + col) / 32];
+                const float d = maximum / 127.f;
+                routed.qs[col % 32] = maximum == 0.f ? 0 : int8_t(roundf(value / d));
+                if (col % 32 == 0) routed.ds = make_half2(d, total);
+            }
+        }
     }
 }
 void launch_hc_mix(Tensor *out, cudaStream_t stream, void *) {
     auto run = [&]<int T>() {
-        mix_hc_rows<T><<<512, 128, 0, stream>>>(static_cast<const block_q8_0 *>(out->src[0]->data),
-            static_cast<const block_q8_1 *>(out->src[1]->data), static_cast<const float *>(out->src[2]->data),
-            static_cast<float *>(out->data));
+        auto *w = static_cast<const block_q8_0 *>(out->src[0]->data);
+        auto *x = static_cast<const block_q8_1 *>(out->src[1]->data);
+        auto *norm = static_cast<const float *>(out->src[2]->data);
+        auto *dst = static_cast<float *>(out->data);
+        if (out->ne[0] > 2048)
+            mix_hc_rows<T, true><<<64, 1024, 0, stream>>>(w, x, norm, dst);
+        else
+            mix_hc_rows<T, false><<<512, 128, 0, stream>>>(w, x, norm, dst);
     };
     switch (out->ne[1]) {
     case 1: run.template operator()<1>(); break;
@@ -262,6 +321,8 @@ void launch_standard(Tensor *out, cudaStream_t stream, void *) {
 // Score template-independent vocabulary groups using the full verifier's
 // logits. Only draft computation uses these groups, including after rollback.
 __global__ void tile_peaks(const float *logits, int vocab, int rows, float *out, int width) {
+    logits += blockIdx.y * vocab;
+    out += blockIdx.y * (vocab / width);
     const int tid = threadIdx.x, id = blockIdx.x * 128 + tid;
     float peak = -INFINITY;
     for (int t = 0; t < rows; ++t) peak = fmaxf(peak, logits[t * vocab + id]);
@@ -289,6 +350,8 @@ __global__ void compact_tile_peaks(const unsigned long long *partial, int groups
                                    float *out, int per_tile) {
     const int tile = blockIdx.x * blockDim.x + threadIdx.x;
     if (tile >= groups / per_tile) return;
+    partial += blockIdx.y * groups;
+    out += blockIdx.y * (groups / per_tile);
     unsigned long long best = 0;
     for (int row = 0; row < rows; ++row)
         for (int i = 0; i < per_tile; ++i)
@@ -334,26 +397,26 @@ Tensor *mapped_embedding_rows(ggml_context *c, MappedEmbedding &mapped, Tensor *
     return out;
 }
 
-Tensor *vocabulary_partial_peaks(ggml_context *c, Tensor *partial, int per_tile) {
-    auto *peaks = ggml_custom_4d(c, GGML_TYPE_F32, partial->ne[0] / per_tile, 1,
+Tensor *vocabulary_partial_peaks(ggml_context *c, Tensor *partial, int per_tile, bool per_row) {
+    auto *peaks = ggml_custom_4d(c, GGML_TYPE_F32, partial->ne[0] / per_tile, per_row ? partial->ne[1] : 1,
                                  1, 1, &partial, 1, require_cuda, 1, nullptr);
     slave_cuda_attach(peaks, [](Tensor *t, cudaStream_t stream, void *) {
         auto *src = t->src[0];
-        compact_tile_peaks<<<(int(t->ne[0]) + 127) / 128, 128, 0, stream>>>(
-            static_cast<const unsigned long long *>(src->data), int(src->ne[0]), int(src->ne[1]),
+        compact_tile_peaks<<<dim3((t->ne[0] + 127) / 128, t->ne[1]), 128, 0, stream>>>(
+            static_cast<const unsigned long long *>(src->data), int(src->ne[0]), int(src->ne[1] / t->ne[1]),
             static_cast<float *>(t->data), int(src->ne[0] / t->ne[0]));
         check(cudaPeekAtLastError());
     }, nullptr);
     return peaks;
 }
-Tensor *vocabulary_peaks(ggml_context *c, Tensor *logits, int width) {
+Tensor *vocabulary_peaks(ggml_context *c, Tensor *logits, int width, bool per_row) {
     Tensor *args[]{logits};
-    auto *out = ggml_custom_4d(c, GGML_TYPE_F32, logits->ne[0] / width, 1, 1, 1,
+    auto *out = ggml_custom_4d(c, GGML_TYPE_F32, logits->ne[0] / width, per_row ? logits->ne[1] : 1, 1, 1,
                                args, 1, require_cuda, 1, nullptr);
     slave_cuda_attach(out, [](Tensor *t, cudaStream_t stream, void *) {
         auto *x = t->src[0];
-        tile_peaks<<<int(x->ne[0] / 128), 128, 0, stream>>>(
-            static_cast<const float *>(x->data), int(x->ne[0]), int(x->ne[1]), static_cast<float *>(t->data),
+        tile_peaks<<<dim3(x->ne[0] / 128, t->ne[1]), 128, 0, stream>>>(
+            static_cast<const float *>(x->data), int(x->ne[0]), int(x->ne[1] / t->ne[1]), static_cast<float *>(t->data),
             int(x->ne[0] / t->ne[0]));
         check(cudaPeekAtLastError());
     }, nullptr);
@@ -440,6 +503,25 @@ KernelChoice calibrate_indexed_head(Tensor *t) {
         return probe.compare(reference, candidate);
     } catch (const ProbeMemoryUnavailable &) { return {}; }
 }
+}
+Tensor *dense_af4_rows(ggml_context *c, Tensor *weight, Tensor *q8) {
+    GGML_ASSERT(weight->ne[0] % 36 == 0 && q8->ne[0] == weight->ne[0] / 36 * 2 * sizeof(block_q8_1));
+    Tensor *args[]{weight, q8};
+    auto *out = ggml_custom_4d(c, GGML_TYPE_F32, weight->ne[1], q8->ne[1], 1, 1, args, 2, require_cuda, 1, nullptr);
+    slave_cuda_attach(out, [](Tensor *t, cudaStream_t stream, void *) {
+        const int rows = int(t->ne[0]), tokens = int(t->ne[1]), groups = int(t->src[0]->ne[0] / 36);
+        auto run = [&]<int T>() {
+            af4_rows<T><<<dim3((rows+3)/4,(tokens+T-1)/T),128,0,stream>>>(
+                static_cast<const uint32_t *>(t->src[0]->data),
+                static_cast<const block_q8_1 *>(t->src[1]->data), static_cast<float *>(t->data),
+                groups, rows, tokens);
+        };
+        if (tokens == 1) run.template operator()<1>();
+        else if (tokens <= 4) run.template operator()<4>();
+        else run.template operator()<8>();
+        check(cudaPeekAtLastError());
+    }, nullptr);
+    return out;
 }
 Tensor *dense_indexed_vocabulary(ggml_context *c, Tensor *weight, Tensor *q8, Tensor *ids, int tile_width) {
     GGML_ASSERT(weight->type == GGML_TYPE_Q6_K && weight->ne[0] == 2048 && ids->ne[0] % 16 == 0);
@@ -585,11 +667,29 @@ Tensor *hc_q8_down(ggml_context *c, Tensor *weight, Tensor *q) {
     }, nullptr);
     return out;
 }
-Tensor *hc_q8_mix(ggml_context *c, Tensor *weight, Tensor *q8, Tensor *normalized) {
+Tensor *hc_q8_mix(ggml_context *c, Tensor *weight, Tensor *q8, Tensor *normalized,
+                  Tensor **packed, Tensor *&routed) {
     Tensor *inputs[]{weight, q8, normalized};
-    auto *out = ggml_custom_4d(c, GGML_TYPE_F32, 2048, q8->ne[1], 1, 1, inputs, 3, require_cuda, 1, nullptr);
+    const int64_t bytes = packed ? 64 * sizeof(block_q8_1) : 0;
+    const int copies = q8->ne[1] > 4 ? 2 : 1;
+    auto *out = ggml_custom_4d(c, GGML_TYPE_F32, 2048 + copies * bytes / sizeof(float), q8->ne[1],
+                               1, 1, inputs, 3, require_cuda, 1, nullptr);
     slave_cuda_attach(out, launch_hc_mix, nullptr);
     ggml_set_name(out, "hc_project_mix");
+    if (packed) {
+        const int64_t rows = q8->ne[1];
+        auto view = [&](int i) {
+            auto *v = ggml_view_2d(c, out, bytes / sizeof(float), rows, bytes,
+                                   rows * (2048 * sizeof(float) + i * bytes));
+            v->type = GGML_TYPE_I8;
+            v->ne[0] = bytes;
+            v->nb[0] = 1;
+            return v;
+        };
+        *packed = view(0);
+        routed = copies == 2 ? view(1) : *packed;
+        return ggml_view_2d(c, out, 2048, rows, 2048 * sizeof(float), 0);
+    }
     return out;
 }
 bool dense_q6_weight(const Tensor *w) {

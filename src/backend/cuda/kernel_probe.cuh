@@ -1,5 +1,6 @@
 #pragma once
 #include "kernel_selection.hpp"
+#include <array>
 #include <cuda_runtime.h>
 #include <stdexcept>
 #include <vector>
@@ -14,7 +15,7 @@ inline void probe_check(cudaError_t status) {
 class KernelProbe {
     std::vector<void *> buffers;
     std::vector<cudaGraphExec_t> graphs;
-    cudaEvent_t begin = nullptr, end = nullptr;
+    std::array<cudaEvent_t, 20> markers{};
   public:
     cudaStream_t stream = nullptr;
     KernelProbe() = default;
@@ -22,8 +23,7 @@ class KernelProbe {
     ~KernelProbe() {
         if (stream) cudaStreamSynchronize(stream);
         for (auto graph : graphs) cudaGraphExecDestroy(graph);
-        if (begin) cudaEventDestroy(begin);
-        if (end) cudaEventDestroy(end);
+        for (auto event : markers) if (event) cudaEventDestroy(event);
         if (stream) cudaStreamDestroy(stream);
         for (void *buffer : buffers) cudaFree(buffer);
     }
@@ -37,8 +37,7 @@ class KernelProbe {
         if (bytes > total / 1024 && (bytes > free / 4 || free - bytes < (size_t{64} << 20))) return false;
         probe_check(cudaDeviceSynchronize());
         probe_check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
-        probe_check(cudaEventCreate(&begin));
-        probe_check(cudaEventCreate(&end));
+        for (auto &event : markers) probe_check(cudaEventCreate(&event));
         return true;
     }
     template<class T> T *allocate(size_t elements) {
@@ -64,25 +63,26 @@ class KernelProbe {
         graphs.push_back(executable);
         return executable;
     }
-    double time(cudaGraphExec_t graph) {
-        probe_check(cudaEventRecord(begin, stream));
-        probe_check(cudaGraphLaunch(graph, stream));
-        probe_check(cudaEventRecord(end, stream));
-        probe_check(cudaEventSynchronize(end));
-        float ms = 0;
-        probe_check(cudaEventElapsedTime(&ms, begin, end));
-        return ms * 1000.0;
-    }
     KernelChoice compare(cudaGraphExec_t reference, cudaGraphExec_t candidate) {
         for (int i = 0; i < 2; ++i) {
             probe_check(cudaGraphLaunch(reference, stream));
             probe_check(cudaGraphLaunch(candidate, stream));
         }
-        probe_check(cudaStreamSynchronize(stream));
+        // Queue the interleaved pairs on one stream. Individual event ranges
+        // stay disjoint without a host round trip between each sample.
+        // Alternate AB and BA to balance first-launch effects.
+        auto is_candidate = [](int i) { return i % 4 == 1 || i % 4 == 2; };
+        for (int i = 0; i < 10; ++i) {
+            probe_check(cudaEventRecord(markers[i*2], stream));
+            probe_check(cudaGraphLaunch(is_candidate(i) ? candidate : reference, stream));
+            probe_check(cudaEventRecord(markers[i*2+1], stream));
+        }
+        probe_check(cudaEventSynchronize(markers.back()));
         std::array<double, 5> a{}, b{};
-        for (int i = 0; i < 5; ++i) {
-            if (i % 2) { b[i] = time(candidate); a[i] = time(reference); }
-            else { a[i] = time(reference); b[i] = time(candidate); }
+        for (int i = 0; i < 10; ++i) {
+            float ms = 0.f;
+            probe_check(cudaEventElapsedTime(&ms, markers[i*2], markers[i*2+1]));
+            (is_candidate(i) ? b : a)[i / 2] = ms * 1000.0;
         }
         return compare_kernel_samples(a, b);
     }

@@ -1,5 +1,6 @@
 #include "dispatch.hpp"
 #include "gdn_conv.hpp"
+#include "graph/splash/VerifyTree.h"
 #include <cuda_runtime.h>
 #include "ggml-cuda/common.cuh"
 #include "ggml-cuda/unary.cuh"
@@ -11,7 +12,7 @@ namespace {
 template <bool Normalize>
 __global__ void history_conv4(const float *qkv, int row_stride, const float *weights, float *bank,
                               int slot_stride, const int32_t *back, float *out, int channels, int rows,
-                              int qk_channels, float eps, float inv_head) {
+                              int qk_channels, float eps, float inv_head, const SplashTreeRow *tree) {
     __shared__ float sums[4];
     const int ch = blockIdx.x * blockDim.x + threadIdx.x;
     if (ch >= channels)
@@ -20,6 +21,11 @@ __global__ void history_conv4(const float *qkv, int row_stride, const float *wei
     float a = start[0], b = start[1], c = start[2];
     const float4 w = reinterpret_cast<const float4 *>(weights)[ch];
     for (int t = 0; t < rows; ++t) {
+        if (tree && t) {
+            // Each thread owns all branch snapshots of its channel.
+            const float *parent = bank + (rows - 1 - tree[t].parent) * slot_stride + 3 * ch;
+            a = parent[0]; b = parent[1]; c = parent[2];
+        }
         const float x = qkv[t * row_stride + ch];
         float h = 0.f;
         h += w.x * a;
@@ -60,7 +66,7 @@ void launch(ggml_tensor *out, cudaStream_t stream, void *) {
             static_cast<const float *>(weights->data), static_cast<float *>(bank->data),
             int(bank->nb[1] / sizeof(float)), static_cast<const int32_t *>(out->src[3]->data),
             static_cast<float *>(out->data), channels, int(out->ne[1]), qk_channels, eps / 128.f,
-            1.f / std::sqrt(128.f));
+            1.f / std::sqrt(128.f), out->src[4] ? static_cast<const SplashTreeRow *>(out->src[4]->data) : nullptr);
     };
     if (qk_channels)
         launch.template operator()<true>();
@@ -133,10 +139,10 @@ __global__ void restore128(const float *bank,const int *ctrl,float *out,int head
 #pragma unroll
     for(int j=0;j<4;++j) out[(head*128+col)*128+lane+32*j]=state[j];
 }
-template<bool Records>
+template<bool Records, bool Tree>
 __global__ void step128(const float *mixed, const float2 *gates, float *bank, const int *back, float *attn,
                         int channels, int groups, int heads, int rows, int slot_stride, float scale,
-                        const int *active,int record_slots) {
+                        const int *active,int record_slots,const SplashTreeRow *tree) {
     const int head = blockIdx.y, col = blockIdx.x * blockDim.y + threadIdx.y, lane = threadIdx.x;
     const int group = head % groups;
     const int bank_offset = (head * 128 + col) * 128 + lane;
@@ -148,7 +154,16 @@ __global__ void step128(const float *mixed, const float2 *gates, float *bank, co
         for (int j = 0; j < 4; ++j) state[j] = src[j*32];
     }
     const int live = active ? *active : rows;
+    // Registers hold the seven possible parent columns. The persistent
+    // state still uses the compact anchor + alternating update tapes.
+    float parent_state[7][4];
     for (int t = 0; t < live; ++t) {
+        if constexpr (Tree) if (t && tree[t].parent != t-1) {
+#pragma unroll
+            for (int i=0; i<7; ++i)
+                if (tree[t].parent == i)
+                    for (int j=0; j<4; ++j) state[j] = parent_state[i][j];
+        }
         const float *q = mixed + t * channels + group * 128 + lane;
         const float *k = q + groups * 128;
         const float v = mixed[t * channels + (2 * groups + head) * 128 + col];
@@ -168,6 +183,12 @@ __global__ void step128(const float *mixed, const float2 *gates, float *bank, co
             state[j] = gdn_update(state[j],gate.x,key[j],delta);
             partial += state[j] * query[j];
             if (!Records || t == 0) out[j * 32] = state[j];
+        }
+        if constexpr (Tree) {
+#pragma unroll
+            for (int i=0; i<7; ++i)
+                if (t == i)
+                    for (int j=0; j<4; ++j) parent_state[i][j] = state[j];
         }
         if constexpr (Records) if (t>0) {
             float *rec=bank+heads*128*128+(((1-back[1])*record_slots+t)*heads+head)*260;
@@ -196,24 +217,27 @@ void launch_step(ggml_tensor *out, cudaStream_t stream, void *) {
     prepare_decay<<<(heads * rows + 127) / 128, 128, 0, stream>>>(
         fp(alpha), fp(beta), fp(out->src[3]), fp(out->src[4]), gates, heads, rows,
         int(alpha->nb[1] / sizeof(float)), int(beta->nb[1] / sizeof(float)));
-    auto run=[&]<bool Records>() {step128<Records><<<dim3(32, heads), dim3(32, 4), 0, stream>>>(
+    auto run=[&]<bool Records, bool Tree>() {step128<Records, Tree><<<dim3(32, heads), dim3(32, 4), 0, stream>>>(
         fp(mixed), gates, static_cast<float *>(bank->data), static_cast<const int *>(out->src[6]->data), attn,
         channels, (channels / 128 - heads) / 2, heads, rows, int(bank->nb[1] / sizeof(float)),
-        1.f / std::sqrt(128.f), out->src[7] ? static_cast<const int *>(out->src[7]->data) : nullptr,out->op_params[6]);};
-    if(out->op_params[6]) run.template operator()<true>(); else run.template operator()<false>();
+        1.f / std::sqrt(128.f), !Tree && out->src[7] ? static_cast<const int *>(out->src[7]->data) : nullptr,
+        out->op_params[6], Tree ? static_cast<const SplashTreeRow *>(out->src[7]->data) : nullptr);};
+    if (out->op_params[7]) run.template operator()<true,true>();
+    else if (out->op_params[6]) run.template operator()<true,false>();
+    else run.template operator()<false,false>();
 }
 void invalid_backend(ggml_tensor *, int, int, void *) { GGML_ABORT("gdn_conv4 requires CUDA"); }
 } // namespace
 
 ggml_tensor *gdn_conv4(ggml_context *ctx, ggml_tensor *qkv, ggml_tensor *weights, ggml_tensor *bank,
-                       ggml_tensor *back, int qk_channels, float eps) {
+                       ggml_tensor *back, int qk_channels, float eps, ggml_tensor *tree) {
     GGML_ASSERT(qkv->type == GGML_TYPE_F32 && qkv->nb[0] == sizeof(float) && weights->type == GGML_TYPE_F32 &&
                 ggml_is_contiguous(weights) && weights->ne[0] == 4 && weights->ne[1] == qkv->ne[0] &&
                 bank->type == GGML_TYPE_F32 && bank->nb[0] == sizeof(float) &&
                 bank->ne[0] == 3 * qkv->ne[0] && bank->ne[1] >= qkv->ne[1] && back->type == GGML_TYPE_I32 &&
                 ggml_nelements(back) == 1);
-    ggml_tensor *inputs[]{qkv, weights, bank, back};
-    auto *out = ggml_custom_4d(ctx, GGML_TYPE_F32, qkv->ne[0], qkv->ne[1], 1, 1, inputs, 4, invalid_backend,
+    ggml_tensor *inputs[]{qkv, weights, bank, back, tree};
+    auto *out = ggml_custom_4d(ctx, GGML_TYPE_F32, qkv->ne[0], qkv->ne[1], 1, 1, inputs, tree ? 5 : 4, invalid_backend,
                                1, nullptr);
     out->op_params[6] = qk_channels;
     std::memcpy(out->op_params + 7, &eps, sizeof eps);
@@ -224,18 +248,20 @@ ggml_tensor *gdn_conv4(ggml_context *ctx, ggml_tensor *qkv, ggml_tensor *weights
 }
 ggml_tensor *gdn_step128(ggml_context *c, ggml_tensor *mixed, ggml_tensor *alpha, ggml_tensor *beta,
                          ggml_tensor *bias, ggml_tensor *decay, ggml_tensor *bank, ggml_tensor *back,
-                         ggml_tensor *active,int record_slots) {
+                         ggml_tensor *active,int record_slots, ggml_tensor *tree) {
     const int heads = int(alpha->ne[0]), rows = int(mixed->ne[1]);
     GGML_ASSERT(alpha->type == GGML_TYPE_F32 && beta->type == GGML_TYPE_F32 && bias->type == GGML_TYPE_F32 &&
                 decay->type == GGML_TYPE_F32 && ggml_is_contiguous(mixed) &&
                 ggml_are_same_shape(alpha, beta) && alpha->ne[1] == rows && ggml_nelements(bias) == heads &&
                 ggml_nelements(decay) == heads && (record_slots ? record_slots >= rows :
                     (bank->ne[0] == 128 * 128 * heads && bank->ne[1] >= rows)));
-    ggml_tensor *inputs[]{mixed, alpha, beta, bias, decay, bank, back, active};
-    auto *node = ggml_custom_4d(c, GGML_TYPE_F32, (128 + 2) * heads * rows, 1, 1, 1, inputs, active ? 8 : 7,
+    GGML_ASSERT(!tree || (!active && record_slots && rows <= 8));
+    ggml_tensor *inputs[]{mixed, alpha, beta, bias, decay, bank, back, tree ? tree : active};
+    auto *node = ggml_custom_4d(c, GGML_TYPE_F32, (128 + 2) * heads * rows, 1, 1, 1, inputs, (active || tree) ? 8 : 7,
                                 invalid_backend, 1, nullptr);
     ggml_set_name(node, "gdn_step128");
     node->op_params[6]=record_slots;
+    node->op_params[7]=tree != nullptr;
     slave_cuda_attach(node, launch_step, nullptr);
     return node;
 }

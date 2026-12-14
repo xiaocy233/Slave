@@ -1,12 +1,19 @@
-# DFlash 与 Metal 默认优化
+# DFlash 的 CUDA 与 Metal 优化
 
-投机策略由 `--dflash-strategy tree|linear` 选择。CLI 在 Metal GPU 上默认使用 `tree`，在 CUDA 和 CPU 上默认使用 `linear`。QSA KV 格式默认为 FP16，目前仅 Metal 支持通过 `--kv-q8 1` 启用 Q8。本文记录 CLI 配置、内置优化及适用条件。
+投机策略由 `--dflash-strategy tree|linear` 选择。CLI 在 Metal GPU 上默认使用 `tree`，在 CUDA 和 CPU 上默认使用 `linear`。QSA KV 格式默认为 FP16，CUDA 和 Metal 支持通过 `--kv-q8 1` 启用 Q8。本文记录 CLI 配置、内置优化及适用条件。
 
-树路径内置以下行为：有效行不足 8 时裁掉验证占位行，达到 8 行时保留原路径（当前容量上限为 8）；成本拟合排除新图构建轮次，但仍推进探索计数；满足小批量 GPU 条件的树状态提交异步排队；共享 GPU 状态缓冲区内的独立字段批量提交，不兼容存储仍逐字段处理。
+树模式通过 `--draft-tokens N` 指定 1 到 7 个草稿位置，每轮最多选取 N 个候选。目标验证所有选中的节点及根节点，不按耗时或概率裁剪。支持的小批量 GPU 状态提交会异步排队，同一 GPU 缓冲区中的独立字段可以批量提交。
 
 这些优化并非全部树投机专用，仍按模型类型、量化格式、行数和硬件能力选择。默认启用不代表每个场景都能命中或加速，当前实现主要位于 Metal 后端。
 
-## 内置的树分支状态与草稿路径
+## CUDA
+
+- 使用 `--dflash-strategy tree --draft-tokens 4` 时，最多计算 4 个草稿位置，目标最多验证 5 行（含根节点）。已接受路径决定提交的状态和下一轮的动态词表。
+- 线性 DFlash2 在上下文充足、没有外部截断回调且已有对应计算图时，输出尾部复用因果草稿图，只提交剩余长度允许的候选。内核校准在同一流中交错排队，最后一次同步后读取各样本的计时。
+- 在满足形状和共享专家条件时，HC 前馈混合会同时生成浮点激活与 Q8 激活。专家缓存调度使用块内归约统计未命中数与可替换槽数，完全命中时跳过换入排序和同步。
+- CUDA AF4 需要单独转换，格式及用法见 [Qwen4 DFlash2](dflash2-qwen4.md)。默认转换格式保持 Q8_0。
+
+## Metal 的树分支状态与草稿路径
 
 树 GDN 默认使用 TAPE：保留原始 K/V、衰减和 beta 记录，在需要时物化已接受状态。门控与归一化、状态读取流水、树卷积 Q/K 归一化和卷积融合均自动使用，仍检查张量形状与存储条件。树会话进入 chunked Prefill 前会恢复待提交的 TAPE 记录；普通 MTP/线性会话不因此额外执行恢复步骤。TRANSFORM kernel 源码保留，但运行时不创建或选择其 pipeline。
 
@@ -20,7 +27,7 @@ DFlash2 的 Metal 草稿计算默认包含以下功能；树与线性策略均�
 - 树 proposal/verify/commit 和小批量 DFlash2 Inject 保持较大的图窗口，避免跨桶反复重建。
 - DFlash2 配 Qwen4 HC 目标时延迟收缩专家池。
 
-线性路径的逐轮 3/7 提案自适应算法已删除。未指定提案数时，仍在初始化阶段按内存条件选择默认宽度；显式 `--draft-tokens` 优先。树路径自己的概率校准、成本拟合和验证行数选择保留。
+未指定提案数时，在初始化阶段选择默认宽度。显式指定的 `--draft-tokens` 优先。树模式的概率校准仅影响分支排序。
 
 入口：[推理循环](../src/runtime/generate.cpp)、[草稿网络及树提交](../src/graph/dflash.cpp)、[图构建](../src/graph/graph.cpp)、[权重准备](../src/model/model.cpp)、[kernel 条件](../src/backend/metal/round.cpp)、[kernel 选择](../src/backend/metal/encode.mm)。
 
@@ -59,7 +66,7 @@ DFlash2 的 Metal 草稿计算默认包含以下功能；树与线性策略均�
 | 参数 | 存储和计算路径 |
 |---|---|
 | `0` | 仅 FP16 K/V；Prefill 和 Decode 读取 FP16，不生成临时 Q8 KV。 |
-| `1` | 仅 INT8 K/V，每 token/head 的 K、V 各配一个 FP32 scale；Prefill、Decode、树验证直接写入和读取 Q8。 |
+| `1` | 仅 INT8 K/V，每 token/head 的 K、V 各配一个 FP32 scale；Metal 直接读取 Q8，CUDA 按层临时解量化当前窗口供注意力计算。 |
 
-Q8 模式不创建 FP16 QSA KV 副本；扩容与树提交同时搬运 codes 和 scales。QSA 索引特征、GDN 状态、DFlash 自身的 ring attention 不属于此开关。
-当前 Q8 支持 Metal、head dimension 256、GQA 8；CPU/CUDA、CPU KV 放置和 QSA KV SSD 组合明确报错。NGram SSD 卸载不受影响。
+Q8 模式不保留常驻的 FP16 QSA KV 副本。扩容与树提交同时搬运量化值和比例因子。QSA 索引特征、GDN 状态、DFlash 自身的 ring attention 不属于此开关。
+Q8 支持 CUDA 和 Metal，要求 head dimension 256、GQA 8。纯 CPU、CPU KV 放置和 QSA KV SSD 组合会明确报错。NGram SSD 卸载不受影响。

@@ -1,4 +1,5 @@
 #include "graph.hpp"
+#include <array>
 #include "dflash_ops.hpp"
 #include "dflash_policy.hpp"
 #ifdef SLAVE_HAS_METAL
@@ -14,16 +15,14 @@
 #include "backend/cuda/gdn_prefill.hpp"
 #include "backend/cuda/moe/router.hpp"
 #include "backend/cuda/round.hpp"
+#include "backend/cuda/tree.hpp"
 #include "ggml-cuda.h"
-extern "C" { GGML_BACKEND_API void slave_cuda_record_only(bool active); }
 #endif
 #if defined(SLAVE_HAS_METAL) || defined(SLAVE_HAS_CUDA)
 #include "spec_ops.hpp"
 #endif
 #include <algorithm>
-#include <cassert>
 #include <cmath>
-#include <cstdio>
 #include <cstring>
 #include <iostream>
 #include <limits>
@@ -33,20 +32,68 @@ extern "C" { GGML_BACKEND_API void slave_cuda_record_only(bool active); }
 #include "measure_backend.hpp"
 
 namespace slave::native {
+static int kv_capacity(const Weights &w, const Shape &s, int cap, bool gpu) {
+    if (!w.architecture.dflash2()) return cap;
+    int rows = std::min(cap, s.window);
+#ifdef SLAVE_HAS_CUDA
+    // A fused CUDA round may write rejected rows before rollback.
+    rows = std::min(cap, s.window + 8);
+#elif defined(SLAVE_HAS_METAL)
+    // Ring MPP loads a full 128-key tile, including its masked tail.
+    if (gpu && s.window == 2048) rows = (rows + 127) / 128 * 128;
+#endif
+    (void)gpu;
+    return rows;
+}
+
+std::vector<uint8_t> KvBudget::plan(const Weights &w, int context, bool gpu, bool force_host,
+                                    const slave_callbacks &cb, bool draft, bool tree, bool ssd, QsaKvFormat format) {
+    if (gpu_mb < 0 && host_mb < 0) return {};
+    const Shape s(w, draft && !w.architecture.feature_draft());
+    std::vector<uint8_t> host(s.layers);
+    for (int i = 0; i < s.layers; ++i) {
+        if (s.recurrent[i]) continue;
+        const int layer = i + s.first_layer;
+        const bool qsa = !s.ratios.empty() && s.ratios[layer] > 0;
+        bool cpu = !gpu || force_host || (cb.host_kv && cb.host_kv(cb.user, layer, draft));
+        if (ssd && qsa) {
+            host[i] = cpu;
+            continue; // SSD slots and pages use the budget left after resident KV.
+        }
+        const auto type = qsa ? format : QsaKvFormat::F16;
+        const size_t row = qsa_kv_row_bytes(s.head_dim, s.kv_heads, type);
+        const size_t bytes = row * kv_capacity(w, s, context, true);
+        if (!cpu && (gpu_mb < 0 || gpu_bytes + bytes <= (size_t(gpu_mb) << 20))) {
+            gpu_bytes += bytes;
+            ++gpu_layers;
+            continue;
+        }
+        if (tree || type == QsaKvFormat::Q8)
+            throw std::invalid_argument("Insufficient --kv-gpu-mb for GPU-only tree or Q8 KV");
+        host[i] = 1;
+        host_bytes += row * kv_capacity(w, s, context, false);
+        ++host_layers;
+        if (host_mb >= 0 && host_bytes > (size_t(host_mb) << 20))
+            throw std::invalid_argument("Insufficient --kv-gpu-mb / --kv-host-mb for whole KV layers at this --ctx");
+    }
+    return host;
+}
+
 Memory::Memory(Devices &d, const Weights &w, const Shape &s, int cap, int width, bool host_kv,
                std::span<const int> taps, bool capture_final, const slave_callbacks &cb, bool is_draft,
                int prefill_rows, bool growing, std::shared_ptr<QsaSsdStore> ssd, bool measure_only,
-               bool tree_verification, QsaKvFormat kv_format)
+               bool tree_verification, QsaKvFormat kv_format, std::span<const uint8_t> host_layers)
     : fast_arena(arena((9 * size_t(s.layers) + 8) * ggml_tensor_overhead())),
       host_arena(arena((3 * size_t(s.layers) + 8) * ggml_tensor_overhead())), kv_ssd(std::move(ssd)),
       layers(s.layers), capacity(cap), slots(width + 1), tree_tape(tree_verification) {
+    const bool any_host = host_kv || cb.host_kv || std::find(host_layers.begin(), host_layers.end(), 1) != host_layers.end();
     for (int i = 0; i < s.layers; ++i) {
         auto &l = layers[i];
         if (s.recurrent[i]) {
             auto *kernel = w.get("blk." + std::to_string(i) + ".ssm_conv1d.weight");
             int conv_slots=slots;
 #ifdef SLAVE_HAS_METAL
-            if (tree_verification && d.gpu && !is_draft && width == 7 && s.hc > 1 && s.state_dim == 128)
+            if (tree_verification && d.gpu && !is_draft && s.hc > 1 && s.state_dim == 128)
                 ++conv_slots;
 #endif
             // Tree fusion reads committed history at slot zero while all
@@ -60,10 +107,10 @@ Memory::Memory(Devices &d, const Weights &w, const Shape &s, int cap, int width,
                 kernel->ne[0] == 4 && kernel->type == GGML_TYPE_F32 && ggml_is_contiguous(kernel) &&
                 s.k_groups > 0 && s.v_groups % s.k_groups == 0;
 #else
-            const bool compact = (w.resident_backbone || s.hc > 1) && (!s.experts || s.hc > 1) && width > 1;
+            const bool compact = (w.resident_backbone || s.hc > 1) && (!s.experts || s.hc > 1) && (tree_verification || width > 1);
 #endif
             if (compact && d.gpu && (capture_final || (s.hc > 1 && !taps.empty())) && width > 0 && width < 16 &&
-                !host_kv && !cb.host_kv && !cb.place && !cb.keep && s.state_dim == 128) {
+                !any_host && !cb.place && !cb.keep && s.state_dim == 128) {
                 auto *bias = w.find(Weights::layer_name(i, "ssm_dt.bias"));
                 auto *rate = w.find(Weights::layer_name(i, "ssm_a"));
                 if (bias && rate && bias->type == GGML_TYPE_F32 && rate->type == GGML_TYPE_F32 &&
@@ -82,8 +129,9 @@ Memory::Memory(Devices &d, const Weights &w, const Shape &s, int cap, int width,
             if (!l.recurrent)
                 l.recurrent = ggml_new_tensor_2d(fast_arena.get(), GGML_TYPE_F32, state_size, slots);
         } else {
-            bool on_cpu =
-                d.gpu && (host_kv || (cb.host_kv && cb.host_kv(cb.user, i + s.first_layer, is_draft)));
+            const bool on_cpu = d.gpu && (host_layers.empty()
+                ? host_kv || (cb.host_kv && cb.host_kv(cb.user, i + s.first_layer, is_draft))
+                : host_layers[i] != 0);
             auto *a = on_cpu ? host_arena.get() : fast_arena.get();
             const int global_layer = i + s.first_layer;
             const int ratio = !s.ratios.empty() ? s.ratios[global_layer] : 0;
@@ -94,27 +142,18 @@ Memory::Memory(Devices &d, const Weights &w, const Shape &s, int cap, int width,
                 l.index_keys = ggml_new_tensor_2d(a, GGML_TYPE_F16, s.index_dim, ring_cap);
                 l.pooled_index_keys = ggml_new_tensor_2d(a, GGML_TYPE_F16, s.index_dim, max_groups);
             } else {
-                int kv_capacity = w.architecture.dflash2() ? std::min(cap, s.window) : cap;
-#ifdef SLAVE_HAS_CUDA
-                // A fused CUDA round may write rejected rows before rollback.
-                if (w.architecture.dflash2()) kv_capacity = std::min(cap, s.window + 8);
-#elif defined(SLAVE_HAS_METAL)
-                // Ring MPP loads a full 128-key tile. Its last masked values
-                // must remain inside initialized storage (0 * NaN is NaN).
-                if (w.architecture.dflash2() && d.gpu && !on_cpu && s.window == 2048)
-                    kv_capacity = (kv_capacity + 127) / 128 * 128;
-#endif
+                const int rows = kv_capacity(w, s, cap, d.gpu && !on_cpu);
                 const bool q8 = kv_format == QsaKvFormat::Q8 && ratio > 0;
                 if (q8 && (!d.gpu || on_cpu || s.head_dim != 256 || s.heads != 8 * s.kv_heads))
                     throw std::invalid_argument("Q8 QSA KV requires GPU attention with head dimension 256 and GQA 8");
                 l.k = ggml_new_tensor_2d(a, q8 ? GGML_TYPE_I8 : GGML_TYPE_F16,
-                                       s.kv_heads * s.head_dim, kv_capacity);
+                                       s.kv_heads * s.head_dim, rows);
                 l.v = ggml_dup_tensor(a, l.k);
                 if (q8)
-                    l.qsa_scales = ggml_new_tensor_2d(a, GGML_TYPE_F32, 2 * s.kv_heads, kv_capacity);
+                    l.qsa_scales = ggml_new_tensor_2d(a, GGML_TYPE_F32, 2 * s.kv_heads, rows);
                 if (!s.ratios.empty() && (cap > s.index_budget || growing) && ratio > 0) {
 #if defined(SLAVE_HAS_CUDA) || defined(SLAVE_HAS_METAL)
-                    if (d.gpu && !on_cpu) {
+                    if (d.gpu && !any_host) {
                         const int ring_cap = std::max(2112, ((std::max(prefill_rows, std::max(slots, 16)) + 32 + 63) / 64) * 64);
                         const int max_groups = (cap + ratio - 1) / ratio;
                         l.index_keys = ggml_new_tensor_2d(a, GGML_TYPE_F16, s.index_dim, ring_cap);
@@ -134,8 +173,8 @@ Memory::Memory(Devices &d, const Weights &w, const Shape &s, int cap, int width,
             l.ple = ggml_new_tensor_2d(fast_arena.get(), GGML_TYPE_F32,
                                        (kernel->ne[0] - 1) * s.ngram * s.hc * s.hidden, slots);
         }
-#ifdef SLAVE_HAS_METAL
-        if (tree_verification && l.pooled_index_keys && !is_draft && width == 7)
+#if defined(SLAVE_HAS_METAL) || defined(SLAVE_HAS_CUDA)
+        if (tree_verification && l.pooled_index_keys && !is_draft)
             l.tree_index_keys = ggml_new_tensor_2d(fast_arena.get(), GGML_TYPE_F32, s.index_dim, slots);
 #endif
     }
@@ -151,6 +190,11 @@ Memory::Memory(Devices &d, const Weights &w, const Shape &s, int cap, int width,
                               std::min(std::max(prefill_rows, slots), cap));
     if (!is_draft && (capture_final || !taps.empty()) && w.mtp_vocab_tiles)
         proposal_tiles = ggml_new_tensor_1d(fast_arena.get(), GGML_TYPE_I32, w.mtp_vocab_tiles);
+#ifdef SLAVE_HAS_CUDA
+    if (tree_verification && proposal_tiles)
+        tree_tile_peaks = ggml_new_tensor_2d(fast_arena.get(), GGML_TYPE_F32,
+                                              w.output_weight()->ne[1] / w.mtp_tile_width, slots);
+#endif
     if (s.first_layer) {
         pending = ggml_new_tensor_1d(fast_arena.get(), GGML_TYPE_F32, s.hidden * s.hc);
         chain = ggml_dup_tensor(fast_arena.get(), pending);
@@ -295,9 +339,15 @@ Plan::Plan(Devices &d, const Weights &m, const Weights &t, const Shape &shape, M
         tree_verification = true;
         pass = p = Pass::Verify;
         if (!devices.gpu || mem.host_buffer || mem.kv_ssd || n > 8)
-            throw std::invalid_argument("Tree verification requires Metal, resident KV and at most eight rows");
+            throw std::invalid_argument("Tree verification requires a GPU, resident KV and at most eight rows");
+#ifdef SLAVE_HAS_CUDA
+        if (!mem.update_control || std::any_of(mem.layers.begin(), mem.layers.end(),
+                [](const auto &layer) { return layer.recurrent && !layer.updates; }))
+            throw std::runtime_error("CUDA tree requires compact Qwen4 GDN state on every recurrent layer");
+#else
         tree_rows = input(GGML_TYPE_I32, 2 * n);
         physical_positions = input(GGML_TYPE_I32, n);
+#endif
     }
     if (p == Pass::ProposeSubset) {
         if (!m.architecture.dflash2()) throw std::invalid_argument("Subset proposals require DFlash2");
@@ -308,7 +358,10 @@ Plan::Plan(Devices &d, const Weights &m, const Weights &t, const Shape &shape, M
         throw std::bad_alloc();
     bool metal_control = false;
 #ifdef SLAVE_HAS_CUDA
-    const bool cuda_control = devices.gpu && !state.host_buffer && !state.kv_ssd && p == Pass::Verify;
+    // CUDA tree proposals return a single packed lattice. Positions and
+    // token IDs can use the verifier's single asynchronous round transfer.
+    const bool cuda_control = devices.gpu && !state.host_buffer && !state.kv_ssd &&
+                              (p == Pass::Verify || (tree_proposal && m.architecture.dflash2()));
 #else
     constexpr bool cuda_control = false;
 #endif
@@ -316,19 +369,31 @@ Plan::Plan(Devices &d, const Weights &m, const Weights &t, const Shape &shape, M
     metal_control = devices.gpu && !state.host_buffer &&
                     (p == Pass::Verify || p == Pass::MtpFirst || p == Pass::MtpNext);
 #endif
-    if (draft || pass == Pass::MtpChain || metal_control || cuda_control) {
+    if ((draft && p != Pass::CommitTree) || pass == Pass::MtpChain || metal_control || cuda_control) {
         bool pack_records = false;
 #ifdef SLAVE_HAS_CUDA
         pack_records = devices.gpu && state.update_control && shape.hc > 1 &&
                        (p == Pass::Verify || p == Pass::VerifyKnown);
 #endif
-        control = input(GGML_TYPE_I32, 2 * n + 1 + (pack_records ? 3 : 0));
+        const int base = 2 * n + 1 + (pack_records ? 3 : 0);
+        control = input(GGML_TYPE_I32, base + (cuda_control && tree_verification ? 3 * n : 0));
+        if (cuda_control && tree_verification) {
+            tree_rows = ggml_view_1d(c, control, 2 * n, base * sizeof(int));
+            physical_positions = ggml_view_1d(c, control, n, (base + 2 * n) * sizeof(int));
+        }
         ggml_backend_sched_set_tensor_backend(sched, control, devices.fast());
         positions = ggml_view_1d(c, control, n, 0);
         ids = ggml_view_1d(c, control, n, n * sizeof(int));
         if (pack_records) record_control = ggml_view_1d(c, control, 3, (2 * n + 1) * sizeof(int));
     } else {
-        positions = input(GGML_TYPE_I32, n);
+#ifdef SLAVE_HAS_CUDA
+        if (p == Pass::CommitTree) {
+            tree_commit_control = input(GGML_TYPE_I32, 4 + 2 * n);
+            ggml_backend_sched_set_tensor_backend(sched, tree_commit_control, devices.fast());
+            positions = ggml_view_1d(c, tree_commit_control, n, (4 + n) * sizeof(int));
+        } else
+#endif
+            positions = input(GGML_TYPE_I32, n);
 #if defined(SLAVE_HAS_CUDA) || defined(SLAVE_HAS_METAL)
         if (devices.gpu && !state.host_buffer && !state.kv_ssd)
             ggml_backend_sched_set_tensor_backend(sched, positions, devices.fast());
@@ -339,6 +404,15 @@ Plan::Plan(Devices &d, const Weights &m, const Weights &t, const Shape &shape, M
         // requests. Do not start or join the expert service for a commit.
         split=nullptr;
         commit_tree();
+#ifdef SLAVE_HAS_CUDA
+        if (draft) {
+            // Commit writes the accepted feature prefix in path order. Append
+            // the KV injection to this graph, sharing the logical positions.
+            Plan injection(*this, *draft);
+            injection.pass = Pass::Inject;
+            injection.inject(true);
+        }
+#endif
     } else if (p == Pass::MtpPropose && draft && draft->shape.first_layer) {
         draft_ids = mtp_tokens(*draft, n - 1);
         picks = draft_ids;
@@ -395,12 +469,23 @@ Plan::Plan(Devices &d, const Weights &m, const Weights &t, const Shape &shape, M
     else
         build();
 #ifdef SLAVE_HAS_CUDA
+    if (picks && mem.sample_target && mem.sampler) {
+        picks = cuda_sample_target(c, picks, sampling_input(), *mem.sampler);
+        ggml_backend_sched_set_tensor_backend(sched, picks, devices.fast());
+        ggml_set_output(picks);
+        expand(picks);
+    }
     const bool record_decode = capture_decode &&
-        (pass == Pass::Verify || (p == Pass::Inject && rows <= 8));
-    const bool repeated = record_decode || p == Pass::MtpPropose || (pass == Pass::Verify && rows > 1) ||
-                          ((p == Pass::Propose || p == Pass::ProposeScored) && src && rows == src->slots);
+        (pass == Pass::Verify || p == Pass::CommitTree || (p == Pass::Inject && rows <= 8));
+    // A short final tree and the last anchor typically run only once.
+    // Execute their first verification directly. If a shape repeats, the
+    // normal stable-UID path captures it on its second use.
+    const bool tree_tail = state.tree_tape && pass == Pass::Verify && rows < state.slots;
+    const bool repeated = !tree_tail &&
+        (record_decode || p == Pass::MtpPropose || (pass == Pass::Verify && rows > 1) ||
+         ((p == Pass::Propose || p == Pass::ProposeScored) && src && rows == src->slots));
     const bool decoded = record_decode || p == Pass::MtpPropose || pass == Pass::Verify || p == Pass::Propose || p == Pass::ProposeScored;
-    if (decoded && ((target.gpu_moe && !split) || split || model.architecture.dflash2()) &&
+    if (decoded && (p == Pass::CommitTree || (target.gpu_moe && !split) || split || model.architecture.dflash2()) &&
         devices.gpu && !mem.host_buffer && (!draft || !draft->memory.host_buffer))
         ggml_set_name(ggml_graph_node(graph, -1), repeated ? "slave.capture.decode" : "slave.uid.decode");
 #endif
@@ -438,12 +523,11 @@ Plan::Plan(Devices &d, const Weights &m, const Weights &t, const Shape &shape, M
 #endif
     if (!ggml_backend_sched_alloc_graph(sched, graph))
         throw std::runtime_error("Cannot allocate inference graph");
-    if ((p == Pass::Prefill || p == Pass::WarmPrefill) && devices.gpu && !mem.host_buffer && !mem.kv_ssd)
-        check_single_split(p);
     if (split && ggml_backend_sched_get_n_splits(sched) == 1)
         split->link_prefetches(graph);
 #ifdef SLAVE_HAS_CUDA
-    if ((draft_ids || p == Pass::VerifyKnown || cuda_control) && control && ggml_backend_sched_get_n_splits(sched) == 1 &&
+    if ((!mem.sample_target || mem.sampler) && (draft_ids || p == Pass::VerifyKnown || cuda_control) && control &&
+        ggml_backend_sched_get_n_splits(sched) == 1 &&
         ggml_backend_sched_get_tensor_backend(sched, picks) == devices.fast()) {
         const size_t bytes = ggml_nbytes(control) + ggml_nbytes(picks);
         transfer_buffer.reset(ggml_backend_buft_alloc_buffer(ggml_backend_cuda_host_buffer_type(), bytes));
@@ -465,11 +549,24 @@ Plan::Plan(Devices &d, const Weights &m, const Weights &t, const Shape &shape, M
 }
 Plan::~Plan() = default;
 #ifdef SLAVE_HAS_CUDA
+Tensor *Plan::sampling_input() {
+    GGML_ASSERT(mem.sampler && !sampling_control);
+    sampling_control = input(GGML_TYPE_I32, sizeof(SampleInput) / sizeof(int));
+    ggml_backend_sched_set_tensor_backend(sched, sampling_control, devices.fast());
+    return sampling_control;
+}
 void Plan::select_proposal_tiles(Tensor *scores, int groups_per_tile) {
     if (mem.proposal_tiles && (pass == Pass::Verify || pass == Pass::Prefill)) {
-        auto *peaks = groups_per_tile ? vocabulary_partial_peaks(c, scores, groups_per_tile)
-                                      : vocabulary_peaks(c, scores, target.mtp_tile_width);
+        auto *peaks = groups_per_tile ? vocabulary_partial_peaks(c, scores, groups_per_tile, tree_verification)
+                                      : vocabulary_peaks(c, scores, target.mtp_tile_width, tree_verification);
         ggml_backend_sched_set_tensor_backend(sched, peaks, devices.fast());
+        if (tree_verification) {
+            // Only the accepted path may steer the next draft vocabulary.
+            auto *dst = mem.tree_tile_peaks;
+            GGML_ASSERT(dst && peaks->ne[0] == dst->ne[0] && peaks->ne[1] == n);
+            expand(ggml_cpy(c, peaks, ggml_view_2d(c, dst, dst->ne[0], n, dst->nb[1], 0)));
+            return;
+        }
         auto *selected = ggml_argsort_top_k(c, peaks, mem.proposal_tiles->ne[0]);
         expand(ggml_cpy(c, selected, mem.proposal_tiles));
     }
@@ -527,6 +624,11 @@ Tensor *Plan::make_mask(int sliding) {
     }
 #endif
 #ifdef SLAVE_HAS_CUDA
+    if (tree_verification) {
+        auto *node = cuda_tree_mask(c, positions, tree_rows, window, sliding, nullptr);
+        ggml_backend_sched_set_tensor_backend(sched, node, devices.fast());
+        return node;
+    }
     if (control || (devices.gpu && !mem.host_buffer && !mem.kv_ssd)) {
         auto *node = round_mask(c, positions, window, sliding, pass == Pass::Propose || pass == Pass::ProposeScored);
         ggml_backend_sched_set_tensor_backend(sched, node, devices.fast());
@@ -547,26 +649,6 @@ Tensor *Plan::input(ggml_type type, int width, int rows) {
     return t;
 }
 void Plan::expand(Tensor *t) { ggml_build_forward_expand(graph, t); }
-// A GPU prefill graph must stay on one backend: every extra split costs a host sync and a
-// round trip through the single copy engine, behind the expert ring DMA. Name the first
-// node the scheduler moved off the GPU so a regression is visible immediately.
-void Plan::check_single_split(Pass p) const {
-    const int splits = ggml_backend_sched_get_n_splits(sched);
-    if (splits == 1) return;
-    const Tensor *off = nullptr;
-    for (int k = 0; k < ggml_graph_n_nodes(graph) && !off; ++k) {
-        auto *t = ggml_graph_node(graph, k);
-        if (ggml_backend_sched_get_tensor_backend(sched, t) != devices.fast()) off = t;
-    }
-    static bool reported = false;
-    if (!reported) {
-        reported = true;
-        std::fprintf(stderr, "warning: %s graph has %d backend splits (expected 1); first off-GPU node: %s %s\n",
-                     p == Pass::Prefill ? "prefill" : "warm prefill", splits,
-                     off ? ggml_op_desc(off) : "?", off ? off->name : "");
-    }
-    assert(splits == 1 && "GPU prefill graph must not split across backends");
-}
 Tensor *Plan::weight(int i, const char *name) const {
     return model.get(model.layer_name(i + s.first_layer, name));
 }
@@ -628,8 +710,7 @@ Tensor *Plan::mm(Tensor *w, Tensor *x) {
     if(devices.gpu && pass==Pass::Verify &&
        w->buffer && !ggml_backend_buffer_is_host(w->buffer)) {
         const std::string_view name(w->name);
-        // Real-weight traces and alternating tests: index queries win from
-        // three rows; the two PLE projections only win at eight rows.
+        // Use the BF16 router for projections wide enough to amortize its setup cost.
         const bool index=name.ends_with(".indexer.q_proj.weight") && x->ne[1]>=3;
         const bool ple=(name.ends_with(".ple_key.weight") || name.ends_with(".ple_value.weight")) && x->ne[1]==8;
         if(index || ple) if(auto*out=metal_router_bf16_f32(c,w,x)) {
@@ -653,8 +734,37 @@ Tensor *Plan::mm(Tensor *w, Tensor *x) {
     }
 #endif
 #ifdef SLAVE_HAS_CUDA
+    if (w->type == GGML_TYPE_I8 && model.architecture.dflash2()) {
+        if (!devices.gpu || !w->buffer || ggml_backend_buffer_is_host(w->buffer) ||
+            !ggml_is_contiguous(w) || !ggml_is_matrix(w) || !ggml_is_matrix(x) ||
+            x->type != GGML_TYPE_F32 || x->ne[0] % 64 || w->ne[0] != x->ne[0] / 64 * 36 ||
+            model.number("dflash2.converter_revision", 0) != 2)
+            throw std::runtime_error("Invalid CUDA AF4G64 draft projection or placement");
+        auto &packed = ggml_q8[x];
+        if (!packed) {
+            packed = round_quantize(c, x);
+            ggml_backend_sched_set_tensor_backend(sched, packed, devices.fast());
+        }
+        auto *out = dense_af4_rows(c, w, packed);
+        ggml_backend_sched_set_tensor_backend(sched, out, devices.fast());
+        return out;
+    }
     if (auto it = model.router_words.find(w); it != model.router_words.end()) {
+        // The following layer's router is used once to predict prefetch
+        // and again with its own activations. Keep the expanded weights
+        // through both reads, preserving the original GEMM reduction.
+        const bool reuse = split && pass == Pass::Verify && n > 4 && n <= 8;
+        if (reuse && pending_router_words == it->second) {
+            auto *out = ggml_mul_mat(c, pending_router_weights, x);
+            ggml_backend_sched_set_tensor_backend(sched, out, devices.fast());
+            pending_router_words = pending_router_weights = nullptr;
+            return out;
+        }
         auto *out = router_word_product(c, it->second, x);
+        if (reuse && out->op == GGML_OP_MUL_MAT) {
+            pending_router_words = it->second;
+            pending_router_weights = out->src[0];
+        }
         if (out->op == GGML_OP_MUL_MAT)
             ggml_backend_sched_set_tensor_backend(sched, out->src[0], devices.fast());
         ggml_backend_sched_set_tensor_backend(sched, out, devices.fast());
@@ -795,15 +905,20 @@ Tensor *Plan::cache(Tensor *store, Tensor *x) {
                         ggml_row_size(store->type, s.head_dim), store->nb[1], 0);
 }
 Tensor *Plan::cache_q8(int i, Tensor *k, Tensor *v) {
-#ifdef SLAVE_HAS_METAL
+#if defined(SLAVE_HAS_METAL) || defined(SLAVE_HAS_CUDA)
     auto &l = mem.layers[i];
-    auto *updated = metal_qsa_cache_q8(c, k, v,
-        tree_verification ? physical_positions : positions, l.k, l.v, l.qsa_scales);
+    auto *rows = tree_verification ? physical_positions : positions;
+#ifdef SLAVE_HAS_CUDA
+    auto *updated = cuda_qsa_cache_q8(c, k, v, rows, l.k, l.v, l.qsa_scales,
+                                      pass == Pass::MtpSeed ? 0 : window);
+#else
+    auto *updated = metal_qsa_cache_q8(c, k, v, rows, l.k, l.v, l.qsa_scales);
+#endif
     ggml_backend_sched_set_tensor_backend(sched, updated, devices.fast());
     expand(updated);
     return updated;
 #else
-    throw std::runtime_error("Q8 QSA KV requires Metal");
+    throw std::runtime_error("Q8 QSA KV requires CUDA or Metal");
 #endif
 }
 Tensor *Plan::attention(int i, Tensor *x) {
@@ -852,8 +967,17 @@ Tensor *Plan::attention(int i, Tensor *x) {
         return project(i, "attn_output.weight", a);
     }
 #endif
-    k = cache(mem.layers[i].k, k);
-    v = cache(mem.layers[i].v, v);
+#ifdef SLAVE_HAS_CUDA
+    if (mem.layers[i].qsa_scales) {
+        auto *kv = cache_q8(i, k, v);
+        k = ggml_view_3d(c, kv, s.head_dim, s.kv_heads, window, kv->nb[1], kv->nb[2], 0);
+        v = ggml_view_3d(c, kv, s.head_dim, s.kv_heads, window, kv->nb[1], kv->nb[2], kv->nb[3]);
+    } else
+#endif
+    {
+        k = cache(mem.layers[i].k, k);
+        v = cache(mem.layers[i].v, v);
+    }
     const bool cpu = mem.host_buffer && mem.layers[i].k->buffer == mem.host_buffer.get();
     const int qsa_ratio = !s.ratios.empty() ? s.ratios[i + s.first_layer] : 0;
 #ifdef SLAVE_HAS_METAL
@@ -905,7 +1029,9 @@ Tensor *Plan::attention(int i, Tensor *x) {
 #else
     const int qsa_batch = 1;
 #endif
-    const int batch_group = mem.layers[i].index_keys ? qsa_batch : independent_queries;
+    // Stream-K partitions a batched query by its physical row. Give each
+    // tree branch the same reduction geometry regardless of sibling order.
+    const int batch_group = tree_verification ? 1 : (mem.layers[i].index_keys ? qsa_batch : independent_queries);
     if (pass == Pass::Verify && devices.gpu && !cpu && n > 1 &&
         ggml_is_contiguous(allowed) && batch_group > 1) {
         // Schedule independent single-query sequences together. Each sequence
@@ -1014,7 +1140,7 @@ Tensor *Plan::linear(int i, Tensor *x) {
         pass == Pass::Verify && slots == n && devices.gpu && history == 3 &&
         kernel->type == GGML_TYPE_F32 && ggml_is_contiguous(kernel)) {
         conv_normalized = d == 128;
-        mixed = gdn_conv4(c, qkv, kernel, state.conv, snapshot_index(), conv_normalized ? 2 * d * hk : 0, s.eps);
+        mixed = gdn_conv4(c, qkv, kernel, state.conv, snapshot_index(), conv_normalized ? 2 * d * hk : 0, s.eps, tree_rows);
         ggml_backend_sched_set_tensor_backend(sched, mixed, devices.fast());
     } else
 #endif
@@ -1058,7 +1184,7 @@ Tensor *Plan::linear(int i, Tensor *x) {
         auto *y = gdn_step128(c, mixed, project(i, "ssm_alpha.weight", x, false), project(i, "ssm_beta.weight", x, false),
                               weight(i, "ssm_dt.bias"), weight(i, "ssm_a"), state.updates ? state.updates : state.recurrent,
                               state.updates ? (record_control ? record_control : mem.update_control) : snapshot,
-                              active_rows, state.updates ? mem.slots : 0);
+                              active_rows, state.updates ? mem.slots : 0, tree_rows);
         ggml_backend_sched_set_tensor_backend(sched, y, devices.fast());
         attn = ggml_view_3d(c, y, d, hv, n, d * sizeof(float), d * hv * sizeof(float), 0);
     } else
@@ -1251,7 +1377,9 @@ Tensor *Plan::ffn(int i, Tensor *x, Tensor **shared, Tensor **shared_gate) {
         }
         Tensor *shared_x_q8 = nullptr;
 #ifdef SLAVE_HAS_CUDA
-        if (s.hc > 1 && pass == Pass::Verify && devices.gpu && n <= 4 && ggml_is_contiguous(x)) {
+        if (auto it = routed_q8.find(x); it != routed_q8.end()) {
+            shared_x_q8 = it->second;
+        } else if (s.hc > 1 && pass == Pass::Verify && devices.gpu && n <= 4 && ggml_is_contiguous(x)) {
             auto &q = ggml_q8[x];
             if (!q) {
                 q = round_quantize(c, x);
@@ -1464,6 +1592,9 @@ void Plan::build() {
 #endif
 #if defined(SLAVE_HAS_CUDA) || defined(SLAVE_HAS_METAL)
     if (devices.gpu &&
+#ifdef SLAVE_HAS_CUDA
+        !mem.sample_target &&
+#endif
         (pass == Pass::Verify || pass == Pass::Propose || pass == Pass::ProposeScored ||
          (pass == Pass::Prefill && mem.proposal_tiles)) &&
         (target.dense_plane_weights.contains(target.output_weight()) ||
@@ -1488,13 +1619,17 @@ void Plan::build() {
 #endif
             ggml_set_output(result);
             expand(result);
+            if (mem.sample_target) {
+                picks = logits;
+                ggml_set_output(picks);
+            }
             expand(picks);
             if (confidence) expand(confidence);
             return;
         }
     }
 #endif
-    picks = ggml_argmax(c, logits);
+    picks = mem.sample_target ? logits : ggml_argmax(c, logits);
     ggml_set_output(picks);
     expand(picks);
     if (pass == Pass::ProposeScored) {
@@ -1505,8 +1640,8 @@ void Plan::build() {
         expand(confidence);
     }
 }
-void Plan::inject() {
-    if (model.architecture.dflash2() && !direct_features) seed_rows = input(GGML_TYPE_I32, n);
+void Plan::inject(bool compacted) {
+    if (model.architecture.dflash2() && !direct_features && !compacted) seed_rows = input(GGML_TYPE_I32, n);
     std::vector<Tensor *> views;
     for (int layer : s.taps) {
         if (direct_features) {
@@ -1682,6 +1817,14 @@ Tensor *Plan::mtp(Tensor *conditioning) {
         if (!logits) logits = mm(head, h);
 #ifdef SLAVE_HAS_CUDA
         Tensor *unused = nullptr;
+        if (mem.sampler && mem.sampler->rejection) {
+            picks = cuda_sample_mtp(c, logits, sampling_input(), mem.sampler->probabilities,
+                                    subset ? tiles : nullptr, target.mtp_tile_width);
+            ggml_backend_sched_set_tensor_backend(sched, picks, devices.fast());
+            ggml_set_output(picks);
+            expand(picks);
+            return h;
+        }
         auto *selected = devices.gpu ? draft_top(c, logits, false, picks, unused) : nullptr;
         if (selected) {
             ggml_backend_sched_set_tensor_backend(sched, selected->src[0], devices.fast());
@@ -1700,18 +1843,8 @@ Tensor *Plan::mtp(Tensor *conditioning) {
     expand(picks);
     return h;
 }
+#ifdef SLAVE_HAS_METAL
 bool Plan::prepare_replay() {
-#ifdef SLAVE_HAS_CUDA
-    auto *last = ggml_graph_n_nodes(graph) ? ggml_graph_node(graph, -1) : nullptr;
-    if ((!draft_ids && !capture_decode) || !last ||
-        ggml_backend_sched_get_n_splits(sched) != 1 ||
-        ggml_backend_sched_get_tensor_backend(sched, last) != devices.fast()) return false;
-    struct Record {
-        Record() { slave_cuda_record_only(true); }
-        ~Record() { slave_cuda_record_only(false); }
-    } recording;
-    return ggml_backend_sched_graph_compute_async(sched, graph) == GGML_STATUS_SUCCESS;
-#elif defined(SLAVE_HAS_METAL)
     if (!indirect)
         return false;
     sm_plan_bind(indirect.get(), true);
@@ -1724,10 +1857,8 @@ bool Plan::prepare_replay() {
         return false;
     }
     return true;
-#else
-    return false;
-#endif
 }
+#endif
 void Plan::fill_round_control(int *dst, int pos, int back, std::span<const int> tokens) const {
     for (int j = 0; j < n; ++j) dst[j] = pos + j;
     std::copy_n(tokens.data(), n, dst + n);
@@ -1737,6 +1868,13 @@ void Plan::fill_round_control(int *dst, int pos, int back, std::span<const int> 
         dst[2 * n + 1] = mem.update_rows;
         dst[2 * n + 2] = mem.read_half;
         dst[2 * n + 3] = back;
+    }
+    if (tree_verification) {
+        std::memcpy(dst + 2 * n + 4, mem.tree_result.rows, n * sizeof(SplashTreeRow));
+        for (int j = 0; j < n; ++j) {
+            dst[j] = pos + mem.tree_result.rows[j].depth;
+            dst[4 * n + 4 + j] = pos + j;
+        }
     }
 #endif
 }
@@ -1781,6 +1919,10 @@ std::vector<int> Plan::run(int pos, int back, std::span<const int> tokens, std::
         ggml_backend_tensor_set(embedding_rows,embedding_values.data(),0,embedding_values.size());
         ggml_backend_tensor_set(embedding_indices,position_values.data(),0,size_t(n)*sizeof(int));
     }
+#ifdef SLAVE_HAS_CUDA
+    if (sampling_control)
+        ggml_backend_tensor_set(sampling_control, &mem.sampler->input, 0, sizeof(SampleInput));
+#endif
     if (tree_config) {
         auto request = mem.tree_request;
         const int vocabulary = model.number("dflash2.vocab_size");
@@ -1799,20 +1941,31 @@ std::vector<int> Plan::run(int pos, int back, std::span<const int> tokens, std::
         request.tree.softcap = model.real("dflash2.logit_softcap", 0);
         ggml_backend_tensor_set(tree_config, &request, 0, sizeof(request));
     }
-    if (tree_rows) {
+    if (tree_rows && !tree_rows->view_src) {
         ggml_backend_tensor_set(tree_rows, mem.tree_result.rows, 0, n * sizeof(SplashTreeRow));
         std::vector<int> physical(n); std::iota(physical.begin(), physical.end(), pos);
         ggml_backend_tensor_set(physical_positions, physical.data(), 0, n * sizeof(int));
     }
     if (tree_commit_control) {
-#ifdef SLAVE_HAS_METAL
-        if(tree_commit_table)ggml_backend_tensor_set(tree_commit_table,tree_commit_descriptors.data(),0,tree_commit_descriptors.size()*4);
-        std::vector<int> values{pos, int(mem.tree_request.verify.rows), n, mem.read_half};
-        values.insert(values.end(), tokens.begin(), tokens.end());
-        ggml_backend_tensor_set(tree_commit_control, values.data(), 0, values.size() * sizeof(int));
+#if defined(SLAVE_HAS_METAL) || defined(SLAVE_HAS_CUDA)
+        if (tree_commit_table && !tree_commit_descriptors.empty()) {
+            ggml_backend_tensor_set(tree_commit_table, tree_commit_descriptors.data(), 0,
+                                    tree_commit_descriptors.size() * sizeof(uint32_t));
+#ifdef SLAVE_HAS_CUDA
+            // Each cached plan owns its input allocation, including the table.
+            tree_commit_descriptors.clear();
+#endif
+        }
+        std::array<int, 4 + 2 * 8> values{pos, int(mem.tree_result.size), n, mem.read_half};
+        std::copy(tokens.begin(), tokens.end(), values.begin() + 4);
+#ifdef SLAVE_HAS_CUDA
+        // Commit metadata, the path and its logical positions travel together.
+        std::iota(values.begin() + 4 + n, values.begin() + 4 + 2 * n, pos);
+#endif
+        ggml_backend_tensor_set(tree_commit_control, values.data(), 0, ggml_nbytes(tree_commit_control));
 #endif
     }
-    if (hash_rows || ple_input) hash(pos, tokens, after_hash);
+    if (hash_rows || ple_input || (tree_verification && ple_graph_lookup)) hash(pos, tokens, after_hash);
     else if (after_hash) after_hash();
     if (transfer_buffer) {
         const int control_count = int(ggml_nelements(control));
@@ -1851,7 +2004,7 @@ std::vector<int> Plan::run(int pos, int back, std::span<const int> tokens, std::
         if (tree_verification)
             for (int j = 0; j < n; ++j) position_values[j] = pos + mem.tree_result.rows[j].depth;
         ggml_backend_tensor_set(control, position_values.data(), 0, position_values.size() * sizeof(int));
-    } else if (positions->buffer) {
+    } else if (positions->buffer && (!tree_commit_control || positions->view_src != tree_commit_control)) {
         for (int j = 0; j < n; ++j) position_values[j] = pos + j;
         ggml_backend_tensor_set(positions, position_values.data(), 0, n * sizeof(int));
     }
@@ -1939,6 +2092,14 @@ std::vector<int> Plan::run(int pos, int back, std::span<const int> tokens, std::
         result.resize(count);
         return result;
     }
+    if (picks && mem.sample_target && picks->type != GGML_TYPE_I32) {
+        if (picks->type != GGML_TYPE_F32 || !ggml_is_contiguous(picks) ||
+            picks->ne[0] != target.output_weight()->ne[1])
+            throw std::runtime_error("Expected contiguous full-vocabulary target logits");
+        mem.logits.resize(ggml_nelements(picks));
+        ggml_backend_tensor_get(picks, mem.logits.data(), 0, ggml_nbytes(picks));
+        return std::vector<int>(picks->ne[1], -1);
+    }
     if (picks) {
         result.resize(ggml_nelements(picks));
         ggml_backend_tensor_get(picks, result.data(), 0, result.size() * sizeof(int));
@@ -1952,10 +2113,11 @@ std::vector<int> Plan::run(int pos, int back, std::span<const int> tokens, std::
 Runner::Runner(Devices &d, Weights &m, Weights &t, int cap, int width, bool host_kv,
                const slave_callbacks &cb, std::span<const int> taps, const Memory *src, Experts *ex,
                bool capture_final, int prefill_rows, bool growing, std::shared_ptr<QsaSsdStore> kv_ssd,
-               bool measure_only, bool tree_verification, QsaKvFormat kv_format, bool capture)
+               bool measure_only, bool tree_verification, QsaKvFormat kv_format, bool capture,
+               std::span<const uint8_t> host_layers)
     : devices(d), model(m), target(t), source(src), split(ex), capture_decode(capture), shape(m, src && !m.architecture.feature_draft()),
       memory(d, m, shape, cap, width, host_kv, taps, capture_final, cb, src != nullptr,
-             prefill_rows, growing, std::move(kv_ssd), measure_only, tree_verification, kv_format) {}
+             prefill_rows, growing, std::move(kv_ssd), measure_only, tree_verification, kv_format, host_layers) {}
 Runner::~Runner() {
     wait_ple_prefetch();
 }
@@ -1967,13 +2129,8 @@ size_t Runner::measure_graph(Pass pass, int rows, Experts *ex, Runner *proposal)
                ctx ? &*ctx : nullptr, &bytes, nullptr, capture_decode);
     return bytes;
 }
-void Runner::finish_recording() {
-    wait_ple_prefetch();
-    if (pending.plan.valid()) pending.plan.wait();
-}
 void Runner::release_plans() {
-    finish_recording();
-    pending = {};
+    wait_ple_prefetch();
     plans.clear();
     recycled_prefill_sched.reset();
     recycled_prefill_nodes = 0;
@@ -2011,7 +2168,7 @@ void Runner::release_prefill_plans() {
 }
 void Runner::reset() {
     decode_window_hint = 0;
-    finish_recording();
+    wait_ple_prefetch();
     next_ple_tokens.clear();
     if (devices.gpu) ggml_backend_synchronize(devices.fast());
     release_prefill_plans();
@@ -2029,32 +2186,6 @@ void Runner::commit_mtp(Runner &draft, int accepted_rows) {
     row.data = static_cast<char *>(states->data) + (accepted_rows - 1) * states->nb[1];
     ggml_backend_tensor_copy_async(devices.fast(), devices.fast(), &row, pending);
 }
-void Runner::start_recording(int pos, int rows, Runner &draft) {
-    if (rows < 2 || pos + rows > memory.capacity) return;
-    const int win = kv_window(memory.capacity, std::max(pos + rows, target.minimum_graph_window));
-    if (win == bucket && plans.contains({Pass::DraftVerify, rows})) return;
-    if (pending.plan.valid()) {
-        if (win == pending.window && rows == pending.rows) return;
-        // A callback can end a turn before its first verification. Reclaim that plan
-        // before preparing a different capacity bucket or physical row count.
-        pending.plan.wait();
-        pending.plan = {};
-    }
-    try {
-        if (!recording_devices) recording_devices = std::make_unique<Devices>(1, 1);
-        pending.rows = rows;
-        pending.window = win;
-        pending.plan = std::async(std::launch::async, [this, &draft, rows, win] {
-            DraftContext ctx{draft.model, draft.shape, draft.memory};
-            auto plan = std::make_unique<Plan>(*recording_devices, model, target, shape, memory,
-                                               source, split, Pass::Verify, rows, win, &ctx, nullptr, nullptr, capture_decode);
-            plan->prepare_replay();
-            return plan;
-        });
-    } catch (const std::exception &) {
-        // When the optional stream or worker is unavailable, run() builds on demand.
-    }
-}
 std::vector<int> Runner::run(Pass p, int pos, int rollback, std::span<const int> ids,
                              std::vector<float> *scores, Runner *draft, int seed_offset) {
 
@@ -2066,7 +2197,8 @@ std::vector<int> Runner::run(Pass p, int pos, int rollback, std::span<const int>
     const int hint = (!dense_prefix && (p == Pass::Prefill || (p == Pass::MtpSeed && ids.size() > 8)) && prefill_window_hint > 1024)
                          ? std::max(pos + int(ids.size()), std::min(memory.capacity, prefill_window_hint))
                          : 0;
-    const bool decoding = p == Pass::Verify || p == Pass::VerifyKnown || p == Pass::Propose ||
+    const bool decoding = p == Pass::Verify || p == Pass::VerifyTree || p == Pass::ProposeTree ||
+                          p == Pass::ProposeTreeSubset || p == Pass::VerifyKnown || p == Pass::Propose ||
                           p == Pass::ProposeScored || p == Pass::Inject;
     const int end = std::max({pos + int(ids.size()), target.minimum_graph_window, hint,
                              decoding ? decode_window_hint : 0});
@@ -2108,8 +2240,10 @@ std::vector<int> Runner::run(Pass p, int pos, int rollback, std::span<const int>
     const Pass key = fused ? Pass::DraftVerify : p;
     // A script change switches head geometry. Keep one vocabulary arena per
     // row count; retaining both would make the decode memory estimate too low.
-    if (model.architecture.dflash2() && (p == Pass::Propose || p == Pass::ProposeSubset)) {
-        const Pass other = p == Pass::Propose ? Pass::ProposeSubset : Pass::Propose;
+    if (model.architecture.dflash2() && (p == Pass::Propose || p == Pass::ProposeSubset ||
+                                         p == Pass::ProposeTree || p == Pass::ProposeTreeSubset)) {
+        const Pass other = p == Pass::Propose ? Pass::ProposeSubset : p == Pass::ProposeSubset ? Pass::Propose :
+                           p == Pass::ProposeTree ? Pass::ProposeTreeSubset : Pass::ProposeTree;
         auto old = plans.find({other, int(ids.size())});
         if (old != plans.end()) {
             if (devices.gpu) ggml_backend_synchronize(devices.fast());
@@ -2117,17 +2251,7 @@ std::vector<int> Runner::run(Pass p, int pos, int rollback, std::span<const int>
         }
     }
     auto &plan = plans[{key, int(ids.size())}];
-    if (!plan && fused && pending.plan.valid() && pending.window == win && pending.rows == int(ids.size())) {
-        try {
-            plan = pending.plan.get();
-        } catch (const std::exception &) {
-            // The foreground scheduler can retry with its existing workspace.
-        }
-        if (plan) ++builds;
-    }
     if (!plan) {
-        const auto build_begin=std::chrono::steady_clock::now();
-
         std::optional<DraftContext> ctx;
         if (draft) ctx.emplace(DraftContext{draft->model, draft->shape, draft->memory});
         Schedule reused;
@@ -2139,11 +2263,11 @@ std::vector<int> Runner::run(Pass p, int pos, int rollback, std::span<const int>
         plan = std::make_unique<Plan>(devices, model, target, shape, memory, source, split, p,
                                       int(ids.size()), win, ctx ? &*ctx : nullptr, nullptr, std::move(reused), capture_decode);
         ++builds;
-        build_milliseconds+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-build_begin).count();
     }
     ++runs;
 #ifdef SLAVE_HAS_CUDA
-    const bool recorded = memory.update_control && (p == Pass::Verify || p == Pass::VerifyKnown || p == Pass::Prefill);
+    const bool recorded = memory.update_control && (p == Pass::Verify || p == Pass::VerifyTree ||
+                                                    p == Pass::VerifyKnown || p == Pass::Prefill);
     if (recorded && !plan->has_round_record_control()) {
         const int info[]{memory.update_rows, memory.read_half, rollback};
         ggml_backend_tensor_set(memory.update_control, info, 0, sizeof(info));

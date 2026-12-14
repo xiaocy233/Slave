@@ -155,8 +155,9 @@ ggml_tensor *dflash_tree(ggml_context *c, ggml_tensor *logits, ggml_tensor *hidd
 #ifndef SLAVE_HAS_METAL
     throw std::runtime_error("DFlash tree selection currently requires Metal");
 #endif
-    GGML_ASSERT(logits->type == GGML_TYPE_F32 && logits->ne[1] == 7 && ggml_is_contiguous(logits));
-    GGML_ASSERT(hidden->type == GGML_TYPE_F32 && hidden->ne[0] == 256 && hidden->ne[1] == 7);
+    GGML_ASSERT(logits->type == GGML_TYPE_F32 && logits->ne[1] >= 1 &&
+                logits->ne[1] <= SPLASH_DRAFT_PROPOSAL_TOKENS && ggml_is_contiguous(logits));
+    GGML_ASSERT(hidden->type == GGML_TYPE_F32 && hidden->ne[0] == 256 && hidden->ne[1] == logits->ne[1]);
     GGML_ASSERT(pred->type == GGML_TYPE_BF16 && succ->type == GGML_TYPE_BF16);
     GGML_ASSERT(ggml_is_contiguous(hidden) && ggml_is_contiguous(pred) && ggml_is_contiguous(succ));
     GGML_ASSERT(ggml_nbytes(request) == sizeof(DFlashTreeRequest));
@@ -235,6 +236,9 @@ ggml_tensor *dflash_select(ggml_context *c, ggml_tensor *partial, ggml_tensor *h
     GGML_ASSERT(!mapped);
 #endif
     t->op_params[7] = vocabulary;
+#ifdef SLAVE_HAS_CUDA
+    t->op_params[14] = 0;
+#endif
     std::memcpy(t->op_params + 15, &softcap, 4);
     picks = ggml_view_1d(c, t, hidden->ne[1], 0);
     confidence = ggml_view_1d(c, t, hidden->ne[1], hidden->ne[1] * sizeof(int32_t));

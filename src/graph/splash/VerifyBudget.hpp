@@ -1,10 +1,7 @@
 // Adapted from Splash (Apache-2.0); see src/graph/splash/ORIGIN.md and LICENSE.
 #pragma once
 
-// The online estimates a decode cycle's rows take: each lane's chances that
-// the target accepts its tree's rows, which a cycle's choice of its step's
-// rows weighs (StepCosts) and its GPU's layout of the step's best rows reads
-// (ops::DraftSelector::addVerifyRows).
+// Acceptance calibration ranks candidates during best-first expansion.
 // A draft row's own chance, that the target selects its token where it
 // accepted the row's parent, is logit(p) = slope * logit(q) +
 // intercepts[position] for its draft probability q at its proposal position,
@@ -26,8 +23,6 @@ namespace splash::model {
 class VerifyBudget final {
 public:
   static constexpr uint32_t kPositions = SPLASH_DRAFT_PROPOSAL_TOKENS;
-  // A lane's most rows, a verify block's (ops::verifyLaneCap).
-  static constexpr uint32_t kBlockRows = SPLASH_TARGET_VERIFY_ROWS;
   static constexpr uint32_t kLanes = SPLASH_MAXIMUM_BATCH_WIDTH;
   static constexpr uint32_t kRefitCycles = 64;
   static constexpr uint32_t kLabels = 4096;
@@ -78,10 +73,9 @@ public:
   // scores, pairs of its draft probability and its estimate, and its cap),
   // after a walk whose `selections`, the target's, are those of its path's
   // rows in order from its anchor's: each row whose parent is one of those
-  // rows, labeled with whether the parent's selection is its token, a row
-  // past the lane's verify rows too, but none whose draft probability or cap
-  // is not one (a host chain's row no draft step joined, a forced chain's
-  // row, or a draft row that is not finite).
+  // rows, labeled with whether the parent's selection is its token.
+  // Only valid probabilities and caps in [0, 1] contribute labels.
+  // A lookup-only child has no draft probability.
   [[nodiscard]] static std::vector<Label> treeLabels(std::span<const uint32_t> tokens,
                                                      std::span<const ops::TreeRow> rows,
                                                      std::span<const float> scores, std::span<const float> caps,
@@ -98,21 +92,6 @@ public:
   // The maximum a posteriori model of `labels` under the prior, by damped
   // Newton steps from `start`.
   [[nodiscard]] static Acceptance fit(std::span<const Label> labels, const Acceptance &start);
-  // A lane's chances for a cycle's choice of rows (StepCosts): the estimates
-  // that the target accepts each row its tree would add past its anchor,
-  // best first, no more of them than its tree's `depth` (its output left
-  // past its anchor) nor than a verify block's rows past it. They are the
-  // `tree`'s, the draft's rows of the latest tree in which its draft made a
-  // child of its anchor (ops::DraftSelectorBuffers::treeScores, a row's
-  // drawn children's summing to at most its own), less its lookup chain's
-  // path (a lane before its first cycle takes every row's 1 of a draft's
-  // block), merged with the `chain`'s: this cycle's host chain's, a lookup
-  // chain's each the product of its tokens' rates to its depth
-  // (LookupAcceptance, whose agreement with the draft the host does not
-  // know), a chain the grammar or the thinking end forces every token's 1;
-  // without one, the last chain's path's rows that draft steps joined.
-  [[nodiscard]] static std::vector<float> laneChances(std::span<const float> tree, std::span<const float> chain,
-                                                      uint32_t depth);
 
 private:
   // The greedy lanes', then the sampled ones'.

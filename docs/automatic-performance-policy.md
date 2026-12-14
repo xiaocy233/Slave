@@ -4,7 +4,9 @@ Slave 通过 CLI 接收用户配置，按设备能力、矩阵形状、内存容
 
 ## 草稿长度与截断
 
-`--draft-tokens N` 指定每轮草稿上限。`--draft-min-p P` 指定累计置信度阈值。各个候选的置信度乘积首次低于 P 时，丢弃该候选及后续候选。P=0 关闭截断。两者都不会在生成过程中自动调整。上下文剩余空间、EOS、输出 token 上限仍可能提前结束一轮。
+在线性模式下，`--draft-tokens N` 指定每轮草稿上限，`--draft-min-p P` 指定累计置信度阈值。各个候选的置信度乘积首次低于 P 时，丢弃该候选及后续候选。P=0 关闭截断。两者都不会在生成过程中自动调整。上下文剩余空间、EOS、输出 token 上限仍可能提前结束一轮。
+
+Qwen4 DFlash2 在 CUDA 上默认使用线性验证。`--dflash-strategy tree --draft-tokens N` 让树模式计算 N 个草稿位置并选择至多 N 个候选，所有选中的节点都参与验证。根节点额外占一行。详见 [DFlash2 的树验证与草稿格式](dflash2-qwen4.md)。
 
 ```text
 slave-cli generate --model TARGET.gguf --draft DFLASH.gguf --chat --prompt-file input.txt --tokens 256 --draft-tokens 7 --draft-min-p 0.57 --ubatch 2048
@@ -18,7 +20,7 @@ slave-cli generate --model TARGET.gguf --draft DFLASH.gguf --chat --prompt-file 
 |紧凑词表峰值|只在 1 行、词表至少 65536 项且 tile 布局兼容时启用|
 |CPU 条目预算|CPU dispatch cap 大于 worker 数时按 token×专家条目限制负载，否则保留单次使用的冷专家分派|
 |CPU IQ4 Gate/Up|AVX512 VNNI、IQ4_XS、输入宽 2048、专家中间宽 512 才启用|
-|DFlash2 融合|同时满足 CUDA、主存映射 PLE、专家拆分、回调与 KV 条件，且 CLI 截断阈值为 0 时启用|
+|DFlash2 线性融合|同时满足 CUDA、主存映射 PLE、专家拆分、回调与 KV 条件，且贪心模式、重复惩罚为 1、CLI 截断阈值为 0 时启用|
 |后缀复用|至少两处历史续写一致才尝试。按每个产出 token 的耗时比较，失败时指数退避，成功期间定期更新草稿参考成本。前 8 轮不作成本参考|
 |专家 Down 复用|常驻专家覆盖至少一半、5–8 行且至少一半 GPU 条目有效、同一权重平均复用至少 3 次时选复用路径。GPU 在图重放时根据当轮路由选择|
 |PLE 草稿预取|与草稿计算重叠，仅为行缓存尚未命中的有效行创建异步任务|
@@ -31,7 +33,7 @@ slave-cli generate --model TARGET.gguf --draft DFLASH.gguf --chat --prompt-file 
 |Windows PLE 读取|连续 IQ4_NL 表独占分片、表大小超过单个行缓存的 4 倍且缓存满足主存预算时直读，否则保留映射。CPU 线程和预算允许时使用 4 个 I/O 线程，否则使用单线程|
 |映射 PLE 预取|有效非空行范围使用 OS 页预取|
 |CPU 等待|使用线程池调用方为执行路径指定的有界等待策略|
-|动态词表|按当前轮峰值选词表块|
+|动态词表|按当前轮峰值选词表块。CUDA 树验证只合并接受路径的峰值|
 |Prefill 归并|先写入各专家的加权贡献，再按固定顺序归并|
 
-CUDA 首次遇到适用的设备和矩阵形状时，会比较索引词表头的常规实现与 MMA 实现。对 5–8 行的专家 Gate，会比较整批处理和按 4 行拆分的耗时。两种选择都缓存在进程内，后续相同形状直接复用。临时显存不足时走常规路径。
+CUDA 首次遇到适用的设备和矩阵形状时，会比较索引词表头的常规实现与 MMA 实现。对 5–8 行的专家 Gate，会比较整批处理和按 4 行拆分的耗时。两种选择都缓存在进程内，后续相同形状直接复用。每次比较在一个 CUDA 流内交错提交五对样本，末尾同步一次并读取各自的事件计时。临时显存不足时走常规路径。

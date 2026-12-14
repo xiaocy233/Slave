@@ -26,13 +26,13 @@ static id<MTLComputePipelineState> g_conv4_tree_norm_pso = nil;
 static id<MTLComputePipelineState> g_conv4_tree_pso = nil, g_ple_tree_pso = nil;
 
 static id<MTLComputePipelineState> tree_pipeline(id<MTLDevice> device, int stage) {
-    static id<MTLComputePipelineState> states[9];
+    static id<MTLComputePipelineState> states[8];
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         NSError *error = nil;
         id<MTLLibrary> library = [device newLibraryWithSource:@(slave_dflash_tree_shader) options:nil error:&error];
         if (!library) GGML_ABORT("%s", error.localizedDescription.UTF8String);
-        NSArray *names = @[@"draft_select_top16_sharded", @"draft_select_edges", @"draft_select_tree", @"draft_verify_rows", @"sm_tree_mask", @"sm_tree_commit", @"sm_tree_index_scores", @"sm_tree_cells", @"sm_tree_commit_batch"];
+        NSArray *names = @[@"draft_select_top16_sharded", @"draft_select_edges", @"draft_select_tree", @"sm_tree_mask", @"sm_tree_commit", @"sm_tree_index_scores", @"sm_tree_cells", @"sm_tree_commit_batch"];
         for (NSUInteger i = 0; i < names.count; ++i) {
             id<MTLFunction> fn = [library newFunctionWithName:names[i]];
             states[i] = sm_make_pipeline(device, fn, &error);
@@ -727,7 +727,7 @@ extern "C" void slave_metal_encode(ggml_metal_encoder_t encoder, const ggml_tens
     }
 
     if (op == SM_TREE_INDEX_SCORES) {
-        [enc setComputePipelineState:tree_pipeline(enc.device, 6)];
+        [enc setComputePipelineState:tree_pipeline(enc.device, 5)];
         for (int i=0; i<8; ++i) [enc setBuffer:(id<MTLBuffer>)b[i].metal offset:b[i].offs atIndex:i];
         uint32_t a[]={uint32_t(t->ne[0]),uint32_t(t->src[1]->ne[1]),uint32_t(t->src[3]->ne[1]),
             uint32_t(t->op_params[7]),uint32_t(t->op_params[8]),uint32_t(t->op_params[9]),uint32_t(t->op_params[10]),
@@ -737,7 +737,7 @@ extern "C" void slave_metal_encode(ggml_metal_encoder_t encoder, const ggml_tens
         return;
     }
     if (op == SM_TREE_CELLS) {
-        [enc setComputePipelineState:tree_pipeline(enc.device, 7)];
+        [enc setComputePipelineState:tree_pipeline(enc.device, 6)];
         for (int i=0; i<4; ++i) [enc setBuffer:(id<MTLBuffer>)b[i].metal offset:b[i].offs atIndex:i];
         uint32_t a[]={uint32_t(t->ne[0]),uint32_t(t->ne[1])};
         [enc setBytes:a length:sizeof(a) atIndex:4];
@@ -745,13 +745,13 @@ extern "C" void slave_metal_encode(ggml_metal_encoder_t encoder, const ggml_tens
         return;
     }
     if (op == SM_TREE_COMMIT_BATCH) {
-        [enc setComputePipelineState:tree_pipeline(enc.device,8)];
+        [enc setComputePipelineState:tree_pipeline(enc.device, 7)];
         for(int i=0;i<4;++i)[enc setBuffer:(id<MTLBuffer>)b[i].metal offset:b[i].offs atIndex:i];
         [enc dispatchThreadgroups:MTLSizeMake(t->src[2]->ne[1],1,1) threadsPerThreadgroup:MTLSizeMake(256,1,1)];
         return;
     }
     if (op == SM_TREE_MASK || op == SM_TREE_COMMIT) {
-        [enc setComputePipelineState:tree_pipeline(enc.device, op == SM_TREE_MASK ? 4 : 5)];
+        [enc setComputePipelineState:tree_pipeline(enc.device, op == SM_TREE_MASK ? 3 : 4)];
         for (int i=0; i<3; ++i) [enc setBuffer:(id<MTLBuffer>)b[i].metal offset:b[i].offs atIndex:i];
         if (op == SM_TREE_MASK) {
             auto base = t->src[2] ? b[3] : b[0];
@@ -772,18 +772,18 @@ extern "C" void slave_metal_encode(ggml_metal_encoder_t encoder, const ggml_tens
         const auto bind = [&](int index, int source, size_t offset = 0) {
             [enc setBuffer:(id<MTLBuffer>)b[source].metal offset:b[source].offs + offset atIndex:index];
         };
-        // Shard count is fixed for this graph; anchor/calibration/floor and
-        // lookup proposals are dynamic GPU inputs, not pipeline constants.
+        // The draft head omits the anchor. Dispatch only its actual rows.
+        const NSUInteger positions = NSUInteger(t->src[0]->ne[1]);
         [enc setComputePipelineState:tree_pipeline(enc.device, 0)];
         bind(0, 1); bind(1, 0, w.partial_ids); bind(2, 0, w.partial_values);
         bind(3, 5, offsetof(DFlashTreeRequest, selector));
-        [enc dispatchThreadgroups:MTLSizeMake(7 * t->op_params[7], 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [enc dispatchThreadgroups:MTLSizeMake(positions * t->op_params[7], 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
         [enc setComputePipelineState:tree_pipeline(enc.device, 1)];
         bind(0, 0, w.partial_ids); bind(1, 0, w.partial_values);
         bind(2, 0, offsetof(DFlashTreeResult, candidates)); bind(3, 0, w.unary);
         bind(4, 2); bind(5, 3); bind(6, 4); bind(7, 5, offsetof(DFlashTreeRequest, selector));
-        [enc dispatchThreadgroups:MTLSizeMake(7, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [enc dispatchThreadgroups:MTLSizeMake(positions, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
         [enc setComputePipelineState:tree_pipeline(enc.device, 2)];
         bind(0, 0, offsetof(DFlashTreeResult, candidates)); bind(1, 0, w.unary); bind(2, 0, w.partial_values);
@@ -793,14 +793,6 @@ extern "C" void slave_metal_encode(ggml_metal_encoder_t encoder, const ggml_tens
         bind(9, 0, w.draws); bind(10, 0, w.next); bind(11, 0, offsetof(DFlashTreeResult, caps));
         bind(12, 5, offsetof(DFlashTreeRequest, tree));
         [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-        [enc setComputePipelineState:tree_pipeline(enc.device, 3)];
-        bind(0, 0, offsetof(DFlashTreeResult, tree_tokens)); bind(1, 0, offsetof(DFlashTreeResult, tree_rows));
-        bind(2, 0, offsetof(DFlashTreeResult, scores)); bind(3, 0, offsetof(DFlashTreeResult, size));
-        bind(4, 0, offsetof(DFlashTreeResult, tokens)); bind(5, 0, offsetof(DFlashTreeResult, rows));
-        bind(6, 0, offsetof(DFlashTreeResult, live)); bind(7, 0, offsetof(DFlashTreeResult, sources));
-        bind(8, 5, offsetof(DFlashTreeRequest, verify));
-        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(SPLASH_VERIFY_ROWS_THREADS, 1, 1)];
         return;
     }
 

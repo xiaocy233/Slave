@@ -5,6 +5,9 @@
 #include "offload/kv_ssd.hpp"
 #include "execution_limits.hpp"
 #include "dflash_tree.hpp"
+#ifdef SLAVE_HAS_CUDA
+#include "backend/cuda/sampling.hpp"
+#endif
 #include <array>
 #include <functional>
 #include <map>
@@ -27,6 +30,18 @@ bool ple_needs_async_service(const PleGraphLookup &);
 void service_ple_lookup(PleGraphLookup &);
 void check_ple_lookup(const PleGraphLookup &);
 #endif
+// K/V payload budgets are shared by the target and proposal runners.
+// Plan once for the requested context so growth cannot move live cache rows.
+struct KvBudget {
+    int gpu_mb, host_mb;
+    size_t gpu_bytes = 0, host_bytes = 0;
+    int gpu_layers = 0, host_layers = 0;
+    static int remaining(int limit, size_t used) {
+        return limit < 0 ? -1 : int(((size_t(limit) << 20) - used) >> 20);
+    }
+    std::vector<uint8_t> plan(const Weights &, int context, bool gpu, bool force_host,
+                              const slave_callbacks &, bool draft, bool tree, bool ssd, QsaKvFormat);
+};
 struct Memory {
     Arena fast_arena, host_arena;
     Buffer fast_buffer, host_buffer;
@@ -34,13 +49,20 @@ struct Memory {
     std::shared_ptr<QsaSsdStore> kv_ssd;
     std::vector<LayerState> layers;
     std::vector<int> token_history;
+    // Only the target runner exports logits. Draft heads still return proposals.
+    bool sample_target = false;
+    std::vector<float> logits;
     Tensor *final_hidden = nullptr, *pending = nullptr, *chain = nullptr;
     Tensor *proposal_tiles = nullptr;
+#ifdef SLAVE_HAS_CUDA
+    Tensor *tree_tile_peaks = nullptr;
+    DeviceSampler *sampler = nullptr;
+#endif
     int capacity, slots;
     // Tree verification writes raw GDN tapes that must be folded before chunked Prefill.
     bool tree_tape;
     DFlashTreeRequest tree_request{};
-    DFlashTreeResult tree_result{};
+    DFlashTreeLayout tree_result{};
 #if defined(SLAVE_HAS_METAL) || defined(SLAVE_HAS_CUDA)
     Tensor *update_control = nullptr;
     int update_rows = 0, read_half = 0;
@@ -49,7 +71,8 @@ struct Memory {
            std::span<const int> capture, bool capture_final, const slave_callbacks &, bool is_draft,
            int prefill_rows = prefill_chunk, bool growing = false,
            std::shared_ptr<QsaSsdStore> ssd = nullptr, bool measure_only = false,
-           bool tree_verification = false, QsaKvFormat kv_format = QsaKvFormat::F16);
+           bool tree_verification = false, QsaKvFormat kv_format = QsaKvFormat::F16,
+           std::span<const uint8_t> host_layers = {});
     void copy_to(Memory &, int live_positions) const;
     void reset();
 };
@@ -103,6 +126,10 @@ class Plan {
     const Tensor *embedding_source = nullptr;
     std::vector<char> embedding_values;
     std::vector<int32_t> position_values;
+#ifdef SLAVE_HAS_CUDA
+    std::unordered_map<Tensor *, Tensor *> routed_q8;
+    Tensor *pending_router_words = nullptr, *pending_router_weights = nullptr;
+#endif
     std::unordered_map<Tensor *, Tensor *> ggml_q8;
     std::map<std::pair<Tensor *, Tensor *>, Tensor *> joint_outputs;
     std::vector<ggml_fp16_t> mask_values;
@@ -112,6 +139,8 @@ class Plan {
     Tensor *mm(Tensor *, Tensor *);
     Tensor *qwen4_pick(Tensor *);
 #ifdef SLAVE_HAS_CUDA
+    Tensor *sampling_control = nullptr;
+    Tensor *sampling_input();
     void select_proposal_tiles(Tensor *, int groups_per_tile = 0);
 #endif
     Tensor *token_rows(Tensor *weight);
@@ -126,8 +155,7 @@ class Plan {
     void build();
     void dflash2();
     void commit_tree();
-    void check_single_split(Pass p) const;
-    void inject();
+    void inject(bool compacted = false);
     Tensor *mtp(Tensor *conditioning = nullptr);
     Tensor *mtp_tokens(const DraftContext &draft, int steps);
     void mtp_verify(const DraftContext &draft);
@@ -152,7 +180,9 @@ class Plan {
         out_max_nodes = max_nodes;
         return std::move(owned_schedule);
     }
+#ifdef SLAVE_HAS_METAL
     bool prepare_replay();
+#endif
     bool has_round_record_control() const { return record_control != nullptr; }
     bool replayed = false;
     std::vector<int> run(int pos, int rollback, std::span<const int>, std::vector<float> *,
@@ -172,13 +202,6 @@ class Runner {
     Memory memory;
 
   private:
-    // A separate backend owns the recording stream and workspace; both backends
-    // reference the same model weights and persistent KV/recurrent buffers.
-    std::unique_ptr<Devices> recording_devices;
-    struct PendingRound {
-        int window = 0, rows = 0;
-        std::future<std::unique_ptr<Plan>> plan;
-    } pending;
     // Graphs reference state buffers. Release the graphs first.
     std::map<std::pair<Pass, int>, std::unique_ptr<Plan>> plans;
     Schedule recycled_prefill_sched;
@@ -191,10 +214,7 @@ class Runner {
 
   public:
     int builds = 0, runs = 0;
-    double build_milliseconds = 0;
     ~Runner();
-    void start_recording(int pos, int rows, Runner &draft);
-    void finish_recording();
     void release_plans();
     void release_prefill_plans();
     void recycle_prefill_plans();
@@ -204,16 +224,17 @@ class Runner {
     void wait_ple_prefetch();
     void set_prefill_window_hint(int hint) { prefill_window_hint = hint; }
     void set_decode_window_hint(int hint) { decode_window_hint = hint; }
+    bool has_plan(Pass pass, int rows) const { return plans.contains({pass, rows}); }
     void set_experts(Experts *ex) { split = ex; }
     size_t measure_graph(Pass, int rows, Experts *ex = nullptr, Runner *proposal = nullptr);
     void commit_mtp(Runner &draft, int accepted_rows);
-    void commit_tree(int pos, std::span<const int> path);
+    void commit_tree(int pos, std::span<const int> path, Runner *draft = nullptr);
     Runner(Devices &, Weights &, Weights &, int cap, int width, bool cpu_kv, const slave_callbacks &,
            std::span<const int> taps, const Memory *source = nullptr, Experts *split = nullptr,
            bool capture_final = false, int prefill_rows = prefill_chunk, bool growing = false,
            std::shared_ptr<QsaSsdStore> kv_ssd = nullptr, bool measure_only = false,
            bool tree_verification = false, QsaKvFormat kv_format = QsaKvFormat::F16,
-           bool capture_decode = false);
+           bool capture_decode = false, std::span<const uint8_t> host_layers = {});
     std::vector<int> run(Pass, int pos, int rollback, std::span<const int>,
                          std::vector<float> *confidence = nullptr, Runner *draft = nullptr,
                          int seed_offset = 0);

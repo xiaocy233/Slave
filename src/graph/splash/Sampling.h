@@ -42,7 +42,7 @@
 // One target-policy dispatch over the selected rows of its lanes, a grid of a
 // lane's rows by lanes: lane l selects every one of its lane rows
 // (SplashLaneRows, metal/abi/VerifyTree.h), which a decode cycle's selector
-// writes (VerifyRowsParams), at most SPLASH_TARGET_VERIFY_ROWS, and no row
+// writes, at most SPLASH_TARGET_VERIFY_ROWS, and no row
 // of no lane. Its row i, the logits row s = first + i, reads
 // mask row l * (SPLASH_TARGET_VERIFY_ROWS + 1) + mask_row + i of the lane's
 // SPLASH_TARGET_VERIFY_ROWS + 1 constraint-mask rows and draws with uniform
@@ -273,56 +273,6 @@ struct DraftTreeParams {
 static_assert(sizeof(DraftTreeParams) ==
                   8 + 4 * SPLASH_STOP_TOKENS + (32 + 4 * SPLASH_DRAFT_PROPOSAL_TOKENS) * SPLASH_MAXIMUM_BATCH_WIDTH,
               "Draft tree parameters are the same size on both sides");
-
-// The rows of a decode cycle (draft_verify_rows): the `rows` rows of its
-// step's plan (ops::StepRows), laid out over its lanes' trees
-// (DraftTreeParams), 1 to lane_cap a lane, every row a lane holds verified.
-// Every lane holds its anchor; the plan's other rows go to the largest
-// estimates of the trees' rows, a lane's in the order its tree took them
-// (each at most its parent's, which comes before it), the earlier lane first
-// among equal ones, none past a lane's cap and none estimated below `floor`
-// (at 0, every row the plan and the caps hold). A row is so taken by its own
-// estimate and its rank among all rows: its estimate reads its ancestors'
-// draws, which made it and the siblings drawn before it, and never its own;
-// every row ranked above it is another lane's, or its own tree's that its
-// draws did not make, and its own descendants rank below it. So no row is
-// verified for its own draws, which would leave its selection no draw from
-// the target: a rule may weigh a row by its own estimate and the rows ranked
-// above it, as the rank and the floor do, and never by the rows ranked after
-// it, its own descendants among them. A tree's estimates are finite (no row
-// is made of a candidate whose probability is not above 0), so they sort. A
-// sampled row tests every child its draft drew, whether or not the layout
-// holds the child's row (decode_sample_vocabulary_draw), and acceptance
-// follows its selection only to a row its lane holds (AcceptBatchParams): a
-// child the plan, the cap or the floor left out ends the lane's path, its
-// token the next cycle's anchor. A lane's rows are its anchor and the rows
-// it took, numbered in preorder, its likeliest path on its first rows, and
-// lanes' rows are packed in lane order (SplashLaneRows). Where the lanes
-// take fewer rows than the plan (rows under the floor, a sampled lane that
-// drew fewer children than its chances promised, or a tree shallower than
-// its lane's share of the step), the plan's rows past the lanes' belong to
-// no lane: no kernel selects, retains, attends or routes through the MoE
-// experts a row of no lane, and the projections compute it unread, as they
-// compute a tile's spare rows. Each carries lane 0's anchor, as the
-// embedding gathers by token. The rows, the cap and the floor come from the
-// host before this cycle's draws, so they admit no row by its own draws: the
-// step costs' choice from the last cycle's chances
-// (model::StepCosts::choose), a draft's block a lane under --verify-rows
-// all, a step within that block at its cost line's floor for a target whose
-// experts stream (model::CostLine::choose), or a step a test forces.
-struct VerifyRowsParams {
-  uint32_t lanes;
-  uint32_t rows;
-  uint32_t lane_cap;
-  float floor;
-};
-
-// The threads that lay a cycle's rows out (draft_verify_rows): a thread for
-// each of the most lanes' verify block rows, so that every candidate row and
-// every row of a step has one.
-#define SPLASH_VERIFY_ROWS_THREADS (SPLASH_MAXIMUM_BATCH_WIDTH * SPLASH_TARGET_VERIFY_ROWS)
-
-static_assert(sizeof(VerifyRowsParams) == 16, "Verify rows parameters are 16 bytes on both sides");
 
 // Acceptance of each lane's rows (SplashLaneRows) of the command's packed
 // rows, as a tree (metal/abi/VerifyTree.h): from its anchor's row the lane

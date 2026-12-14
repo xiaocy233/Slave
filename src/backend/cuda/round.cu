@@ -1,4 +1,5 @@
 #include "round.hpp"
+#include "graph/splash/VerifyTree.h"
 #include "graph/spec_ops.hpp"
 #include "dispatch.hpp"
 #include "ggml-cuda/common.cuh"
@@ -100,13 +101,29 @@ __device__ __forceinline__ float ple_exact_silu(float x) {
 }
 __global__ void ple_state_conv4(const float *normed, float *state, int slot_stride, const int *back,
                                 const __half *taps, const float *gated, const float *residual,
-                                float *result, int channels, int tokens, int ngram, int slots) {
+                                float *result, int channels, int tokens, int ngram, int slots, const SplashTreeRow *tree) {
     const int ch = blockIdx.x * blockDim.x + threadIdx.x;
     if (ch >= channels) return;
     const int h = 3 * ngram;
     float buf[24];
     const float *old = state + size_t(*back) * slot_stride + size_t(ch) * h;
     for (int k = 0; k < h; ++k) buf[k] = old[k];
+    if (tree) {
+        const __half *w = taps + 4 * ch;
+        for (int t = 0; t < tokens; ++t) {
+            const size_t idx = size_t(t) * channels + ch;
+            const float *parent = t ? state + size_t(tokens - 1 - tree[t].parent) * slot_stride + size_t(ch) * h : buf;
+            float *dst = state + size_t(tokens - 1 - t) * slot_stride + size_t(ch) * h;
+            float value = __fmul_rn(parent[0], __half2float(w[0]));
+            value = __fadd_rn(value, __fmul_rn(parent[ngram], __half2float(w[1])));
+            value = __fadd_rn(value, __fmul_rn(parent[2*ngram], __half2float(w[2])));
+            value = __fadd_rn(value, __fmul_rn(normed[idx], __half2float(w[3])));
+            for (int k = 1; k < h; ++k) dst[k-1] = parent[k];
+            dst[h-1] = normed[idx];
+            result[idx] = __fadd_rn(residual[idx], __fadd_rn(gated[idx], ple_exact_silu(value)));
+        }
+        return;
+    }
     for (int t = 0; t < tokens; ++t) buf[h + t] = normed[size_t(t) * channels + ch];
     for (int j = 0; j < slots; ++j) {
         float *dst = state + size_t(j) * slot_stride + size_t(ch) * h;
@@ -408,6 +425,19 @@ __global__ void select_qsa_groups_large(const float *scores, const int *position
         mask[col] = kept ? 0 : 0xfc00;
     }
 }
+// Scores are laid out as [position, head, group]. Reduce in head order
+// without materializing a ReLU tensor and a new matrix for each head.
+__global__ void sum_qsa_heads(const float *raw, float *total, int groups, int heads, int rows) {
+    const int group = blockIdx.x * blockDim.x + threadIdx.x;
+    if (group >= groups) return;
+    for (int row = blockIdx.y; row < rows; row += gridDim.y) {
+        const float *p = raw + size_t(row) * heads * groups + group;
+        float sum = fmaxf(*p, 0.f);
+        for (int head = 1; head < heads; ++head)
+            sum += fmaxf(p[size_t(head) * groups], 0.f);
+        total[size_t(row) * groups + group] = sum;
+    }
+}
 void launch_qsa_mask(ggml_tensor *out, cudaStream_t stream, void *) {
     const int count = int(out->src[0]->ne[0]);
     auto run = [&]<int Items>() {
@@ -481,8 +511,92 @@ void launch_quant(ggml_tensor *out, cudaStream_t stream, void *) {
         static_cast<const float *>(x->data), static_cast<block_q8_1 *>(out->data), int(x->ne[0]),
         int(x->nb[1] / 4));
 }
+// One warp encodes one 256-wide head. The per-head (K,V) scales and
+// row layout match the Metal cache, including physical rows in tree mode.
+__global__ void store_qsa_q8(const float *k, const float *v, const int *pos,
+                             int8_t *qk, int8_t *qv, float2 *scales,
+                             size_t kh, size_t kr, size_t vh, size_t vr, int capacity) {
+    const unsigned lane = threadIdx.x, row = blockIdx.x, head = blockIdx.y;
+    const int index = pos[row];
+    if (unsigned(index) >= unsigned(capacity)) return;
+    const size_t dst = size_t(index) * gridDim.y + head;
+    k += row * kr + head * kh;
+    v += row * vr + head * vh;
+    float keys[8], values[8], km = 0, vm = 0;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        keys[j] = k[lane + 32*j];
+        values[j] = v[lane + 32*j];
+        km = fmaxf(km, fabsf(keys[j]));
+        vm = fmaxf(vm, fabsf(values[j]));
+    }
+#pragma unroll
+    for (int delta = 16; delta; delta >>= 1) {
+        km = fmaxf(km, __shfl_xor_sync(0xffffffff, km, delta));
+        vm = fmaxf(vm, __shfl_xor_sync(0xffffffff, vm, delta));
+    }
+    if (lane == 0) scales[dst] = make_float2(km / 127.f, vm / 127.f);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const size_t i = dst * 256 + lane + 32*j;
+        qk[i] = km > 0 ? int8_t(__float2int_rn(keys[j] * 127.f / km)) : 0;
+        qv[i] = vm > 0 ? int8_t(__float2int_rn(values[j] * 127.f / vm)) : 0;
+    }
+}
+
+// Feed the existing dense/sparse Flash Attention code a temporary FP16
+// window. GGML reuses this workspace across layers. Seed-only writes skip it.
+__global__ void read_qsa_q8(const int8_t *qk, const int8_t *qv, const float2 *scales, half *out) {
+    const size_t i = size_t(blockIdx.x) * 256 + threadIdx.x;
+    const auto scale = scales[blockIdx.x];
+    out[i] = __float2half(qk[i] * scale.x);
+    out[size_t(gridDim.x) * 256 + i] = __float2half(qv[i] * scale.y);
+}
+
 void require_cuda(ggml_tensor *, int, int, void *) { GGML_ABORT("round_mask requires CUDA"); }
 } // namespace
+ggml_tensor *cuda_qsa_cache_q8(ggml_context *c, ggml_tensor *k, ggml_tensor *v, ggml_tensor *positions,
+                                ggml_tensor *qk, ggml_tensor *qv, ggml_tensor *scales, int window) {
+    GGML_ASSERT(k->type == GGML_TYPE_F32 && v->type == GGML_TYPE_F32 && k->ne[0] == 256 &&
+                ggml_are_same_shape(k, v) && positions->type == GGML_TYPE_I32 &&
+                qk->type == GGML_TYPE_I8 && qv->type == GGML_TYPE_I8 && scales->type == GGML_TYPE_F32 &&
+                qk->ne[0] == k->ne[1] * 256 && window >= 0 && window <= qk->ne[1]);
+    ggml_tensor *args[]{k, v, positions, qk, qv, scales};
+    auto *node = ggml_custom_4d(c, window ? GGML_TYPE_F16 : GGML_TYPE_I32, window ? 256 : 1,
+                                window ? k->ne[1] : 1, window ? window : 1, window ? 2 : 1,
+                                args, 6, require_cuda, 1, nullptr);
+    slave_cuda_attach(node, [](ggml_tensor *out, cudaStream_t stream, void *) {
+        auto *keys = out->src[0], *values = out->src[1];
+        auto *qk = static_cast<int8_t *>(out->src[3]->data);
+        auto *qv = static_cast<int8_t *>(out->src[4]->data);
+        auto *scales = static_cast<float2 *>(out->src[5]->data);
+        const dim3 grid(unsigned(keys->ne[2]), unsigned(keys->ne[1]));
+        store_qsa_q8<<<grid, 32, 0, stream>>>(
+            static_cast<const float *>(keys->data), static_cast<const float *>(values->data),
+            static_cast<const int *>(out->src[2]->data), qk, qv, scales, keys->nb[1] / 4,
+            keys->nb[2] / 4, values->nb[1] / 4, values->nb[2] / 4, int(out->src[3]->ne[1]));
+        if (out->ne[3] == 2)
+            read_qsa_q8<<<unsigned(out->ne[1] * out->ne[2]), 256, 0, stream>>>(
+                qk, qv, scales, static_cast<half *>(out->data));
+    }, nullptr);
+    ggml_set_name(node, "qsa_cache_q8");
+    return node;
+}
+ggml_tensor *qsa_relu_sum(ggml_context *c, ggml_tensor *raw, int heads) {
+    GGML_ASSERT(raw->type == GGML_TYPE_F32 && ggml_is_contiguous(raw) && ggml_is_matrix(raw) &&
+                heads > 0 && raw->ne[1] % heads == 0);
+    auto *node = ggml_custom_4d(c, GGML_TYPE_F32, raw->ne[0], raw->ne[1] / heads, 1, 1,
+                                &raw, 1, require_cuda, 1, nullptr);
+    node->op_params[6] = heads;
+    slave_cuda_attach(node, [](ggml_tensor *out, cudaStream_t stream, void *) {
+        const int groups = int(out->ne[0]), rows = int(out->ne[1]);
+        const dim3 grid((groups + 127) / 128, rows < 65535 ? rows : 65535);
+        sum_qsa_heads<<<grid, 128, 0, stream>>>(static_cast<const float *>(out->src[0]->data),
+            static_cast<float *>(out->data), groups, out->op_params[6], rows);
+    }, nullptr);
+    ggml_set_name(node, "qsa_relu_sum");
+    return node;
+}
 ggml_tensor *qsa_block_mask(ggml_context *c, ggml_tensor *scores, ggml_tensor *positions,
                             int window, int pool, int top, ggml_tensor *dep) {
     GGML_ASSERT(scores->type == GGML_TYPE_F32 && ggml_is_contiguous(scores) && scores->ne[0] > 0 && top > 0);
@@ -629,10 +743,10 @@ ggml_tensor *ple_mailbox_unpack_iq4(ggml_context *c, ggml_tensor *dep0, ggml_ten
 }
 ggml_tensor *ple_state_convolution(ggml_context *c, ggml_tensor *normed, ggml_tensor *state,
                                    ggml_tensor *back, ggml_tensor *taps, ggml_tensor *gated,
-                                   ggml_tensor *residual, int ngram, int slots) {
-    ggml_tensor *inputs[]{normed, state, back, taps, gated, residual};
+                                   ggml_tensor *residual, int ngram, int slots, ggml_tensor *tree) {
+    ggml_tensor *inputs[]{normed, state, back, taps, gated, residual, tree};
     auto *out = ggml_custom_4d(c, GGML_TYPE_F32, residual->ne[0], residual->ne[1], residual->ne[2], 1,
-                               inputs, 6, require_cuda, 1, nullptr);
+                               inputs, tree ? 7 : 6, require_cuda, 1, nullptr);
     out->op_params[6] = ngram;
     out->op_params[7] = slots;
     slave_cuda_attach(out, [](ggml_tensor *dst, cudaStream_t stream, void *) {
@@ -645,7 +759,8 @@ ggml_tensor *ple_state_convolution(ggml_context *c, ggml_tensor *normed, ggml_te
             static_cast<const __half *>(dst->src[3]->data),
             static_cast<const float *>(dst->src[4]->data),
             static_cast<const float *>(dst->src[5]->data),
-            static_cast<float *>(dst->data), channels, tokens, dst->op_params[6], dst->op_params[7]);
+            static_cast<float *>(dst->data), channels, tokens, dst->op_params[6], dst->op_params[7],
+            dst->src[6] ? static_cast<const SplashTreeRow *>(dst->src[6]->data) : nullptr);
     }, nullptr);
     ggml_set_name(out, "ple_state_conv4");
     return out;

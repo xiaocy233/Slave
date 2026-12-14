@@ -11,14 +11,44 @@ import sys
 import numpy as np
 
 
+def pack_af4(values):
+    """AF4G64 quantization with CUDA row-major groups (8 words and BF16 scale/bias)."""
+    if values.ndim != 2 or values.shape[1] % 64:
+        raise ValueError('AF4 requires 64-column groups')
+    groups = values.reshape(-1, 64)
+    out = np.empty((len(groups), 36), dtype=np.uint8)
+    for start in range(0, len(groups), 32768):
+        x = groups[start:start + 32768]
+        dst = out[start:start + len(x)]
+        lo = x.min(axis=1)
+        hi = np.maximum(x.max(axis=1), 0)
+        negative = np.abs(lo) > np.abs(hi)
+        edge = np.where(negative, lo, hi)
+        step = np.maximum((hi - lo) / 15, np.float32(1e-7))
+        step = np.where(negative, step, -step)
+        # Match the Metal packer's C++ round (ties away from zero).
+        def nearest(v):
+            return np.copysign(np.floor(np.abs(v) + 0.5), v)
+        q0 = nearest(edge / step)
+        np.divide(edge, q0, out=step, where=q0 != 0)
+        bias = np.where(q0 != 0, edge, np.float32(0))
+        q = nearest((x - bias[:, None]) / step[:, None]).clip(0, 15).astype(np.uint8)
+        q = q.reshape(-1, 8, 8)
+        dst[:, :32] = (q[:, :, :4] | (q[:, :, 4:] << 4)).reshape(-1, 32)
+        meta = np.stack((step, bias), axis=1).view('<u4')
+        bf16 = ((meta + 0x7fff + ((meta >> 16) & 1)) >> 16).astype('<u2')
+        dst[:, 32:] = bf16.view(np.uint8)
+    return out.reshape(len(values), -1).view(np.int8)
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('checkpoint', type=Path)
     p.add_argument('output', type=Path)
     p.add_argument('--gguf-python', type=Path,
                    default=Path.home() / 'Library/Caches/llama_cpp_pinned/gguf-py')
-    p.add_argument('--quant', choices=['q8_0', 'f16', 'bf16'], default='q8_0',
-                   help='projection storage; bf16 preserves source weights without quantization')
+    p.add_argument('--quant', choices=['q8_0', 'f16', 'bf16', 'af4'], default='q8_0',
+                   help='projection storage (af4 uses CUDA AF4G64, bf16 keeps the original precision)')
     a = p.parse_args()
     sys.path.insert(0, str(a.gguf_python))
     import gguf
@@ -40,7 +70,8 @@ def main():
         p.error('Incomplete conversion exists: ' + str(temporary))
     w = gguf.GGUFWriter(str(temporary), 'dflash2', use_temp_file=True)
     w.add_custom_alignment(128)
-    w.add_uint32('dflash2.converter_revision', 1)
+    revision = 2 if a.quant == 'af4' else 1
+    w.add_uint32('dflash2.converter_revision', revision)
     w.add_string('dflash2.projection_dtype', a.quant)
     w.add_string('general.name', a.checkpoint.name)
     w.add_string('dflash2.target_architecture', 'qwen4exp')
@@ -78,7 +109,9 @@ def main():
             else:
                 value = (bits.astype(np.uint32) << 16).view(np.float32)
                 if not np.isfinite(value).all(): raise ValueError('Nonfinite source tensor: ' + src)
-                if projection and a.quant == 'q8_0':
+                if projection and a.quant == 'af4':
+                    w.add_tensor(dst, pack_af4(value))
+                elif projection and a.quant == 'q8_0':
                     value = gguf.quants.quantize(value, gguf.GGMLQuantizationType.Q8_0)
                     w.add_tensor(dst, value, raw_dtype=gguf.GGMLQuantizationType.Q8_0)
                 else:
@@ -123,7 +156,7 @@ def main():
     del tensor
     del reader
     temporary.rename(a.output)
-    manifest = dict(converter_revision=1, alignment=128, source=str(source.resolve()), source_bytes=source.stat().st_size,
+    manifest = dict(converter_revision=revision, alignment=128, source=str(source.resolve()), source_bytes=source.stat().st_size,
                     config_sha256=hashlib.sha256((a.checkpoint / 'config.json').read_bytes()).hexdigest(),
                     quant=a.quant, target_architecture='qwen4exp', capture='next_layer_mix', tensors=tensors)
     a.output.with_suffix(a.output.suffix + '.json').write_text(json.dumps(manifest, indent=2))

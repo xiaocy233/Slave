@@ -153,6 +153,7 @@ struct DualMmaSmem {
     float y_d[kDualTileTokens][8];
     float y_s[kDualTileTokens][8];
     int   jobs[kDualSuperTokens];
+    int   tokens[kDualSuperTokens];
     unsigned grid[512];
 };
 
@@ -223,6 +224,7 @@ __device__ __forceinline__ void dual_load_weight_superblock(
         }
         const uintptr_t addr = reinterpret_cast<uintptr_t>(w_base + size_t(row) * row_bytes + size_t(kbx) * BlkBytes);
         const char *blk_ptr = reinterpret_cast<const char *>(s.raw_blk[r]) + (addr & 3u);
+        int fragment[8];
         if constexpr (Kind == DualQuantKind::Iq3Xxs) {
             const auto &b = *reinterpret_cast<const block_iq3_xxs *>(blk_ptr);
             if (sub == 0) s.w_d[r] = __half2float(b.d);
@@ -235,7 +237,7 @@ __device__ __forceinline__ void dual_load_weight_superblock(
                 const unsigned index     = ((j < 4 ? lo0 : lo1) >> (8 * (j % 4))) & 255u;
                 const unsigned sign_byte = unpack_ksigns(meta >> (7 * (j / 2))) & 255u;
                 const unsigned nibble    = (sign_byte >> (4 * (j % 2))) & 15u;
-                s.w_qs[r][sub * 8 + j]   = int(dual_signed_iq_word(s.grid[index], nibble));
+                fragment[j]   = int(dual_signed_iq_word(s.grid[index], nibble));
             }
         } else if constexpr (Kind == DualQuantKind::Iq3S) {
             const auto &b = *reinterpret_cast<const block_iq3_s *>(blk_ptr);
@@ -249,7 +251,7 @@ __device__ __forceinline__ void dual_load_weight_superblock(
             for (int j = 0; j < 8; ++j) {
                 const unsigned code   = (((j < 4 ? lo0 : lo1) >> (8 * (j % 4))) & 255u) | (((high >> j) & 1u) << 8);
                 const unsigned nibble = (signs >> (4 * j)) & 15u;
-                s.w_qs[r][sub * 8 + j] = int(dual_signed_iq_word(s.grid[code], nibble));
+                fragment[j] = int(dual_signed_iq_word(s.grid[code], nibble));
             }
         } else if constexpr (Kind == DualQuantKind::Iq4Xs) {
             const auto &b = *reinterpret_cast<const block_iq4_xs *>(blk_ptr);
@@ -259,8 +261,8 @@ __device__ __forceinline__ void dual_load_weight_superblock(
             #pragma unroll
             for (int j = 0; j < 4; ++j) {
                 const int2 pair = get_int_from_table_16(get_int_b4(b.qs, 4 * sub + j), kvalues_iq4nl);
-                s.w_qs[r][sub * 8 + j]     = pair.x;
-                s.w_qs[r][sub * 8 + j + 4] = pair.y;
+                fragment[j]     = pair.x;
+                fragment[j + 4] = pair.y;
             }
         } else if constexpr (Kind == DualQuantKind::Q4K) {
             const auto &b = *reinterpret_cast<const block_q4_K *>(blk_ptr);
@@ -280,37 +282,36 @@ __device__ __forceinline__ void dual_load_weight_superblock(
             const int hi_nib = (sub % 2) * 4;
             #pragma unroll
             for (int j = 0; j < 8; ++j) {
-                s.w_qs[r][sub * 8 + j] = (get_int_b4(b.qs, chunk * 8 + j) >> hi_nib) & 0x0F0F0F0F;
+                fragment[j] = (get_int_b4(b.qs, chunk * 8 + j) >> hi_nib) & 0x0F0F0F0F;
             }
         }
+        // One aligned vector per half of the MMA fragment.
+        auto *dst = reinterpret_cast<int4 *>(&s.w_qs[r][sub * 8]);
+        dst[0] = make_int4(fragment[0], fragment[1], fragment[2], fragment[3]);
+        dst[1] = make_int4(fragment[4], fragment[5], fragment[6], fragment[7]);
     }
 }
 
 template <bool BroadcastToken, bool NeedSum>
 __device__ __forceinline__ void dual_load_act_superblock(
-        DualMmaSmem &s, const block_q8_1 *input_q8, int job_base, int k_blocks_q8, int top, int kbx, int tid) {
+        DualMmaSmem &s, const block_q8_1 *input_q8, int job_base, int k_blocks_q8, int kbx, int tid) {
     for (int idx = tid; idx < kDualTileTokens * 8; idx += 128) {
         const int tok = idx / 8;
         const int sub = idx % 8;
-        const int job = s.jobs[job_base + tok];
-        if (job >= 0) {
-            const int src_row = BroadcastToken ? (job / top) : job;
+        const int src_row = BroadcastToken ? s.tokens[job_base + tok] : s.jobs[job_base + tok];
+        auto *dst = reinterpret_cast<int4 *>(&s.y_qs[tok][sub * 8]);
+        if (src_row >= 0) {
             const block_q8_1 &b = input_q8[size_t(src_row) * k_blocks_q8 + kbx * 8 + sub];
             const float2 ds = __half22float2(b.ds);
             s.y_d[tok][sub] = ds.x;
             if constexpr (NeedSum) s.y_s[tok][sub] = ds.y;
             const int *q8 = reinterpret_cast<const int *>(b.qs);
-            #pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                s.y_qs[tok][sub * 8 + j] = q8[j];
-            }
+            dst[0] = make_int4(q8[0], q8[1], q8[2], q8[3]);
+            dst[1] = make_int4(q8[4], q8[5], q8[6], q8[7]);
         } else {
             s.y_d[tok][sub] = 0.f;
             if constexpr (NeedSum) s.y_s[tok][sub] = 0.f;
-            #pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                s.y_qs[tok][sub * 8 + j] = 0;
-            }
+            dst[0] = dst[1] = make_int4(0, 0, 0, 0);
         }
     }
 }
@@ -456,6 +457,8 @@ __global__ __launch_bounds__(128, 2) void dual_gate_up_mma_q8(
 
     for (int k = tid; k < kDualSuperTokens; k += 128) {
         s.jobs[k] = (k < tile.count) ? sorted_jobs[tile.offset + k] : -1;
+        // All K blocks of a routed job read the same input token.
+        s.tokens[k] = s.jobs[k] < 0 ? -1 : s.jobs[k] / top;
     }
     dual_init_quant_table<Kind>(s, tid);
     __syncthreads();
@@ -473,7 +476,7 @@ __global__ __launch_bounds__(128, 2) void dual_gate_up_mma_q8(
 
     if (num_chunks == 1) {
         for (int kbx = 0; kbx < k_superblocks; ++kbx) {
-            dual_load_act_superblock<true, NeedSum>(s, input_q8, 0, k_blocks_q8, top, kbx, tid);
+            dual_load_act_superblock<true, NeedSum>(s, input_q8, 0, k_blocks_q8, kbx, tid);
             dual_load_weight_superblock<Kind>(s, g_base, row_bytes, row_base, rows_out, kbx, tid);
             __syncthreads();
 
@@ -488,31 +491,27 @@ __global__ __launch_bounds__(128, 2) void dual_gate_up_mma_q8(
         }
     } else {
         for (int kbx = 0; kbx < k_superblocks; ++kbx) {
+            // Keep the second activation tile in shared memory across
+            // gate and up. The weight unpack uses disjoint scratch space.
+            static_assert(kDualSuperChunks == 2);
+            const int tail = tile.count - kDualTileTokens;
+            dual_load_act_superblock<true, NeedSum>(s, input_q8, 0, k_blocks_q8, kbx, tid);
             dual_load_weight_superblock<Kind>(s, g_base, row_bytes, row_base, rows_out, kbx, tid);
             __syncthreads();
-            #pragma unroll
-            for (int ch = 0; ch < kDualSuperChunks; ++ch) {
-                if (ch >= num_chunks) break;
-                const int job_base = ch * kDualTileTokens;
-                const int sub_cnt  = min(kDualTileTokens, tile.count - job_base);
-                dual_load_act_superblock<true, NeedSum>(s, input_q8, job_base, k_blocks_q8, top, kbx, tid);
-                __syncthreads();
-                dual_mma_superblock<Kind>(s, sub_cnt, gate_acc[ch]);
-                __syncthreads();
-            }
-
+            dual_mma_superblock<Kind>(s, kDualTileTokens, gate_acc[0]);
+            __syncthreads();
+            dual_load_act_superblock<true, NeedSum>(s, input_q8, kDualTileTokens, k_blocks_q8, kbx, tid);
+            __syncthreads();
+            dual_mma_superblock<Kind>(s, tail, gate_acc[1]);
+            __syncthreads();
             dual_load_weight_superblock<Kind>(s, u_base, row_bytes, row_base, rows_out, kbx, tid);
             __syncthreads();
-            #pragma unroll
-            for (int ch = 0; ch < kDualSuperChunks; ++ch) {
-                if (ch >= num_chunks) break;
-                const int job_base = ch * kDualTileTokens;
-                const int sub_cnt  = min(kDualTileTokens, tile.count - job_base);
-                dual_load_act_superblock<true, NeedSum>(s, input_q8, job_base, k_blocks_q8, top, kbx, tid);
-                __syncthreads();
-                dual_mma_superblock<Kind>(s, sub_cnt, up_acc[ch]);
-                __syncthreads();
-            }
+            dual_mma_superblock<Kind>(s, tail, up_acc[1]);
+            __syncthreads();
+            dual_load_act_superblock<true, NeedSum>(s, input_q8, 0, k_blocks_q8, kbx, tid);
+            __syncthreads();
+            dual_mma_superblock<Kind>(s, kDualTileTokens, up_acc[0]);
+            __syncthreads();
         }
     }
 
@@ -580,7 +579,7 @@ __global__ __launch_bounds__(128, 3) void dual_down_mma(
         int cap, int loc_lo, int loc_hi, int ring_loc_base,
         const int *__restrict__ dual_loc, const block_q8_1 *__restrict__ mid_q8,
         const DualTile *__restrict__ tiles, const int *__restrict__ sorted_jobs,
-        const float *__restrict__ weights, int top, float *__restrict__ output) {
+        const float *__restrict__ weights, float *__restrict__ output) {
     const DualTile tile = tiles[blockIdx.y];
     if (tile.count <= 0) return;
     const int loc = dual_loc[tile.expert];
@@ -611,13 +610,12 @@ __global__ __launch_bounds__(128, 3) void dual_down_mma(
 
     for (int kbx = 0; kbx < k_superblocks; ++kbx) {
         dual_load_weight_superblock<Kind>(s, d_base, row_bytes, row_base, rows_out, kbx, tid);
-        __syncthreads();
         #pragma unroll
         for (int ch = 0; ch < kDualSuperChunks; ++ch) {
             if (ch >= num_chunks) break;
             const int job_base = ch * kDualTileTokens;
             const int sub_cnt  = min(kDualTileTokens, tile.count - job_base);
-            dual_load_act_superblock<false, NeedSum>(s, mid_q8, job_base, k_blocks_q8, top, kbx, tid);
+            dual_load_act_superblock<false, NeedSum>(s, mid_q8, job_base, k_blocks_q8, kbx, tid);
             __syncthreads();
             dual_mma_superblock<Kind>(s, sub_cnt, down_acc[ch]);
             __syncthreads();
@@ -628,8 +626,13 @@ __global__ __launch_bounds__(128, 3) void dual_down_mma(
     const int warp_c = (wy % 2) * 16;
     const int g = lane / 4;
     const int c = lane % 4;
-    const int out_r0 = row_base + warp_r + g;
-    const int out_r1 = row_base + warp_r + g + 8;
+    // Reuse the consumed weights to transpose the tensor-core registers.
+    // Each warp then stores a full contiguous row for one routed job.
+    constexpr int pitch = kDualRowTile + 1;
+    static_assert(kDualSuperTokens * pitch <= kDualRowTile * kDualSramStride);
+    auto *partials = reinterpret_cast<float (*)[pitch]>(s.w_qs);
+    const int out_r0 = warp_r + g;
+    const int out_r1 = out_r0 + 8;
 
     #pragma unroll
     for (int ch = 0; ch < kDualSuperChunks; ++ch) {
@@ -642,18 +645,20 @@ __global__ __launch_bounds__(128, 3) void dual_down_mma(
             const int t0 = warp_c + n * 8 + 2 * c;
             const int t1 = t0 + 1;
             if (t0 < sub_cnt) {
-                const int job0 = s.jobs[job_base + t0];
-                const float w0 = weights[job0];
-                if (out_r0 < rows_out) output[size_t(job0) * rows_out + out_r0] = w0 * down_acc[ch][n][0];
-                if (out_r1 < rows_out) output[size_t(job0) * rows_out + out_r1] = w0 * down_acc[ch][n][2];
+                partials[job_base + t0][out_r0] = down_acc[ch][n][0];
+                partials[job_base + t0][out_r1] = down_acc[ch][n][2];
             }
             if (t1 < sub_cnt) {
-                const int job1 = s.jobs[job_base + t1];
-                const float w1 = weights[job1];
-                if (out_r0 < rows_out) output[size_t(job1) * rows_out + out_r0] = w1 * down_acc[ch][n][1];
-                if (out_r1 < rows_out) output[size_t(job1) * rows_out + out_r1] = w1 * down_acc[ch][n][3];
+                partials[job_base + t1][out_r0] = down_acc[ch][n][1];
+                partials[job_base + t1][out_r1] = down_acc[ch][n][3];
             }
         }
+    }
+    __syncthreads();
+    for (int t = wy; t < tile.count; t += 4) {
+        const int job = s.jobs[t];
+        if (row_base + lane < rows_out)
+            output[size_t(job) * rows_out + row_base + lane] = weights[job] * partials[t][lane];
     }
 }
 

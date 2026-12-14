@@ -3,6 +3,8 @@
 #ifdef SLAVE_HAS_CUDA
 #include "backend/cuda/linear/dense.hpp"
 #include "backend/cuda/round.hpp"
+#include "backend/cuda/tree.hpp"
+#include "cuda_tree.hpp"
 #endif
 #include "dflash_policy.hpp"
 #include <algorithm>
@@ -14,8 +16,10 @@
 
 namespace slave::native {
 void Plan::commit_tree() {
+#if defined(SLAVE_HAS_METAL) || defined(SLAVE_HAS_CUDA)
 #ifdef SLAVE_HAS_METAL
     tree_commit_control = input(GGML_TYPE_I32, 4 + n);
+#endif
     const bool batched = mem.fast_buffer && !mem.host_buffer;
     auto *state_base=batched?static_cast<char *>(ggml_backend_buffer_get_base(mem.fast_buffer.get())):nullptr;
     const size_t state_bytes=batched?ggml_backend_buffer_get_size(mem.fast_buffer.get()):0;
@@ -32,9 +36,13 @@ void Plan::commit_tree() {
             }
             return;
         }
+#ifdef SLAVE_HAS_CUDA
+        throw std::runtime_error("CUDA tree commit requires a common device state buffer");
+#else
         auto *node = metal_tree_commit(c, storage, tree_commit_control, kind, columns, start, slots);
         ggml_backend_sched_set_tensor_backend(sched, node, devices.fast());
         expand(node);
+#endif
     };
     for (int i = 0; i < s.layers; ++i) {
         auto &l = mem.layers[i];
@@ -51,35 +59,54 @@ void Plan::commit_tree() {
         auto *storage=ggml_new_tensor_1d(c,GGML_TYPE_I8,state_bytes);
         storage->buffer=mem.fast_buffer.get();storage->data=state_base;
         tree_commit_table=input(GGML_TYPE_I32,8,int(tree_commit_descriptors.size()/8));
+#ifdef SLAVE_HAS_CUDA
+        // Keep the immutable descriptor input live across graph replays.
+        ggml_set_output(tree_commit_table);
+        auto *node=cuda_tree_commit(c,storage,tree_commit_control,tree_commit_table);
+#else
         auto *node=metal_tree_commit_batch(c,storage,tree_commit_control,tree_commit_table);
+#endif
         ggml_backend_sched_set_tensor_backend(sched,tree_commit_table,devices.fast());
         ggml_backend_sched_set_tensor_backend(sched,node,devices.fast());
         expand(node);
     }
+#ifdef SLAVE_HAS_CUDA
+    if (mem.tree_tile_peaks) {
+        auto *path = ggml_view_1d(c, tree_commit_control, n, 4 * sizeof(int));
+        auto *peaks = cuda_tree_path_peaks(c, mem.tree_tile_peaks, path);
+        ggml_backend_sched_set_tensor_backend(sched, peaks, devices.fast());
+        auto *tiles = ggml_argsort_top_k(c, peaks, mem.proposal_tiles->ne[0]);
+        expand(ggml_cpy(c, tiles, mem.proposal_tiles));
+    }
+#endif
     for(int i=0;i<s.layers;++i) {
         auto &l=mem.layers[i];
         if (l.tree_index_keys) {
             auto *path = ggml_view_1d(c, tree_commit_control, n, 4 * sizeof(int));
             auto *raw = ggml_get_rows(c, l.tree_index_keys, path);
+#ifdef SLAVE_HAS_CUDA
+            auto *update = qsa_cuda_update_index_keys(c, raw, l.index_keys, l.pooled_index_keys,
+#else
             auto *update = metal_qsa_update_index_keys(c, raw, l.index_keys, l.pooled_index_keys,
+#endif
                 weight(i, "indexer.k_norm.weight"), positions, s.ratios[i+s.first_layer], s.rot, s.eps, s.base);
             ggml_backend_sched_set_tensor_backend(sched, update, devices.fast());
             expand(update);
         }
     }
 #else
-    throw std::runtime_error("Tree commit requires Metal");
+    throw std::runtime_error("Tree commit requires a GPU");
 #endif
 }
-void Runner::commit_tree(int pos, std::span<const int> path) {
+void Runner::commit_tree(int pos, std::span<const int> path, Runner *draft) {
     if (path.empty() || path.front() != 0 || path.size() > 8)
         throw std::invalid_argument("Invalid tree acceptance path");
     for (size_t i = 1; i < path.size(); ++i)
-        if (path[i] <= path[i - 1] || path[i] >= int(memory.tree_result.live.rows) ||
+        if (path[i] <= path[i - 1] || path[i] >= int(memory.tree_result.size) ||
             memory.tree_result.rows[path[i]].parent != path[i-1])
             throw std::invalid_argument("Acceptance path is not a connected tree path");
-    run(Pass::CommitTree, pos, 0, path);
-#ifdef SLAVE_HAS_METAL
+    run(Pass::CommitTree, pos, 0, path, nullptr, draft);
+#if defined(SLAVE_HAS_METAL) || defined(SLAVE_HAS_CUDA)
     memory.update_rows = int(path.size());
 #endif
     for (size_t i = 0; i < path.size() && !memory.token_history.empty(); ++i)
@@ -167,8 +194,9 @@ void Plan::dflash2() {
         logits = mm(head, x);
     }
     auto *hidden = mm(model.get("selector.weight"), x);
+#ifndef SLAVE_HAS_CUDA
     if (tree_proposal) {
-        GGML_ASSERT(n == 8);
+        GGML_ASSERT(n >= 2 && n <= int(SPLASH_DRAFT_QUERY_ROWS));
         tree_config = input(GGML_TYPE_I32, sizeof(DFlashTreeRequest) / 4);
         auto *selected = dflash_tree(c, logits, hidden, model.get("selector.predecessor"),
                                      model.get("selector.successor"), tree_config);
@@ -178,10 +206,34 @@ void Plan::dflash2() {
         expand(picks);
         return;
     }
+#endif
     auto *partial = dflash_candidates(c, logits, candidate_count, 64, candidate_ids, dflash_subset);
-    dflash_select(c, partial, hidden, model.get("selector.predecessor"), model.get("selector.successor"),
+    auto *selected = dflash_select(c, partial, hidden, model.get("selector.predecessor"), model.get("selector.successor"),
         ids, model.number("dflash2.vocab_size"), model.real("dflash2.logit_softcap", 0), picks, confidence,
         model.mapped_dflash_codebooks.get());
+#ifdef SLAVE_HAS_CUDA
+    if (tree_proposal) {
+        GGML_ASSERT(n >= 2 && n <= int(SPLASH_DRAFT_QUERY_ROWS));
+        // The device scratch ends with the top IDs and transition scores.
+        selected->op_params[14] = 1;
+        const size_t words = cuda_lattice_words(n - 1);
+        GGML_ASSERT(ggml_nbytes(selected) >= words * sizeof(int32_t));
+        picks = ggml_view_1d(c, selected, words, ggml_nbytes(selected) - words * sizeof(int32_t));
+        confidence = nullptr;
+    } else if (mem.sampler && mem.sampler->rejection) {
+        // Preserve the conditional edge logits. A sampled walk replaces
+        // selector_walk and writes the exact per-step proposal law on device.
+        static_assert(proposal_support == SPLASH_DRAFT_CANDIDATES);
+        selected->op_params[14] = 1;
+        auto *sampled = cuda_sample_dflash(c, selected, sampling_input(), mem.sampler->probabilities, n - 1);
+        ggml_backend_sched_set_tensor_backend(sched, sampled, devices.fast());
+        picks = ggml_view_1d(c, sampled, n - 1, 0);
+        confidence = ggml_view_1d(c, sampled, n - 1, (n - 1) * sizeof(int));
+        confidence->type = GGML_TYPE_F32;
+    }
+#else
+    (void)selected;
+#endif
     ggml_set_output(picks);
     expand(picks);
 }
