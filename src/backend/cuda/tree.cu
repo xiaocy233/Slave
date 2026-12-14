@@ -1,6 +1,6 @@
 #include "tree.hpp"
 #include "dispatch.hpp"
-#include "graph/splash/VerifyTree.h"
+#include "graph/dflash_tree_abi.h"
 #include "ggml-cuda/common.cuh"
 #include <cmath>
 #include <cstring>
@@ -46,7 +46,7 @@ __global__ void path_peaks(const float *peaks, const int *path, float *out, int 
     for (int i = 0; i < length; ++i) peak = fmaxf(peak, peaks[path[i] * width + tile]);
     out[tile] = peak;
 }
-__global__ void mask_rows(const int *pos, const SplashTreeRow *tree, const uint16_t *selected,
+__global__ void mask_rows(const int *pos, const DFlashTreeRow *tree, const uint16_t *selected,
                           uint16_t *out, int window, int sliding) {
     const int row = blockIdx.y, col = blockIdx.x * blockDim.x + threadIdx.x;
     if (col >= window) return;
@@ -61,7 +61,7 @@ __global__ void mask_rows(const int *pos, const SplashTreeRow *tree, const uint1
 // group completed by a speculative ancestor needs a branch-local score.
 __global__ void branch_scores(const float *scores, const float *query, const float *pending,
                               const __half *ring, const float *gamma, const int *pos,
-                              const SplashTreeRow *tree, float *out, int groups, int heads,
+                              const DFlashTreeRow *tree, float *out, int groups, int heads,
                               int ring_size, int rot, float eps, float theta, int q_stride, int q_row) {
     const int row = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int first = pos[0] / 4, end = (pos[row] + 1) / 4;
@@ -136,7 +136,7 @@ Tensor *cuda_tree_mask(ggml_context *c, Tensor *pos, Tensor *tree, int window, i
     t->op_params[6] = sliding;
     slave_cuda_attach(t, [](Tensor *y, cudaStream_t stream, void *) {
         mask_rows<<<dim3((y->ne[0]+255)/256,y->ne[1]),256,0,stream>>>(
-            static_cast<const int *>(y->src[0]->data), static_cast<const SplashTreeRow *>(y->src[1]->data),
+            static_cast<const int *>(y->src[0]->data), static_cast<const DFlashTreeRow *>(y->src[1]->data),
             y->src[2] ? static_cast<const uint16_t *>(y->src[2]->data) : nullptr,
             static_cast<uint16_t *>(y->data), int(y->ne[0]), y->op_params[6]);
     },nullptr);
@@ -159,7 +159,7 @@ Tensor *cuda_tree_index_scores(ggml_context *c, Tensor *scores, Tensor *q, Tenso
         std::memcpy(&theta,y->op_params+14,4);
         auto *q = y->src[1];
         branch_scores<<<y->ne[1],128,0,stream>>>(fp(0),fp(1),fp(2),static_cast<const __half *>(y->src[3]->data),
-            fp(4),static_cast<const int *>(y->src[5]->data),static_cast<const SplashTreeRow *>(y->src[6]->data),
+            fp(4),static_cast<const int *>(y->src[5]->data),static_cast<const DFlashTreeRow *>(y->src[6]->data),
             static_cast<float *>(y->data),int(y->ne[0]),int(q->ne[1]),int(y->src[3]->ne[1]),y->op_params[6],eps,theta,
             int(q->nb[1]/sizeof(float)),int(q->nb[2]/sizeof(float)));
     },nullptr);

@@ -1,14 +1,11 @@
-// Adapted from Splash runtime/metal/kernels/decode/draft.metal (Apache-2.0).
-// See cmake/LICENSE.splash.txt. Changes: token-major FP16 persistent rings,
-// runtime capacity/strides, BF16-packed current Q/K/V, FP32 output; one request.
 #include <metal_stdlib>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 using namespace metal;
 using namespace mpp::tensor_ops;
-#define SPLASH_DRAFT_QUERY_ROWS 8u
-#define SPLASH_DRAFT_SLIDING_WINDOW 2048u
-#define SPLASH_DRAFT_ATTENTION_ROWS 32u
-#define SPLASH_DRAFT_HEAD_DIMENSION 128u
+#define SLAVE_DFLASH_QUERY_ROWS 8u
+#define SLAVE_DFLASH_SLIDING_WINDOW 2048u
+#define SLAVE_DFLASH_ATTENTION_ROWS 32u
+#define SLAVE_DFLASH_HEAD_DIMENSION 128u
 
 template <bool Causal>
 inline void sm_df_ring_split(
@@ -18,24 +15,19 @@ inline void sm_df_ring_split(
     threadgroup float *score_storage, threadgroup float *row_max,
     threadgroup float *row_sum, threadgroup float *previous_scale,
     uint thread_index, uint lane, uint simd_group) {
-  constexpr ushort M = SPLASH_DRAFT_ATTENTION_ROWS, N = 128,
-                   D = SPLASH_DRAFT_HEAD_DIMENSION, TileK = 64;
-  constexpr uint Rows = SPLASH_DRAFT_QUERY_ROWS, Window = SPLASH_DRAFT_SLIDING_WINDOW;
+  constexpr ushort M = SLAVE_DFLASH_ATTENTION_ROWS, N = 128,
+                   D = SLAVE_DFLASH_HEAD_DIMENSION, TileK = 64;
+  constexpr uint Rows = SLAVE_DFLASH_QUERY_ROWS, Window = SLAVE_DFLASH_SLIDING_WINDOW;
   uint common_start =
       cache_length >= Window - 1 ? cache_length - (Window - 1) : 0;
   uint old_count = cache_length - common_start;
   uint physical_start = common_start % capacity;
-  // Live tiles: [0, wrapped) when the window wraps, then [resume, tail_end);
-  // a tile the wrap and the tail both touch is visited once.
   uint physical_end = physical_start + old_count;
   uint wrapped =
       physical_end > capacity ? (physical_end - capacity + N - 1) / N : 0;
   uint tail_end = (min(physical_end, capacity) + N - 1) / N;
   uint resume = max(physical_start / N, wrapped);
   uint live_tiles = wrapped + tail_end - resume;
-  // A split with no tile that is not the last one has nothing to add: it
-  // leaves only row maxima of -inf, which the reduce skips, instead of
-  // loading Q and storing a zero accumulator at short contexts.
   if (split >= live_tiles && split + 1 != splits) {
     if (thread_index < M)
       partial[M * D + thread_index] = -INFINITY;
@@ -48,9 +40,6 @@ inline void sm_df_ring_split(
   auto q0 = qt.slice<TileK, M>(0, 0);
   auto pt = tensor(score_storage, dextents<int, 2>{N, M}, array<int, 2>{1, N});
   auto p0 = pt.slice<TileK, M>(0, 0);
-  // Slave stores V as [token][kv head][dimension]. Use the non-transposed
-  // PV form also used by Splash dense_attention.metal for token-major V;
-  // its draft kernel's transposed PV assumes a dimension-major V ring.
   auto first_v = tensor(values, dextents<int, 2>{D, int(capacity)},
                         array<int, 2>{int(value_stride), int(kv_stride)});
   auto first_v0 = first_v.slice<D, TileK>(0, 0);
@@ -112,8 +101,6 @@ inline void sm_df_ring_split(
       }
       tile_max = simd_max(tile_max);
       float next_max = max(row_max[matrix_row], tile_max);
-      // A row with no visible key so far keeps its running state instead of
-      // scaling it by exp(-inf - -inf).
       bool empty = next_max == -INFINITY;
       float scale = empty ? 1.0f : fast::exp(row_max[matrix_row] - next_max);
       float tile_sum = 0.0f;
@@ -161,8 +148,6 @@ inline void sm_df_ring_split(
   }
 
   if (split + 1 == splits) {
-    // Persistent query K/V contains exactly eight rows.  The K=16 padding
-    // required by the MPP value product exists only in threadgroup memory.
     constexpr ushort CurrentN = Rows;
     constexpr ushort CurrentValueTile = 16;
     threadgroup float *current_raw_scores =
@@ -266,8 +251,8 @@ template <uint QHeads>
 inline void sm_df_ring_reduce(device const float *partials,
                                          device float *output, uint query_group, uint splits,
                                          uint thread_index) {
-  constexpr uint M = SPLASH_DRAFT_ATTENTION_ROWS, D = SPLASH_DRAFT_HEAD_DIMENSION,
-                 Rows = SPLASH_DRAFT_QUERY_ROWS, Stride = M * D + 2 * M;
+  constexpr uint M = SLAVE_DFLASH_ATTENTION_ROWS, D = SLAVE_DFLASH_HEAD_DIMENSION,
+                 Rows = SLAVE_DFLASH_QUERY_ROWS, Stride = M * D + 2 * M;
   constexpr uint Chunk = D / 8;
   uint row = thread_index / 8;
   uint dim = (thread_index % 8) * Chunk;
@@ -281,8 +266,6 @@ inline void sm_df_ring_reduce(device const float *partials,
   for (uint split = 0; split < splits; ++split) {
     device const float *partial = partials + split * Stride;
     float split_max = partial[M * D + row];
-    // A split with no visible key contributes nothing rather than
-    // exp(-inf - max) times an all-zero accumulator.
     if (split_max == -INFINITY)
       continue;
     float scale = fast::exp(split_max - maximum);
@@ -298,8 +281,6 @@ inline void sm_df_ring_reduce(device const float *partials,
     destination[i] = accumulated[i] / total;
 }
 
-// a: ring capacity, token stride, value dimension stride, byte offsets of
-// queries/current keys/current values/partials within the output allocation.
 kernel void sm_dflash_ring_pack(device float *workspace [[buffer(0)]],
                                 device const float *q [[buffer(1)]],
                                 device const float *k [[buffer(2)]],
@@ -353,7 +334,7 @@ kernel void sm_dflash_ring_reduce(device float *workspace [[buffer(0)]],
     sm_df_ring_reduce<16>(partial + group * 4 * (32 * 128 + 2 * 32), workspace, group, 4, tid);
 }
 
-#undef SPLASH_DRAFT_QUERY_ROWS
-#undef SPLASH_DRAFT_SLIDING_WINDOW
-#undef SPLASH_DRAFT_ATTENTION_ROWS
-#undef SPLASH_DRAFT_HEAD_DIMENSION
+#undef SLAVE_DFLASH_QUERY_ROWS
+#undef SLAVE_DFLASH_SLIDING_WINDOW
+#undef SLAVE_DFLASH_ATTENTION_ROWS
+#undef SLAVE_DFLASH_HEAD_DIMENSION

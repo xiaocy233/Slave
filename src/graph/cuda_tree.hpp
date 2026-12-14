@@ -1,7 +1,6 @@
-// Greedy host adaptation of Splash (Apache-2.0). See splash/ORIGIN.md and LICENSE.
 #pragma once
 #include "dflash_tree.hpp"
-#include "splash/LookupProposals.hpp"
+#include "dflash_lookup.hpp"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -11,21 +10,19 @@
 #include <stdexcept>
 
 namespace slave::native {
-// The device returns one top-16 ID list per position, then one edge
-// vector for the root and one for each possible predecessor thereafter.
 inline size_t cuda_lattice_words(unsigned positions) {
-    constexpr size_t top = SPLASH_DRAFT_CANDIDATES;
-    if (positions < 1 || positions > SPLASH_DRAFT_PROPOSAL_TOKENS)
+    constexpr size_t top = SLAVE_DFLASH_CANDIDATES;
+    if (positions < 1 || positions > SLAVE_DFLASH_PROPOSAL_TOKENS)
         throw std::invalid_argument("Invalid CUDA DFlash2 proposal count");
     return (positions + 1 + (positions - 1) * top) * top;
 }
 
 inline DFlashTreeResult cuda_select_tree(std::span<const int> data, const DFlashTreeRequest &request) {
-    constexpr unsigned top = SPLASH_DRAFT_CANDIDATES;
-    constexpr unsigned capacity = SPLASH_DRAFT_QUERY_ROWS;
+    constexpr unsigned top = SLAVE_DFLASH_CANDIDATES;
+    constexpr unsigned capacity = SLAVE_DFLASH_QUERY_ROWS;
     const auto &p = request.tree;
-    const unsigned positions = p.depth[0];
-    if (p.lanes != 1 || p.chain[0] > positions || data.size() != cuda_lattice_words(positions))
+    const unsigned positions = p.depth;
+    if (p.chain > positions || data.size() != cuda_lattice_words(positions))
         throw std::invalid_argument("Invalid CUDA DFlash2 lattice");
     DFlashTreeResult result{};
     std::copy_n(data.begin(), positions * top, result.candidates);
@@ -35,23 +32,23 @@ inline DFlashTreeResult cuda_select_tree(std::span<const int> data, const DFlash
         float score, q, cap;
         int index;
     };
-    std::array<Edge, capacity * 5> queue;
+    std::array<Edge, capacity * (SLAVE_DFLASH_TREE_CHILDREN + 1)> queue;
     unsigned pending = 0;
     const auto push = [&](Edge e) {
         if (pending >= queue.size()) throw std::runtime_error("Invalid DFlash tree frontier");
-        if (e.score >= 0 && e.token != SPLASH_NO_TOKEN &&
+        if (e.score >= 0 && e.token != SLAVE_DFLASH_NO_TOKEN &&
             std::find(std::begin(p.stop_tokens), std::end(p.stop_tokens), e.token) == std::end(p.stop_tokens))
             queue[pending++] = e;
     };
     auto rate = [&](unsigned depth) {
-        auto agreement = splash::model::lookupAgreement(request.chain[depth], depth, result.candidates);
-        return request.chain_rates[depth * SPLASH_TREE_AGREEMENTS + unsigned(agreement)];
+        auto agreement = lookupAgreement(request.chain[depth], depth, result.candidates);
+        return request.chain_rates[depth * SLAVE_DFLASH_TREE_AGREEMENTS + unsigned(agreement)];
     };
     bool on_chain[capacity]{true};
     auto expand = [&](unsigned row, int previous, float score) {
         const unsigned depth = result.tree_rows[row].depth;
-        if (depth >= p.depth[0]) return;
-        const bool lookup = on_chain[row] && depth < p.chain[0];
+        if (depth >= p.depth) return;
+        const bool lookup = on_chain[row] && depth < p.chain;
         float reserved = lookup ? rate(depth) : 0.f;
         if (lookup && (previous < 0 || depth == 0))
             push({row, request.chain[depth], score * reserved, -1.f, 1.f, -1});
@@ -65,7 +62,7 @@ inline DFlashTreeResult cuda_select_tree(std::span<const int> data, const DFlash
         float mass = 0;
         for (unsigned k = 0; k < top; ++k) mass += prob[k] = std::exp(edges[k] - max_score);
         float left = 1.f - reserved, bound = score;
-        for (unsigned c = 0; c < std::min(4u, p.children[0]); ++c) {
+        for (unsigned c = 0; c < std::min(SLAVE_DFLASH_TREE_CHILDREN, p.children); ++c) {
             const int k = int(std::max_element(prob.begin(), prob.end()) - prob.begin());
             if (!(prob[k] > 0)) break;
             const float q = prob[k] / mass;
@@ -74,7 +71,7 @@ inline DFlashTreeResult cuda_select_tree(std::span<const int> data, const DFlash
             const bool joins = lookup && token == request.chain[depth];
             const float cap = std::clamp(left + (joins ? reserved : 0.f), 0.f, 1.f);
             const float v = std::clamp(q, 1.e-6f, 1.f - 1.e-6f);
-            const float z = p.slope[0] * std::log(v / (1.f - v)) + p.intercept[0][depth];
+            const float z = p.slope * std::log(v / (1.f - v)) + p.intercept[depth];
             const float own = std::min(cap, 1.f / (1.f + std::exp(-z)));
             left = joins ? cap - std::max(own, reserved) : left - own;
             if (joins) reserved = 0.f;
@@ -82,8 +79,8 @@ inline DFlashTreeResult cuda_select_tree(std::span<const int> data, const DFlash
             push({row, token, bound, q, cap, k});
         }
     };
-    result.tree_rows[0] = {1, SPLASH_TREE_ROOT, 0};
-    result.tree_tokens[0] = p.anchor[0];
+    result.tree_rows[0] = {1, SLAVE_DFLASH_TREE_ROOT, 0};
+    result.tree_tokens[0] = p.anchor;
     result.scores[0] = result.scores[1] = result.caps[0] = 1.f;
     result.size = 1;
     expand(0, 0, 1.f);
@@ -103,7 +100,7 @@ inline DFlashTreeResult cuda_select_tree(std::span<const int> data, const DFlash
             result.scores[2*row+1] = edge.score;
             result.scores[2*row] = edge.q;
             result.caps[row] = edge.cap;
-            on_chain[row] = on_chain[edge.parent] && parent.depth < p.chain[0] && request.chain[parent.depth] == edge.token;
+            on_chain[row] = on_chain[edge.parent] && parent.depth < p.chain && request.chain[parent.depth] == edge.token;
             ++result.size;
         } else if (edge.index >= 0 && result.scores[2*row] < 0.f) {
             result.scores[2*row] = edge.q;
@@ -113,4 +110,4 @@ inline DFlashTreeResult cuda_select_tree(std::span<const int> data, const DFlash
     }
     return result;
 }
-} // namespace slave::native
+}

@@ -1,6 +1,6 @@
 #include "dispatch.hpp"
 #include "gdn_conv.hpp"
-#include "graph/splash/VerifyTree.h"
+#include "graph/dflash_tree_abi.h"
 #include <cuda_runtime.h>
 #include "ggml-cuda/common.cuh"
 #include "ggml-cuda/unary.cuh"
@@ -12,7 +12,7 @@ namespace {
 template <bool Normalize>
 __global__ void history_conv4(const float *qkv, int row_stride, const float *weights, float *bank,
                               int slot_stride, const int32_t *back, float *out, int channels, int rows,
-                              int qk_channels, float eps, float inv_head, const SplashTreeRow *tree) {
+                              int qk_channels, float eps, float inv_head, const DFlashTreeRow *tree) {
     __shared__ float sums[4];
     const int ch = blockIdx.x * blockDim.x + threadIdx.x;
     if (ch >= channels)
@@ -66,7 +66,7 @@ void launch(ggml_tensor *out, cudaStream_t stream, void *) {
             static_cast<const float *>(weights->data), static_cast<float *>(bank->data),
             int(bank->nb[1] / sizeof(float)), static_cast<const int32_t *>(out->src[3]->data),
             static_cast<float *>(out->data), channels, int(out->ne[1]), qk_channels, eps / 128.f,
-            1.f / std::sqrt(128.f), out->src[4] ? static_cast<const SplashTreeRow *>(out->src[4]->data) : nullptr);
+            1.f / std::sqrt(128.f), out->src[4] ? static_cast<const DFlashTreeRow *>(out->src[4]->data) : nullptr);
     };
     if (qk_channels)
         launch.template operator()<true>();
@@ -142,7 +142,7 @@ __global__ void restore128(const float *bank,const int *ctrl,float *out,int head
 template<bool Records, bool Tree>
 __global__ void step128(const float *mixed, const float2 *gates, float *bank, const int *back, float *attn,
                         int channels, int groups, int heads, int rows, int slot_stride, float scale,
-                        const int *active,int record_slots,const SplashTreeRow *tree) {
+                        const int *active,int record_slots,const DFlashTreeRow *tree) {
     const int head = blockIdx.y, col = blockIdx.x * blockDim.y + threadIdx.y, lane = threadIdx.x;
     const int group = head % groups;
     const int bank_offset = (head * 128 + col) * 128 + lane;
@@ -221,7 +221,7 @@ void launch_step(ggml_tensor *out, cudaStream_t stream, void *) {
         fp(mixed), gates, static_cast<float *>(bank->data), static_cast<const int *>(out->src[6]->data), attn,
         channels, (channels / 128 - heads) / 2, heads, rows, int(bank->nb[1] / sizeof(float)),
         1.f / std::sqrt(128.f), !Tree && out->src[7] ? static_cast<const int *>(out->src[7]->data) : nullptr,
-        out->op_params[6], Tree ? static_cast<const SplashTreeRow *>(out->src[7]->data) : nullptr);};
+        out->op_params[6], Tree ? static_cast<const DFlashTreeRow *>(out->src[7]->data) : nullptr);};
     if (out->op_params[7]) run.template operator()<true,true>();
     else if (out->op_params[6]) run.template operator()<true,false>();
     else run.template operator()<false,false>();

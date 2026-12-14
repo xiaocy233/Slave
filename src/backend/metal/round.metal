@@ -1996,11 +1996,6 @@ kernel void sm_qsa_sparse_attn_reduce_packed(device float *out, device const flo
 // Pure-register FP32 state GDN prefill scan (4 x hv threadgroups, 8.25 KB threadgroup memory, 1 barrier/token).
 // Each lane (0..31) owns one v-row (rg * 32 + lane); each simdgroup (0..3) owns 8 float4 k-columns (sg * 8 .. sg * 8 + 7).
 
-// SIMD-local FP32 GDN scan: four lanes share a state row, eight rows per
-// SIMD group. Reductions never cross SIMD groups, so synchronization is only
-// needed when staging the next 16 tokens, not in the recurrent token loop.
-// The row partition follows the approach used in Splash's prefill GDN scan;
-// retain Slave's FP32 inputs, head mapping, rollback state and output scaling.
 #ifndef SM_GDN_TB
 #define SM_GDN_TB 16
 #endif
@@ -2097,67 +2092,6 @@ kernel void sm_gdn_chunk128(device float *out, device const float4 *q, device co
     }
 }
 
-// Tree recurrence shares the committed anchor and records only rank-one updates.
-// The parent path selects updates; siblings never advance one another.
-kernel void sm_gdn_tree128(device float *out, device const float4 *q, device const float4 *k,
-                      device const float *v, device const float *alpha, device const float *beta,
-                      device const float *bias, device const float *rate, device float4 *bank,
-                      device const int *control, constant uint *a,
-                      uint2 group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],
-                      uint simd [[simdgroup_index_in_threadgroup]], device const uint2 *tree [[buffer(11)]]) {
-    uint row = group.x * 4 + simd, head = group.y, h = head % a[0];
-    uint state_row = (head * 128 + row) * 32 + lane, slot_stride = a[1] * 128 * 32;
-    device float *updates = (device float *)(bank + slot_stride);
-    float4 state;
-    uint write_base = 0;
-    if (a[8]) {
-        state = sm_committed(bank[state_row], updates, control, a[8], a[1], head, row, lane);
-        write_base = uint(1 - control[1]) * a[8] * a[1] + head;
-    } else {
-        state = bank[uint(*control) * slot_stride + state_row];
-    }
-    float4 anchor = state;
-    float deltas[8], decays[8];
-    for (uint t = 0; t < a[2]; ++t) {
-        if (t) {
-            state = anchor;
-            uint path = tree[t].x & ~1u & ~(1u << t);
-            while (path) {
-                uint prev = ctz(path); path &= path - 1;
-                state = fma(k[prev * a[4] + h * 32 + lane], float4(deltas[prev]), state * decays[prev]);
-            }
-        }
-        float logit = alpha[t * a[5] + head] + bias[head];
-        float decay = exp(select(log(1 + exp(logit)), logit, logit > 20) * rate[head]);
-        float update = 1 / (1 + exp(-beta[t * a[6] + head]));
-        float4 key = k[t * a[4] + h * 32 + lane];
-        float4 query = q[t * a[3] + h * 32 + lane];
-        state *= decay;
-        float predicted = 0;
-        for (uint j = 0; j < 4; ++j) predicted += state[j] * key[j];
-        float delta = (v[t * a[7] + head * 128 + row] - simd_sum(predicted)) * update;
-        state = fma(key, float4(delta), state);
-        float result = 0;
-        for (uint j = 0; j < 4; ++j) result += state[j] * query[j];
-        result = simd_sum(result);
-        if (lane == 0) out[(t * a[1] + head) * 128 + row] = result * rsqrt(128.f);
-        deltas[t] = delta; decays[t] = decay;
-        if (t == 0) anchor = state;
-        if (!a[8]) {
-            bank[(a[2] - 1 - t) * slot_stride + state_row] = state;
-        } else if (t == 0) {
-            bank[state_row] = state;
-        } else {
-            device float *u = updates + (write_base + t * a[1]) * 260;
-            if (row == 0) {
-                ((device float4 *)u)[lane] = key;
-                if (lane == 0) { u[256] = decay;u[258]=0; }
-            }
-            if (lane == 0) u[128 + row] = delta;
-        }
-    }
-}
-
 // Index on a node's own path; -1 is the final committed input, -2 its predecessor.
 inline int sm_tree_back(device const uint2 *tree, int row, uint distance) {
     while (distance && row >= 0) {
@@ -2210,85 +2144,7 @@ kernel void sm_ple_tree(device float *out, device const float *normed, device fl
     }
 }
 
-// Splash gdn_decode_transform's backward-query identity, adapted to Slave's
-// FP32 compact rank-one records. Transform each path once per value head;
-// the 128 state rows then share it instead of rebuilding every ancestor state.
-// Retained as an alternative implementation; production tree dispatch uses TAPE.
-kernel void sm_gdn_tree_transform128(device float *out, device const float4 *q, device const float4 *k,
-                      device const float *v, device const float *alpha, device const float *beta,
-                      device const float *bias, device const float *rate, device float4 *bank,
-                      device const int *control, constant uint *a,
-                      uint2 group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],
-                      uint sg [[simdgroup_index_in_threadgroup]], device const uint2 *tree [[buffer(11)]]) {
-    const uint head=group.y,h=head%a[0],rows=a[2],slot_stride=a[1]*128*32;
-    device float *updates=(device float*)(bank+slot_stride);
-    const uint write_base=uint(1-control[1])*a[8]*a[1]+head;
-    threadgroup float4 keys[8][32],queries[8][32],memkeys[8][32];
-    threadgroup float values[8][128],decay[8],betas[8],cq[8][8],ck[8][8];
-    if(sg<rows){
-        keys[sg][lane]=k[sg*a[4]+h*32+lane];
-        const float4 vv=((device const float4*)(v+sg*a[7]+head*128))[lane];
-        ((threadgroup float4*)values[sg])[lane]=vv;
-        if(lane==0){
-            const float logit=alpha[sg*a[5]+head]+bias[head];
-            decay[sg]=exp(select(log(1+exp(logit)),logit,logit>20)*rate[head]);
-            betas[sg]=1/(1+exp(-beta[sg*a[6]+head]));
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if(sg<rows){
-        float4 z=q[sg*a[3]+h*32+lane],zk=keys[sg][lane];
-        float qcoef=0,kcoef=0;
-        uint path=tree[sg].x&((2u<<sg)-1u);
-        while(path){
-            const uint p=31-clz(path);path&=~(1u<<p);
-            const float4 key=keys[p][lane];
-            float product=0;for(uint i=0;i<4;++i)product+=key[i]*z[i];
-            const float c=betas[p]*simd_sum(product);
-            z=decay[p]*(z-c*key);if(lane==p)qcoef=c;
-            if(p!=sg){
-                float pk=0;for(uint i=0;i<4;++i)pk+=key[i]*zk[i];
-                const float ckey=betas[p]*simd_sum(pk);
-                zk=decay[p]*(zk-ckey*key);if(lane==p)kcoef=ckey;
-            }
-        }
-        queries[sg][lane]=z;memkeys[sg][lane]=zk;
-        if(lane<8){cq[sg][lane]=qcoef;ck[sg][lane]=kcoef;}
-        if(sg){
-            device float*u=updates+(write_base+sg*a[1])*260;
-            ((device float4*)u)[lane]=keys[sg][lane];if(lane==0){u[256]=decay[sg];u[258]=0;}
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for(uint batch=0;batch<16;batch+=2){
-        const uint r0=batch*8+sg,r1=(batch+1)*8+sg;
-        const uint ix0=(head*128+r0)*32+lane,ix1=(head*128+r1)*32+lane;
-        float4 states[2]={sm_committed(bank[ix0],updates,control,a[8],a[1],head,r0,lane),
-                          sm_committed(bank[ix1],updates,control,a[8],a[1],head,r1,lane)};
-        for(uint t=0;t<rows;++t){
-            const float4 query=queries[t][lane],memkey=memkeys[t][lane];
-#pragma unroll
-            for(uint r=0;r<2;++r){
-                const uint row=(batch+r)*8+sg;
-                float ans=lane<rows?cq[t][lane]*values[lane][row]:0;
-                float pred=lane<rows?ck[t][lane]*values[lane][row]:0;
-                for(uint i=0;i<4;++i){ans+=states[r][i]*query[i];pred+=states[r][i]*memkey[i];}
-                ans=simd_sum(ans);pred=simd_sum(pred);
-                const float delta=betas[t]*(values[t][row]-decay[t]*pred);
-                if(lane==0){
-                    out[(t*a[1]+head)*128+row]=ans*rsqrt(128.f);
-                    if(t)updates[(write_base+t*a[1])*260+128+row]=delta;
-                }
-                if(t==0)bank[(head*128+row)*32+lane]=fma(keys[0][lane],float4(delta),states[r]*decay[0]);
-            }
-        }
-    }
-}
-
-// Splash-style deferred accepted-path folding, retaining FP32 operands and
-// state. Record stride stays260; word258 distinguishes raw tapes from delta
-// records, so restoration and ordinary one-token fallback can consume both.
-template<bool Gated, bool Pipelined=false, bool Convolution=false>
+template<bool Gated, bool Convolution=false>
 kernel void sm_gdn_tree_tape(device float *out, device const float4 *q, device const float4 *k,
                       device const float *v, device const float *alpha, device const float *beta,
                       device const float *bias, device const float *rate, device float4 *bank,
@@ -2363,7 +2219,7 @@ kernel void sm_gdn_tree_tape(device float *out, device const float4 *q, device c
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float4 carried[2];
-    if constexpr(Pipelined){
+    if constexpr(Gated){
         carried[0]=bank[(head*128+sg)*32+lane];
         carried[1]=bank[(head*128+8+sg)*32+lane];
     }
@@ -2371,7 +2227,7 @@ kernel void sm_gdn_tree_tape(device float *out, device const float4 *q, device c
         const uint r0=batch*8+sg,r1=(batch+1)*8+sg;
         const uint ix0=(head*128+r0)*32+lane,ix1=(head*128+r1)*32+lane;
         float4 states[2],upcoming[2];
-        if constexpr(Pipelined){
+        if constexpr(Gated){
             states[0]=carried[0];states[1]=carried[1];
             const int keep=control[0]-control[2];
             const uint base=uint(control[1])*a[8]*a[1]+head;
@@ -2426,7 +2282,7 @@ kernel void sm_gdn_tree_tape(device float *out, device const float4 *q, device c
                 }
             }
         }
-        if constexpr(Pipelined){carried[0]=upcoming[0];carried[1]=upcoming[1];}
+        if constexpr(Gated){carried[0]=upcoming[0];carried[1]=upcoming[1];}
     }
     if constexpr(Gated){
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -2444,10 +2300,8 @@ kernel void sm_gdn_tree_tape(device float *out, device const float4 *q, device c
 }
 
 template [[host_name("sm_gdn_tree_tape128")]] kernel decltype(sm_gdn_tree_tape<false>) sm_gdn_tree_tape<false>;
-template [[host_name("sm_gdn_tree_tape_gate128")]] kernel decltype(sm_gdn_tree_tape<true>) sm_gdn_tree_tape<true>;
-
-template [[host_name("sm_gdn_tree_tape_gate_pipeline128")]] kernel decltype(sm_gdn_tree_tape<true,true>) sm_gdn_tree_tape<true,true>;
-template [[host_name("sm_gdn_tree_conv_gate128")]] kernel decltype(sm_gdn_tree_tape<true,true,true>) sm_gdn_tree_tape<true,true,true>;
+template [[host_name("sm_gdn_tree_tape_gate_pipeline128")]] kernel decltype(sm_gdn_tree_tape<true>) sm_gdn_tree_tape<true>;
+template [[host_name("sm_gdn_tree_conv_gate128")]] kernel decltype(sm_gdn_tree_tape<true,true>) sm_gdn_tree_tape<true,true>;
 
 // Read each tree convolution value once, then normalize each Q/K head in
 // its SIMD group. The previous graph wrote convolution outputs and launched

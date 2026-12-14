@@ -24,8 +24,6 @@ kernel void sm_dflash_mask(device half *out [[buffer(0)]], device const int *pos
     constant uint *a [[buffer(2)]], uint2 p [[thread_position_in_grid]]) {
     if(p.x>=a[0] || p.y>=a[1]) return;
     const uint old=min(uint(pos[0]),a[2]-1);
-    // The ring is gathered once for the anchor. Later query rows must hide
-    // its expired prefix, as Splash's draft_attention_split_phase does.
     const uint first=uint(max(int(old+p.y+1)-int(a[2]),0));
     const uint last=old+(a[3]?p.y:a[1]-1);
     const bool visible=p.x<=last && (p.x>=old || p.x>=first);

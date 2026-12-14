@@ -1,18 +1,14 @@
-// Adapted from Splash (Apache-2.0); see src/graph/splash/ORIGIN.md and LICENSE.
-// ABI is prepended by cmake/metal.cmake.
 inline bool stop_token(constant uint *stop_tokens, uint token) {
   bool stop = false;
-  for (uint place = 0; place < SPLASH_STOP_TOKENS; ++place)
+  for (uint place = 0; place < SLAVE_DFLASH_STOP_TOKENS; ++place)
     stop |= token == stop_tokens[place];
-  return stop && token != SPLASH_NO_TOKEN;
+  return stop && token != SLAVE_DFLASH_NO_TOKEN;
 }
 
 inline bool top_beats(float value, uint token, float other, uint other_token) {
   return value > other || (value == other && token < other_token);
 }
 
-// Register-resident sorted top-16 insert for an entry the caller has already
-// checked against the last slot; the unrolled shift keeps every index static.
 inline void top16_insert(thread float (&values)[16], thread uint (&ids)[16],
                          float value, uint token) {
 #pragma clang loop unroll(full)
@@ -27,7 +23,6 @@ inline void top16_insert(thread float (&values)[16], thread uint (&ids)[16],
   ids[0] = top ? token : ids[0];
 }
 
-// Pops the head of a register-resident sorted list of Count entries.
 template <uint Count>
 inline void top_pop(thread float (&values)[Count], thread uint (&ids)[Count]) {
 #pragma clang loop unroll(full)
@@ -39,52 +34,31 @@ inline void top_pop(thread float (&values)[Count], thread uint (&ids)[Count]) {
   ids[Count - 1] = 0xffffffffu;
 }
 
-// The simdgroup's best list head: (value desc, id asc), so ties and the
-// empty sentinel (-inf, ~0u) resolve the same way everywhere.
 inline void simd_best_head(float value, uint token, thread float &best,
                            thread uint &best_token) {
   best = simd_max(value);
   best_token = simd_min(value == best ? token : 0xffffffffu);
 }
 
-// One of a proposal row's `shards` shards (SelectorBatchParams). Threads
-// stream their share of the shard in 16-byte vectors and keep the chunk in
-// registers. Each simdgroup then finds the 16th largest of its threads'
-// maxima by rank, 32 shuffles a thread and no barrier: at least sixteen of
-// the shard's tokens are that large, so nothing below it, nor below the
-// largest such bound of an earlier chunk, can be in the shard's top-16, and
-// the exact sorted insert only runs for the few survivors. The group then
-// pops its best sixteen in rank order. The (value desc, id asc) order is
-// total, so the partial is the same set in the same order whatever the
-// thread partition; it ranks the row's columns and writes their tokens
-// (SelectorBatchParams), whose order is theirs.
 kernel void draft_select_top16_sharded(
     device const float *logits [[buffer(0)]],
     device uint *partial_ids [[buffer(1)]],
     device float *partial_values [[buffer(2)]],
-    constant SelectorBatchParams &params [[buffer(3)]],
+    constant DFlashSelectorParams &params [[buffer(3)]],
     uint group [[threadgroup_position_in_grid]],
     uint thread_index [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]],
     uint simd_group [[simdgroup_index_in_threadgroup]]) {
-  constexpr uint Rows = SPLASH_DRAFT_QUERY_ROWS;
-  constexpr uint Positions = SPLASH_DRAFT_PROPOSAL_TOKENS;
-  constexpr uint K = SPLASH_DRAFT_CANDIDATES;
+  constexpr uint K = SLAVE_DFLASH_CANDIDATES;
   constexpr uint VectorTokens = 4, ChunkVectors = 16;
-  // The row's token columns, the first `columns` of its `stride`: a padded
-  // head's columns past them are never read.
   const uint vocabulary = params.columns;
   const uint shards = params.shards;
-  uint batch = group / (Positions * shards);
-  uint local = group % (Positions * shards);
-  uint position = local / shards;
-  uint shard = local % shards;
-  ulong row_start = (ulong(batch) * Positions + position) * params.stride;
+  uint position = group / shards;
+  uint shard = group % shards;
+  ulong row_start = ulong(position) * params.stride;
   uint shard_tokens = (vocabulary + shards - 1) / shards;
   uint begin = min(shard * shard_tokens, vocabulary);
   uint end = min(begin + shard_tokens, vocabulary);
-  // Vector loads require 16-byte alignment. Handle the shard's unaligned head
-  // and tail with scalar inserts; the logits binding must also be aligned.
   uint head = uint((VectorTokens - (row_start + begin) % VectorTokens) %
                    VectorTokens);
   head = min(head, end - begin);
@@ -127,9 +101,6 @@ kernel void draft_select_top16_sharded(
             best = loaded[i][j];
       }
     }
-    // The simdgroup's 16th largest thread maximum: the least of the maxima
-    // that fewer than sixteen of its others exceed (-infinity, no bound,
-    // while fewer than sixteen of its threads hold a token).
     uint above = 0;
     for (ushort other = 0; other < 32; ++other)
       above += simd_shuffle(best, other) > best ? 1u : 0u;
@@ -149,8 +120,6 @@ kernel void draft_select_top16_sharded(
     }
   }
 
-  // Sixteen rounds pop the group-wide best head; the simdgroup bests
-  // alternate between two slots so one barrier per round suffices.
   threadgroup float round_values[2][8];
   threadgroup uint round_ids[2][8];
   for (uint rank = 0; rank < K; ++rank) {
@@ -176,7 +145,6 @@ kernel void draft_select_top16_sharded(
       }
     }
     if (thread_index == rank) {
-      // The empty sentinel stays one.
       partial_ids[group * K + rank] = best_id < params.leading || best_id == 0xffffffffu
                                           ? best_id
                                           : best_id - params.leading + params.trailing;
@@ -187,17 +155,12 @@ kernel void draft_select_top16_sharded(
   }
 }
 
-// Merges the `shards` shard partials of one row (a power of two, 2 to
-// SPLASH_DRAFT_SAMPLING_MOST_SHARDS) into the simdgroup's lanes: each lane
-// holds shards / 2 consecutive entries of one shard's sorted list, the rest
-// of its registers the empty sentinel, and sixteen rounds pop the
-// simdgroup-wide best into rank order, lane `rank` keeping it.
 inline void top16_merge_shards(device const uint *partial_ids,
                                device const float *partial_values,
                                uint row, uint shards, uint lane,
                                thread float &value, thread uint &token) {
-  constexpr uint K = SPLASH_DRAFT_CANDIDATES;
-  constexpr uint MostEntries = SPLASH_DRAFT_SAMPLING_MOST_SHARDS * K / 32;
+  constexpr uint K = SLAVE_DFLASH_CANDIDATES;
+  constexpr uint MostEntries = SLAVE_DFLASH_MAX_SHARDS * K / 32;
   static_assert(K % MostEntries == 0, "a lane's entries are of one shard");
   const uint entries = shards * K / 32;
   const uint origin = row * shards * K + lane * entries;
@@ -222,11 +185,6 @@ inline void top16_merge_shards(device const uint *partial_ids,
   }
 }
 
-// One group per proposal row. Simdgroup 0 merges its candidates and unary
-// scores; simdgroup 1 merges the preceding row (the anchor for row 0). The
-// remaining simdgroups score the 16 x 16 predecessor/candidate edge table in
-// fixed per-lane reduction order. The table follows room for the most shards'
-// partials in partial-values scratch (SelectorBatchParams).
 kernel void draft_select_edges(
     device const uint *partial_ids [[buffer(0)]],
     device float *partial_values [[buffer(1)]],
@@ -235,18 +193,16 @@ kernel void draft_select_edges(
     device const float *hidden [[buffer(4)]],
     device const bfloat *predecessor_codebook [[buffer(5)]],
     device const bfloat *successor_codebook [[buffer(6)]],
-    constant SelectorBatchParams &params [[buffer(7)]],
+    constant DFlashSelectorParams &params [[buffer(7)]],
     uint row [[threadgroup_position_in_grid]],
     uint threads [[threads_per_threadgroup]],
     uint lane [[thread_index_in_simdgroup]],
     uint simd_group [[simdgroup_index_in_threadgroup]]) {
-  constexpr uint Rows = SPLASH_DRAFT_QUERY_ROWS;
-  constexpr uint Positions = SPLASH_DRAFT_PROPOSAL_TOKENS;
-  constexpr uint MostShards = SPLASH_DRAFT_SAMPLING_MOST_SHARDS;
-  constexpr uint Candidates = SPLASH_DRAFT_CANDIDATES;
-  constexpr uint Rank = SPLASH_DRAFT_SELECTOR_RANK;
-  uint batch = row / Positions;
-  uint position = row % Positions;
+  constexpr uint Positions = SLAVE_DFLASH_PROPOSAL_TOKENS;
+  constexpr uint MostShards = SLAVE_DFLASH_MAX_SHARDS;
+  constexpr uint Candidates = SLAVE_DFLASH_CANDIDATES;
+  constexpr uint Rank = SLAVE_DFLASH_SELECTOR_RANK;
+  const uint position = row;
   threadgroup uint successors[Candidates];
   threadgroup uint predecessors[Candidates];
   if (simd_group == 0) {
@@ -259,7 +215,7 @@ kernel void draft_select_edges(
       successors[lane] = token;
     }
   } else if (simd_group == 1) {
-    uint token = params.anchor[batch];
+    uint token = params.anchor;
     if (position > 0) {
       float value;
       top16_merge_shards(partial_ids, partial_values, row - 1, params.shards, lane, value, token);
@@ -269,22 +225,17 @@ kernel void draft_select_edges(
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  // One task is one predecessor and eight of the sixteen candidates, so a
-  // simdgroup issues all its codebook loads at once instead of one cold row
-  // per edge.
   constexpr uint TaskCandidates = 8, Dims = Rank / 32;
   uint tasks = (position > 0 ? Candidates : 1) * (Candidates / TaskCandidates);
   device float *table = partial_values +
-                        ulong(params.lanes) * Positions * MostShards * Candidates +
+                        ulong(Positions) * MostShards * Candidates +
                         ulong(row) * Candidates * Candidates;
   device const float *row_hidden =
-      hidden + (ulong(batch) * Positions + position) * Rank;
+      hidden + ulong(position) * Rank;
   for (uint task = simd_group; task < tasks; task += threads / 32) {
     uint predecessor_index = task / (Candidates / TaskCandidates);
     uint first_candidate =
         task % (Candidates / TaskCandidates) * TaskCandidates;
-    // Ids are produced by the top-k selection and are always in range; the
-    // clamp only keeps a corrupted id inside the codebooks.
     uint safe_predecessor =
         min(predecessors[predecessor_index], params.vocabulary - 1u);
     float context[Dims];
@@ -312,39 +263,22 @@ kernel void draft_select_edges(
   }
 }
 
-// The best-first tree of draft_select_tree (DraftTreeParams). An entry is a
-// step the tree may take, from its parent row to a token one deeper, which
-// grows the tree in the order of its score, the estimate of the path it ends,
-// the earlier entry first among equal ones.
-constant constexpr uint kTreeChildren = SPLASH_TREE_CHILDREN;
-// A lane's rows, a verify block's at most, each a bit of its descendants'
-// ancestors masks (SplashTreeRow).
-constant constexpr uint kTreeRows = SPLASH_TARGET_VERIFY_ROWS;
+constant constexpr uint kTreeChildren = SLAVE_DFLASH_TREE_CHILDREN;
+constant constexpr uint kTreeRows = SLAVE_DFLASH_TARGET_VERIFY_ROWS;
 static_assert(kTreeRows <= 32, "a lane's rows fit its ancestors' masks");
-// An entry's info word: whether its token is a host chain's, its parent row,
-// its proposal position (its depth less one) and its candidate's index.
 constant constexpr uint kTreeChain = 1u << 31;
-// A row, the anchor among them, pushes its draft children once, as a draft
-// step makes it or joins it where a chain token made it, and one chain
-// entry, so no more entries than these are ever pushed.
 constant constexpr uint kTreeEntries = kTreeRows * (kTreeChildren + 1);
 constant constexpr uchar kNoCandidate = 0xff;
-// The token of a row's host chain child where it has none.
 constant constexpr uint kNoChainToken = 0xffffffffu;
 
-// A lane's draft candidates at each proposal position, the probability of
-// each after each predecessor candidate (the anchor for position 0) and the
-// predecessor's kTreeChildren most likely.
 struct TreeLattice {
-  uint ids[SPLASH_DRAFT_PROPOSAL_TOKENS][SPLASH_DRAFT_CANDIDATES];
-  float probability[SPLASH_DRAFT_PROPOSAL_TOKENS][SPLASH_DRAFT_CANDIDATES]
-                   [SPLASH_DRAFT_CANDIDATES];
-  uchar likeliest[SPLASH_DRAFT_PROPOSAL_TOKENS][SPLASH_DRAFT_CANDIDATES]
+  uint ids[SLAVE_DFLASH_PROPOSAL_TOKENS][SLAVE_DFLASH_CANDIDATES];
+  float probability[SLAVE_DFLASH_PROPOSAL_TOKENS][SLAVE_DFLASH_CANDIDATES]
+                   [SLAVE_DFLASH_CANDIDATES];
+  uchar likeliest[SLAVE_DFLASH_PROPOSAL_TOKENS][SLAVE_DFLASH_CANDIDATES]
                  [kTreeChildren];
 };
 
-// The tree's entries in the order pushed. A taken entry's score is
-// -infinity: every open one's, an estimate, is at least 0.
 struct TreeEntries {
   float score[kTreeEntries];
   uint info[kTreeEntries];
@@ -352,12 +286,6 @@ struct TreeEntries {
   uint open;
 };
 
-// A lane's tree as it grows: its rows' tokens, ancestors' masks, parents,
-// depths, whether each lies on its host chain's path (its tokens from the
-// anchor are the chain's first ones), draft probabilities, estimates, caps
-// and keys, and of each row the children its draft drew (their candidate
-// indices, in order; kNoCandidate past them) with each one's cap, and its
-// next position's probabilities (DraftTreeParams).
 struct TreeRows {
   uint token[kTreeRows];
   uint ancestors[kTreeRows];
@@ -367,23 +295,19 @@ struct TreeRows {
   float q[kTreeRows];
   float estimate[kTreeRows];
   float cap[kTreeRows];
-  ulong key[kTreeRows];
   uchar draw[kTreeRows][kTreeChildren];
   float left[kTreeRows][kTreeChildren];
-  float next[kTreeRows][SPLASH_DRAFT_CANDIDATES];
+  float next[kTreeRows][SLAVE_DFLASH_CANDIDATES];
   uint made;
 };
 
-// A new row's record of its children: none yet. The growing simdgroup's lane
-// i clears its entries (draft_select_tree).
 inline void tree_row_clear(threadgroup TreeRows &rows, uint row, uint simd_lane) {
   if (simd_lane < kTreeChildren)
     rows.draw[row][simd_lane] = kNoCandidate;
-  if (simd_lane < SPLASH_DRAFT_CANDIDATES)
+  if (simd_lane < SLAVE_DFLASH_CANDIDATES)
     rows.next[row][simd_lane] = 0.0f;
 }
 
-// Lane 0 of the growing simdgroup appends an entry.
 inline void tree_push(threadgroup TreeEntries &entries, float score, uint info) {
   const uint at = entries.size++;
   entries.score[at] = score;
@@ -391,9 +315,6 @@ inline void tree_push(threadgroup TreeEntries &entries, float score, uint info) 
   ++entries.open;
 }
 
-// The open entry the tree takes next, every lane of the growing simdgroup
-// alike: the largest score, the earliest pushed among equal ones. Lane i
-// looks at entries i, i + 32 and i + 64.
 inline uint tree_next_entry(threadgroup TreeEntries &entries, uint simd_lane) {
   float best = -INFINITY;
   uint at = kTreeEntries;
@@ -410,129 +331,55 @@ inline uint tree_info(bool chain, uint parent, uint position, uint index) {
   return (chain ? kTreeChain : 0u) | parent << 16 | position << 8 | index;
 }
 
-// The estimate of lane l's draft step of probability q at proposal position
-// p (DraftTreeParams), q kept off 0 and 1 for its logit.
-inline float tree_draft_estimate(constant DraftTreeParams &params, uint lane,
+inline float tree_draft_estimate(constant DFlashTreeParams &params,
                                  float q, uint position) {
   q = clamp(q, 1.0e-6f, 1.0f - 1.0e-6f);
-  const float z = params.slope[lane] * log(q / (1.0f - q)) +
-                  params.intercept[lane][position];
+  const float z = params.slope * log(q / (1.0f - q)) +
+                  params.intercept[position];
   return 1.0f / (1.0f + exp(-z));
 }
 
-// A host chain token's agreement with the draft at its depth (0-based):
-// the draft's most likely candidate there, another of its candidates, none,
-// or past its positions.
 inline uint tree_agreement(threadgroup TreeLattice &lattice, uint token,
                            uint depth) {
-  if (depth >= SPLASH_DRAFT_PROPOSAL_TOKENS)
+  if (depth >= SLAVE_DFLASH_PROPOSAL_TOKENS)
     return 3;
   if (token == lattice.ids[depth][0])
     return 0;
-  for (uint i = 1; i < SPLASH_DRAFT_CANDIDATES; ++i)
+  for (uint i = 1; i < SLAVE_DFLASH_CANDIDATES; ++i)
     if (token == lattice.ids[depth][i])
       return 1;
   return 2;
 }
 
-// The rate of a lane's host chain token at depth `depth` (0-based), by its
-// agreement with the draft there.
 inline float tree_chain_rate(threadgroup TreeLattice &lattice,
                              device const uint *chain,
                              device const float *rates, uint depth) {
-  return rates[depth * SPLASH_TREE_AGREEMENTS +
+  return rates[depth * SLAVE_DFLASH_TREE_AGREEMENTS +
                tree_agreement(lattice, chain[depth], depth)];
 }
 
-// The splitmix64 finalizer.
-inline ulong tree_hash(ulong value) {
-  value = (value ^ (value >> 30)) * 0xbf58476d1ce4e5b9ul;
-  value = (value ^ (value >> 27)) * 0x94d049bb133111ebul;
-  return value ^ (value >> 31);
-}
-
-// A row's key from its parent's and its token (DraftTreeParams).
-inline ulong tree_key(ulong parent, uint token) {
-  return tree_hash(parent + 0x9e3779b97f4a7c15ul * (ulong(token) + 1));
-}
-
-// The standard Gumbel of candidate token `token` under a row of key `key`:
-// of a uniform from the top 23 bits k of a hash of the two, (k + 0.5) / 2^23,
-// which fp32 holds exactly, inside (0, 1): with 24 bits the largest rounds to
-// 1, a Gumbel of infinity.
-inline float tree_gumbel(ulong key, uint token) {
-  const ulong value = tree_hash(key ^ 0xd1b54a32d192ed03ul * (ulong(token) + 1));
-  const float uniform = (float(value >> 41) + 0.5f) * 0x1p-23f;
-  return -log(-log(uniform));
-}
-
-// A draft row's entries for its children at the next position, and its
-// record of them (TreeRows): a greedy lane's most likely candidates, q at
-// temperature 1; a sampled lane's draws without replacement from q_T,
-// proportional to q^(1/T), its Gumbel-top-k with the row's key. q_T weighs
-// each candidate against the most likely, exp((log q - log q_max) / T), so
-// that its mass is at least 1 at any temperature, and the draws take its
-// stored values, which the target's tests read: a candidate whose weight
-// underflows is never drawn. The target selects one token after the row, so
-// its children's estimates sum to at most its own: each child's own estimate
-// is at most its cap, what the row's host chain child (`chain_token` at
-// `chain_rate`; none at a rate of 0) and the children drawn before it left of
-// 1 (DraftTreeParams), and the child is estimated at most as the one before
-// it, so that the tree takes a row's children in the order drawn and a cycle
-// verifies a first few of them. A drawn child of the chain's token is the
-// chain's child: its cap is what the others left, and it takes the more of
-// its own estimate and the chain's rate. The rate is the host's, from before
-// any draw, so no row is admitted by its own draws. Before the chain's child
-// counted, on Qwen3.6-35B-A3B's 31K-token code prompts at one and two lanes,
-// a chain's first rows of rate 0.9 or more were estimated 0.983 and 0.984 and
-// retained 0.954 and 0.985 of the time (108 and 328 rows), and the draft rows
-// beside them were estimated 0.202 and 0.193 and retained 0.088 and 0.018 (34
-// and 56 rows): the anchor's children summed to 1.14 to 1.16.
-// One simdgroup expands the row: lane i takes candidate i, the scalars stay
-// uniform across its lanes, and lane 0 alone writes the row's record and its
-// entries (draft_select_tree).
 inline void tree_expand(threadgroup TreeLattice &lattice,
                         threadgroup TreeEntries &entries, threadgroup TreeRows &rows,
-                        constant DraftTreeParams &params, uint lane,
+                        constant DFlashTreeParams &params,
                         uint children, uint row, uint position,
                         uint predecessor, float score, uint chain_token,
                         float chain_rate, uint simd_lane) {
-  constexpr uint Candidates = SPLASH_DRAFT_CANDIDATES;
+  constexpr uint Candidates = SLAVE_DFLASH_CANDIDATES;
   static_assert(Candidates <= 32, "a candidate a lane");
   threadgroup const float *q = lattice.probability[position][predecessor];
-  const float temperature = params.temperature[lane];
   const bool candidate = simd_lane < Candidates;
   const float own_q = candidate ? q[simd_lane] : 0.0f;
-  const float top = simd_max(own_q);
-  const float weight = !candidate                                 ? 0.0f
-                       : temperature == 0.0f || !(own_q > 0.0f) ? own_q
-                                                                 : exp((log(own_q) - log(top)) / temperature);
-  const float probability = weight / simd_sum(weight);
+  const float probability = own_q / simd_sum(own_q);
   if (candidate)
     rows.next[row][simd_lane] = probability;
-  const float key = candidate && temperature > 0.0f && probability > 0.0f
-                        ? log(probability) + tree_gumbel(rows.key[row], lattice.ids[position][simd_lane])
-                        : -INFINITY;
-  uint taken = 0;
   float bound = score, left = 1.0f - chain_rate, reserved = chain_rate;
   for (uint child = 0; child < children; ++child) {
-    uint drawn = Candidates;
-    if (temperature == 0.0f) {
-      const uint likeliest = lattice.likeliest[position][predecessor][child];
-      drawn = q[likeliest] > 0.0f ? likeliest : drawn;
-    } else {
-      // The largest key of the candidates not drawn yet, the lowest index
-      // among equal ones.
-      const float open = taken & (1u << simd_lane) ? -INFINITY : key;
-      const float best = simd_max(open);
-      drawn = best > -INFINITY ? simd_min(open == best ? simd_lane : Candidates) : Candidates;
-    }
-    if (drawn == Candidates)
+    const uint drawn = lattice.likeliest[position][predecessor][child];
+    if (!(q[drawn] > 0.0f))
       return;
-    taken |= 1u << drawn;
     const bool joins_chain = lattice.ids[position][drawn] == chain_token;
     const float cap = joins_chain ? left + reserved : left;
-    const float own = min(tree_draft_estimate(params, lane, simd_shuffle(probability, ushort(drawn)), position), cap);
+    const float own = min(tree_draft_estimate(params, simd_shuffle(probability, ushort(drawn)), position), cap);
     left = joins_chain ? cap - max(own, reserved) : left - own;
     reserved = joins_chain ? 0.0f : reserved;
     bound = min(bound, score * own);
@@ -544,8 +391,6 @@ inline void tree_expand(threadgroup TreeLattice &lattice,
   }
 }
 
-// The cap of the step row `parent` drew to its candidate `index`
-// (tree_expand).
 inline float tree_cap(threadgroup TreeRows &rows, uint parent, uint index) {
   for (uint child = 0; child < kTreeChildren; ++child)
     if (rows.draw[parent][child] == index)
@@ -553,25 +398,6 @@ inline float tree_cap(threadgroup TreeRows &rows, uint parent, uint index) {
   return 1.0f;
 }
 
-// One group per lane builds its tree (DraftTreeParams). Its threads first
-// take, for every proposal position and predecessor candidate (the anchor
-// for position 0), the probabilities of the position's candidates (the
-// softmax at temperature 1 of their unary scores plus the edges from the
-// predecessor, the table draft_select_edges left in the partial-values
-// scratch, each sum softcapped where the draft takes its head's softcap) and
-// the predecessor's most likely, the lowest index first among
-// equal scores, as the chain walk chose; thread 0 then grows the tree. Rows
-// are written in the order the tree takes them, lane l's from row l *
-// SPLASH_TARGET_VERIFY_ROWS, so a row's parent comes before it and its
-// estimate is at most its parent's; sizes holds each lane's rows. A row's
-// draft probability (scores' x) is that of the draft step that made it, or
-// joined it where a lookup chain's token made it, its token's among the
-// candidates after its parent's; -1 for a chain row no draft step joined;
-// its estimate is scores' y, and the cap of that draft step its caps entry
-// (1 for a row it has no draft probability of). Of each row it also writes the candidate indices of the
-// children it drew, in order (draws, kNoCandidate past them), and its next
-// position's probabilities (next), which a sampled verify row's selection
-// tests (decode_sample_vocabulary_draw).
 kernel void draft_select_tree(
     device const uint *candidates [[buffer(0)]],
     device const float *unary [[buffer(1)]],
@@ -579,43 +405,35 @@ kernel void draft_select_tree(
     device const uint *chain_tokens [[buffer(3)]],
     device const float *chain_rates [[buffer(4)]],
     device uint *tokens [[buffer(5)]],
-    device SplashTreeRow *tree [[buffer(6)]],
+    device DFlashTreeRow *tree [[buffer(6)]],
     device float2 *scores [[buffer(7)]],
     device uint *sizes [[buffer(8)]],
-    device uchar *draws [[buffer(9)]],
-    device float *next [[buffer(10)]],
-    device float *caps [[buffer(11)]],
-    constant DraftTreeParams &params [[buffer(12)]],
-    uint lane [[threadgroup_position_in_grid]],
+    device float *caps [[buffer(9)]],
+    constant DFlashTreeParams &params [[buffer(10)]],
     uint thread_index [[thread_index_in_threadgroup]],
     uint simd_lane [[thread_index_in_simdgroup]],
     uint simd_group [[simdgroup_index_in_threadgroup]]) {
-  constexpr uint Positions = SPLASH_DRAFT_PROPOSAL_TOKENS;
-  constexpr uint MostShards = SPLASH_DRAFT_SAMPLING_MOST_SHARDS;
-  constexpr uint Candidates = SPLASH_DRAFT_CANDIDATES;
+  constexpr uint Positions = SLAVE_DFLASH_PROPOSAL_TOKENS;
+  constexpr uint MostShards = SLAVE_DFLASH_MAX_SHARDS;
+  constexpr uint Candidates = SLAVE_DFLASH_CANDIDATES;
   threadgroup TreeLattice lattice;
   threadgroup TreeEntries entries;
   threadgroup TreeRows rows;
 
-  const ulong origin = ulong(lane) * Positions * Candidates;
-  if (thread_index < params.depth[lane] * Candidates) {
+  if (thread_index < params.depth * Candidates) {
     const uint position = thread_index / Candidates;
     const uint predecessor = thread_index % Candidates;
-    lattice.ids[position][predecessor] = candidates[origin + thread_index];
-    // Position 0 follows the anchor alone.
+    lattice.ids[position][predecessor] = candidates[thread_index];
     if (position > 0 || predecessor == 0) {
       device const float *edges =
           partial_values +
-          ulong(params.lanes) * Positions * MostShards * Candidates +
-          ((ulong(lane) * Positions + position) * Candidates + predecessor) *
+          ulong(Positions) * MostShards * Candidates +
+          (ulong(position) * Candidates + predecessor) *
               Candidates;
-      // A softcapped head's draft takes the softcap on each sum, its tanh the
-      // precise one, as the reference computes it, and a candidate of no
-      // logit (-inf) stays none (DraftTreeParams).
       const float softcap = params.softcap;
       float score[Candidates];
       for (uint i = 0; i < Candidates; ++i) {
-        const float sum = unary[origin + position * Candidates + i] + edges[i];
+        const float sum = unary[position * Candidates + i] + edges[i];
         score[i] = softcap > 0.0f && sum > -INFINITY ? softcap * precise::tanh(sum / softcap) : sum;
       }
       float best = score[0];
@@ -643,46 +461,37 @@ kernel void draft_select_tree(
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  constexpr uint Rows = SPLASH_TARGET_VERIFY_ROWS;
+  constexpr uint Rows = SLAVE_DFLASH_TARGET_VERIFY_ROWS;
   static_assert(Rows <= 32, "a made row a lane");
-  // The first simdgroup grows the tree: its lanes find the next entry
-  // together (tree_next_entry) and take a candidate or a made row of each
-  // step's work, and lane 0 alone writes the entries and a row's scalars,
-  // each write seen by the others past the simdgroup barrier after it.
   if (simd_group == 0) {
-    device const uint *chain =
-        chain_tokens + ulong(lane) * SPLASH_TREE_CHAIN_TOKENS;
-    device const float *rates = chain_rates + ulong(lane) *
-                                                  SPLASH_TREE_CHAIN_TOKENS *
-                                                  SPLASH_TREE_AGREEMENTS;
-    const uint children = params.children[lane];
-    const uint deepest = params.depth[lane], chained = params.chain[lane];
+    device const uint *chain = chain_tokens;
+    device const float *rates = chain_rates;
+    const uint children = params.children;
+    const uint deepest = params.depth, chained = params.chain;
     if (simd_lane == 0) {
       entries.size = 0;
       entries.open = 0;
       rows.made = 1;
-      rows.token[0] = params.anchor[lane];
+      rows.token[0] = params.anchor;
       rows.ancestors[0] = 1;
-      rows.parent[0] = SPLASH_TREE_ROOT;
+      rows.parent[0] = SLAVE_DFLASH_TREE_ROOT;
       rows.depth[0] = 0;
       rows.on_chain[0] = true;
       rows.q[0] = 1.0f;
       rows.estimate[0] = 1.0f;
       rows.cap[0] = 1.0f;
-      rows.key[0] = ulong(params.noise[lane][1]) << 32 | params.noise[lane][0];
     }
     tree_row_clear(rows, 0, simd_lane);
     simdgroup_barrier(mem_flags::mem_threadgroup);
     if (deepest > 0) {
       const float rate =
           chained ? tree_chain_rate(lattice, chain, rates, 0) : 0.0f;
-      tree_expand(lattice, entries, rows, params, lane, children, 0, 0, 0, 1.0f,
+      tree_expand(lattice, entries, rows, params, children, 0, 0, 0, 1.0f,
                   chained ? chain[0] : kNoChainToken, rate, simd_lane);
       if (chained && simd_lane == 0)
         tree_push(entries, rate, tree_info(true, 0, 0, 0));
       simdgroup_barrier(mem_flags::mem_threadgroup);
     }
-    // No more rows than the tokens a walk of the tree may retain.
     const uint most = min(Rows, deepest + 1);
     while (entries.open && rows.made < most) {
       const uint taken = tree_next_entry(entries, simd_lane);
@@ -699,13 +508,8 @@ kernel void draft_select_tree(
       const uint position = (info >> 8) & 0xffu, index = info & 0xffu;
       const uint token =
           from_chain ? chain[position] : lattice.ids[position][index];
-      // A greedy lane takes no row of a stop token, which would add no token
-      // (DraftTreeParams).
-      const bool stop = stop_token(params.stop_tokens, token);
-      if (stop && params.temperature[lane] == 0.0f)
+      if (stop_token(params.stop_tokens, token))
         continue;
-      // A token path the tree holds already gains no row: lane i looks at
-      // made row i + 1.
       const uint made = rows.made, other = simd_lane + 1;
       const uint same = simd_min(other < made && rows.parent[other] == parent && rows.token[other] == token
                                      ? other
@@ -721,31 +525,21 @@ kernel void draft_select_tree(
           rows.depth[row] = ushort(position + 1);
           rows.on_chain[row] = rows.on_chain[parent] && position < chained &&
                                token == chain[position];
-          // A row a host chain token made is no draft step: its estimate is
-          // the chain's, and it has no draft probability.
           rows.q[row] = from_chain ? -1.0f : rows.next[parent][index];
           rows.estimate[row] = score;
           rows.cap[row] = from_chain ? 1.0f : tree_cap(rows, parent, index);
-          rows.key[row] = tree_key(rows.key[parent], token);
         }
         tree_row_clear(rows, row, simd_lane);
       } else if (!from_chain && rows.q[row] < 0.0f && simd_lane == 0) {
-        // A draft step that joins a lookup chain's row labels the draft's
-        // calibration like any draft row: such rows, which the draft's top
-        // candidate often is, the target accepted 97-100% of the time in
-        // decode traces (model::LookupAcceptance::kPrior), and the fit
-        // without them learns from the draft's other rows alone.
         rows.q[row] = rows.next[parent][index];
         rows.cap[row] = tree_cap(rows, parent, index);
       }
       simdgroup_barrier(mem_flags::mem_threadgroup);
-      // The row's children lie a step deeper, and none past a stop.
-      if (stop || position + 1 >= deepest)
+      if (position + 1 >= deepest)
         continue;
-      // A row on the chain's path has the chain's next token for a child.
       const bool chain_child = rows.on_chain[row] && position + 1 < chained;
       if (!from_chain && position + 1 < Positions)
-        tree_expand(lattice, entries, rows, params, lane, children, row,
+        tree_expand(lattice, entries, rows, params, children, row,
                     position + 1, index, score,
                     chain_child ? chain[position + 1] : kNoChainToken,
                     chain_child ? tree_chain_rate(lattice, chain, rates,
@@ -759,27 +553,21 @@ kernel void draft_select_tree(
       simdgroup_barrier(mem_flags::mem_threadgroup);
     }
     if (simd_lane == 0)
-      sizes[lane] = rows.made;
+      sizes[0] = rows.made;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (thread_index < rows.made) {
-    const ulong at = ulong(lane) * Rows + thread_index;
+    const uint at = thread_index;
     tokens[at] = rows.token[thread_index];
     tree[at] = {rows.ancestors[thread_index], rows.parent[thread_index],
                 rows.depth[thread_index]};
     scores[at] = float2(rows.q[thread_index], rows.estimate[thread_index]);
     caps[at] = rows.cap[thread_index];
-    for (uint child = 0; child < kTreeChildren; ++child)
-      draws[at * kTreeChildren + child] = rows.draw[thread_index][child];
-    for (uint i = 0; i < Candidates; ++i)
-      next[at * Candidates + i] = rows.next[thread_index][i];
   }
 }
 
-// Slave's contiguous KV stores use physical row addresses. RoPE positions
-// carry logical depth; the optional sparse mask is expressed in that depth.
 kernel void sm_tree_mask(device half *out, device const int *positions,
-    device const SplashTreeRow *tree, device const half *base,
+    device const DFlashTreeRow *tree, device const half *base,
     constant uint *a, uint2 p [[thread_position_in_grid]]) {
     if (p.x>=a[0] || p.y>=a[1]) return;
     int start=positions[0], logical=int(p.x);
@@ -817,10 +605,6 @@ kernel void sm_tree_commit(device int *out, device uchar *data, device const int
     else sm_tree_commit_rows((device uint*)data,control,a,col);
     if(col==0) *out=0;
 }
-// Each descriptor owns 256 disjoint columns of one state tensor. The
-// selected rows are first read into registers before any compacting store.
-// Fields occupy disjoint ranges of the shared state buffer; no cross-field
-// synchronization or floating-point arithmetic is required.
 kernel void sm_tree_commit_batch(device int *out,device uchar *storage,device const int *control,
     device const uint *descriptors,uint group [[threadgroup_position_in_grid]],uint tid [[thread_index_in_threadgroup]]) {
     device const uint*d=descriptors+ulong(group)*8;
@@ -833,12 +617,9 @@ kernel void sm_tree_commit_batch(device int *out,device uchar *storage,device co
     if(group==0&&tid==0)*out=0;
 }
 
-// Historical complete pools are shared. Only pools completed on this node's
-// branch are recomputed, with the same half storage/RMSNorm/RoPE as QSA's
-// ordinary pool update. No speculative sibling enters persistent index state.
 kernel void sm_tree_index_scores(device float *out, device const float *scores,
     device const float *query, device const float *current, device const half *ring,
-    device const float *gamma, device const int *positions, device const SplashTreeRow *tree,
+    device const float *gamma, device const int *positions, device const DFlashTreeRow *tree,
     constant uint *a, uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
     uint groups=a[0],heads=a[1],capacity=a[2],ratio=a[3],rot=a[4];
@@ -887,7 +668,7 @@ kernel void sm_tree_index_scores(device float *out, device const float *scores,
     }
 }
 kernel void sm_tree_cells(device int *out, device const int *selected, device const int *positions,
-    device const SplashTreeRow *tree, constant uint *a, uint2 p [[thread_position_in_grid]]) {
+    device const DFlashTreeRow *tree, constant uint *a, uint2 p [[thread_position_in_grid]]) {
     if(p.x>=a[0] || p.y>=a[1])return;
     int cell=selected[ulong(p.y)*a[0]+p.x],start=positions[0];
     if(cell>=start) {

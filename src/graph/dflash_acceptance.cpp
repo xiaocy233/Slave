@@ -1,22 +1,18 @@
-// Adapted from Splash (Apache-2.0); see src/graph/splash/ORIGIN.md and LICENSE.
-#include "VerifyBudget.hpp"
+#include "dflash_acceptance.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
-#include <functional>
 #include <stdexcept>
 
-namespace splash::model {
+namespace slave::native {
 namespace {
 
-constexpr uint32_t kParameters = 1 + VerifyBudget::kPositions;
+constexpr uint32_t kParameters = 1 + DFlashAcceptance::kPositions;
 constexpr uint32_t kIterations = 16;
 
 using Parameters = std::array<double, kParameters>;
 
-// x with h x = g for a positive definite h, by Gaussian elimination with
-// partial pivoting: the Newton step of the acceptance fit.
 Parameters solve(std::array<Parameters, kParameters> h, Parameters g) noexcept {
   for (size_t column = 0; column < kParameters; ++column) {
     size_t pivot = column;
@@ -47,53 +43,46 @@ double logit(double p) {
   return std::log(p / (1.0 - p));
 }
 
-bool valid(const VerifyBudget::Label &label) {
-  return label.position < VerifyBudget::kPositions && std::isfinite(label.feature) && label.cap >= 0.0F &&
+bool valid(const DFlashAcceptance::Label &label) {
+  return label.position < DFlashAcceptance::kPositions && std::isfinite(label.feature) && label.cap >= 0.0F &&
          label.cap <= 1.0F;
 }
 
-Parameters parametersOf(const VerifyBudget::Acceptance &acceptance) {
+Parameters parametersOf(const DFlashAcceptance::Acceptance &acceptance) {
   Parameters parameters{acceptance.slope};
-  for (uint32_t position = 0; position < VerifyBudget::kPositions; ++position)
+  for (uint32_t position = 0; position < DFlashAcceptance::kPositions; ++position)
     parameters[1 + position] = acceptance.intercepts[position];
   return parameters;
 }
 
-// Whether a label's cap bounds its chance at logit z: then the chance is the
-// cap's, whatever the parameters.
-bool capped(const VerifyBudget::Label &label, double z) { return label.cap < 1.0F && z > logit(label.cap); }
+bool capped(const DFlashAcceptance::Label &label, double z) { return label.cap < 1.0F && z > logit(label.cap); }
 
-// The negative log posterior, up to a constant.
-double objective(std::span<const VerifyBudget::Label> labels, const Parameters &theta,
+double objective(std::span<const DFlashAcceptance::Label> labels, const Parameters &theta,
                  const Parameters &prior) {
   double value = 0.0;
-  for (const VerifyBudget::Label &label : labels) {
+  for (const DFlashAcceptance::Label &label : labels) {
     const double z = theta[0] * label.feature + theta[1 + label.position];
     if (capped(label, z)) {
       const double cap = std::clamp(double(label.cap), 1.0e-6, 1.0 - 1.0e-6);
       value -= label.accepted ? std::log(cap) : std::log1p(-cap);
       continue;
     }
-    // log(1 + e^-margin), the label's negative log-likelihood, stably.
     const double margin = label.accepted ? z : -z;
     value += margin > 0.0 ? std::log1p(std::exp(-margin)) : -margin + std::log1p(std::exp(margin));
   }
   for (uint32_t i = 0; i < kParameters; ++i)
-    value += 0.5 * VerifyBudget::priorPrecision(i) * (theta[i] - prior[i]) * (theta[i] - prior[i]);
+    value += 0.5 * DFlashAcceptance::priorPrecision(i) * (theta[i] - prior[i]) * (theta[i] - prior[i]);
   return value;
 }
 
-} // namespace
+}
 
-std::vector<VerifyBudget::Label> VerifyBudget::treeLabels(std::span<const uint32_t> tokens,
-                                                         std::span<const ops::TreeRow> rows,
+std::vector<DFlashAcceptance::Label> DFlashAcceptance::treeLabels(std::span<const uint32_t> tokens,
+                                                         std::span<const DFlashTreeRow> rows,
                                                          std::span<const float> scores, std::span<const float> caps,
                                                          std::span<const uint32_t> selections) {
   if (rows.empty() || tokens.size() != rows.size() || scores.size() != 2 * rows.size() || caps.size() != rows.size())
-    throw std::invalid_argument("invalid verify budget tree");
-  // Each row's place on the walk's path, the index of its selection (and its
-  // depth); none for a row off it. A row under the path's row at place i is a
-  // proposal at position i.
+    throw std::invalid_argument("invalid DFlash tree");
   constexpr uint32_t kOff = UINT32_MAX;
   std::vector<uint32_t> place(rows.size(), kOff);
   place[0] = 0;
@@ -101,7 +90,7 @@ std::vector<VerifyBudget::Label> VerifyBudget::treeLabels(std::span<const uint32
   for (size_t row = 1; row < rows.size(); ++row) {
     const uint32_t parent = rows[row].parent;
     if (parent >= row)
-      throw std::invalid_argument("invalid verify budget tree");
+      throw std::invalid_argument("invalid DFlash tree");
     const uint32_t at = place[parent];
     if (at == kOff || at >= selections.size())
       continue;
@@ -115,43 +104,30 @@ std::vector<VerifyBudget::Label> VerifyBudget::treeLabels(std::span<const uint32
   return labels;
 }
 
-void VerifyBudget::observe(std::span<const Lane> lanes) {
-  if (lanes.empty() || lanes.size() > kLanes)
-    throw std::invalid_argument("invalid verify budget cycle");
-  for (const Lane &lane : lanes)
-    for (const Label &label : lane.labels)
-      if (!valid(label))
-        throw std::invalid_argument("invalid verify budget label");
-  for (const Lane &lane : lanes) {
-    std::vector<Label> &kept = labels_[lane.samples];
-    size_t &next = next_[lane.samples];
-    for (const Label &label : lane.labels) {
-      if (kept.size() < kLabels) {
-        kept.push_back(label);
-      } else {
-        kept[next] = label;
-        next = (next + 1) % kLabels;
-      }
-    }
-  }
-  if (++cycles_ % kRefitCycles == 0)
-    for (const bool samples : {false, true})
-      if (!labels_[samples].empty())
-        acceptance_[samples] = fit(labels(samples), acceptance_[samples]);
-}
-
-std::vector<VerifyBudget::Label> VerifyBudget::labels(bool samples) const {
-  const std::vector<Label> &kept = labels_[samples];
-  const auto split = kept.begin() + static_cast<std::ptrdiff_t>(next_[samples]);
-  std::vector<Label> ordered(split, kept.end());
-  ordered.insert(ordered.end(), kept.begin(), split);
-  return ordered;
-}
-
-VerifyBudget::Acceptance VerifyBudget::fit(std::span<const Label> labels, const Acceptance &start) {
+void DFlashAcceptance::observe(std::span<const Label> labels) {
   for (const Label &label : labels)
     if (!valid(label))
-      throw std::invalid_argument("invalid verify budget label");
+      throw std::invalid_argument("invalid DFlash acceptance label");
+  for (const Label &label : labels) {
+    if (labels_.size() < kLabels) {
+      labels_.push_back(label);
+    } else {
+      labels_[next_] = label;
+      next_ = (next_ + 1) % kLabels;
+    }
+  }
+  if (++cycles_ % kRefitCycles || labels_.empty()) return;
+  if (next_ == 0) {
+    acceptance_ = fit(labels_, acceptance_);
+  } else {
+    const auto split = labels_.begin() + static_cast<std::ptrdiff_t>(next_);
+    std::vector<Label> ordered(split, labels_.end());
+    ordered.insert(ordered.end(), labels_.begin(), split);
+    acceptance_ = fit(ordered, acceptance_);
+  }
+}
+
+DFlashAcceptance::Acceptance DFlashAcceptance::fit(std::span<const Label> labels, const Acceptance &start) {
   const Parameters prior = parametersOf(kPrior);
   Parameters theta = parametersOf(start);
   double current = objective(labels, theta, prior);
@@ -178,7 +154,6 @@ VerifyBudget::Acceptance VerifyBudget::fit(std::span<const Label> labels, const 
       hessian[i][i] += priorPrecision(i);
     }
     const Parameters step = solve(hessian, gradient);
-    // Damped: the Newton step, halved until the objective does not grow.
     Parameters next{};
     double value = current, scale = 1.0;
     bool moved = false;
@@ -204,4 +179,4 @@ VerifyBudget::Acceptance VerifyBudget::fit(std::span<const Label> labels, const 
   return result;
 }
 
-} // namespace splash::model
+}

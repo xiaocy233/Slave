@@ -418,8 +418,6 @@ extern "C" bool sm_device_has_dflash_ring(void) {
     const auto &m = mpp_state();
     return m.dflash_ring_pack && m.dflash_ring_split && m.dflash_ring_reduce;
 }
-// Same discovery as Splash MetalBackend::gpuCoreCountForDevice. No GPU work
-// is submitted to choose the selector's grid.
 extern "C" unsigned sm_dflash_selector_shards(void) {
     static const unsigned shards = [] {
         id<MTLDevice> device = MTLCreateSystemDefaultDevice();
@@ -790,8 +788,8 @@ extern "C" void slave_metal_encode(ggml_metal_encoder_t encoder, const ggml_tens
         bind(3, 5, offsetof(DFlashTreeRequest, chain)); bind(4, 5, offsetof(DFlashTreeRequest, chain_rates));
         bind(5, 0, offsetof(DFlashTreeResult, tree_tokens)); bind(6, 0, offsetof(DFlashTreeResult, tree_rows));
         bind(7, 0, offsetof(DFlashTreeResult, scores)); bind(8, 0, offsetof(DFlashTreeResult, size));
-        bind(9, 0, w.draws); bind(10, 0, w.next); bind(11, 0, offsetof(DFlashTreeResult, caps));
-        bind(12, 5, offsetof(DFlashTreeRequest, tree));
+        bind(9, 0, offsetof(DFlashTreeResult, caps));
+        bind(10, 5, offsetof(DFlashTreeRequest, tree));
         [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         return;
     }

@@ -17,8 +17,8 @@
 #ifdef SLAVE_HAS_CUDA
 #include "graph/cuda_tree.hpp"
 #endif
-#include "graph/splash/VerifyBudget.hpp"
-#include "graph/splash/LookupProposals.hpp"
+#include "graph/dflash_acceptance.hpp"
+#include "graph/dflash_lookup.hpp"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -254,8 +254,9 @@ struct Session::State {
     bool grow_q4_context = false, compact_q4 = false;
     int allocated_prefill = 0, expert_workspace_rows = 0, trim_experts_above = 0;
     bool tree_dflash = false;
-    splash::model::VerifyBudget tree_acceptance;
-    splash::model::LookupAcceptance tree_lookup_acceptance;
+    std::optional<LookupIndex> tree_lookup;
+    DFlashAcceptance tree_acceptance;
+    LookupAcceptance tree_lookup_acceptance;
     HardwareOffloadPlan hw_plan{};
     AutotuneController autotune{};
     uint64_t last_decode_cpu_assignments = 0;
@@ -363,7 +364,7 @@ struct Session::State {
                         throw std::invalid_argument("DFlash tree requires GPU execution; use --dflash-strategy linear on CPU");
                     if (o.cpu_kv || cb.host_kv || cb.place)
                         throw std::invalid_argument("DFlash tree requires GPU KV and internal expert placement; use --dflash-strategy linear");
-                    if (width < 1 || width > int(SPLASH_DRAFT_PROPOSAL_TOKENS))
+                    if (width < 1 || width > int(SLAVE_DFLASH_PROPOSAL_TOKENS))
                         throw std::invalid_argument("DFlash2 tree requires --draft-tokens in [1, 7]");
                     tree_dflash = true;
                     if (!o.kv_ssd_dir.empty() || cb.keep)
@@ -916,6 +917,16 @@ struct Session::State {
         return false;
 #endif
     }
+    void clear_history() {
+        history.clear();
+        sampler.reset();
+        tree_lookup.reset();
+        position = 0;
+        rollback = 0;
+        deferred_rows = 0;
+        started = false;
+        faulted = false;
+    }
     void reset() {
         target->wait_ple_prefetch();
         if (devices.gpu)
@@ -932,13 +943,7 @@ struct Session::State {
             target->release_plans();
             if (draft) draft->release_plans();
         }
-        history.clear();
-        sampler.reset();
-        position = 0;
-        rollback = 0;
-        deferred_rows = 0;
-        started = false;
-        faulted = false;
+        clear_history();
         last_parsed = {};
     }
     void reset_for_trial(int prefetch, int cpu_cap) {
@@ -957,13 +962,7 @@ struct Session::State {
             split->prepare_tuning_round(0, false, false, -1);
             split->set_tuning_policy(prefetch, cpu_cap, /*fixed_policy=*/true, /*tunable_graph=*/true);
         }
-        history.clear();
-        sampler.reset();
-        position = 0;
-        rollback = 0;
-        deferred_rows = 0;
-        started = false;
-        faulted = false;
+        clear_history();
     }
     slave_result append(const std::string &text, int limit, std::string_view tools_override = {},
                         std::string_view effort_override = {}, std::string_view role = "user");
@@ -1269,11 +1268,10 @@ slave_result Session::State::append(const std::string &text, int limit, std::str
     const float min_confidence = o.draft_min_p;
     SuffixPolicy suffix_policy;
     if (split) split->decode_io(drafter && drafter->architecture.dflash2());
-    splash::model::LookupIndex tree_lookup;
     // The vocabulary does not change between rounds. Avoid scanning all
     // 248k entries every time the GPU tree selector is prepared.
-    std::array<uint32_t, SPLASH_STOP_TOKENS> tree_stop_tokens;
-    tree_stop_tokens.fill(SPLASH_NO_TOKEN);
+    std::array<uint32_t, SLAVE_DFLASH_STOP_TOKENS> tree_stop_tokens;
+    tree_stop_tokens.fill(SLAVE_DFLASH_NO_TOKEN);
     if (tree_dflash) {
         size_t stops = 0;
         for (int token = 0; token < vocab.size(); ++token) if (vocab.stop(token)) {
@@ -1281,7 +1279,6 @@ slave_result Session::State::append(const std::string &text, int limit, std::str
             tree_stop_tokens[stops++] = uint32_t(token);
         }
     }
-    size_t tree_history_seen = 0;
     while (active && int(history.size()) < prompt + limit) {
 
         const auto round_start = Clock::now();
@@ -1313,26 +1310,25 @@ slave_result Session::State::append(const std::string &text, int limit, std::str
         bool seeded_mtp = false;
         std::vector<int> block{anchor}, picks;
         if (tree_dflash && k > 0) {
-            using namespace splash::model;
-            std::vector<uint32_t> added(history.begin() + tree_history_seen, history.end());
-            tree_lookup.append(added);
-            tree_history_seen = history.size();
+            // History includes the pending anchor but never rejected tree rows.
+            // A short reply can skip tree verification entirely between updates.
+            if (!tree_lookup) tree_lookup.emplace();
+            tree_lookup->appendCommitted(history);
             native::DFlashTreeRequest request{};
-            const auto &calibration = tree_acceptance.acceptance(false);
-            request.tree.lanes = 1;
-            request.tree.depth[0] = uint32_t(k);
-            request.tree.children[0] = 4;
-            request.tree.slope[0] = calibration.slope;
-            std::copy(calibration.intercepts.begin(), calibration.intercepts.end(), request.tree.intercept[0]);
+            const auto &calibration = tree_acceptance.acceptance();
+            request.tree.depth = uint32_t(k);
+            request.tree.children = SLAVE_DFLASH_TREE_CHILDREN;
+            request.tree.slope = calibration.slope;
+            std::copy(calibration.intercepts.begin(), calibration.intercepts.end(), request.tree.intercept);
             std::copy(tree_stop_tokens.begin(), tree_stop_tokens.end(), request.tree.stop_tokens);
-            auto chain = tree_lookup.proposals(request.tree.depth[0]);
-            request.tree.chain[0] = uint32_t(chain.size());
+            auto chain = tree_lookup->proposals(request.tree.depth);
+            request.tree.chain = uint32_t(chain.size());
             std::copy(chain.begin(), chain.end(), request.chain);
-            const uint32_t match_length = tree_lookup.match().length;
+            const uint32_t match_length = tree_lookup->match().length;
             for (unsigned depth = 0; depth < chain.size(); ++depth)
-                for (unsigned agreement = 0; agreement < 4; ++agreement)
-                    request.chain_rates[depth * 4 + agreement] = tree_lookup_acceptance.rate(
-                        false, match_length, depth, LookupAgreement(agreement));
+                for (unsigned agreement = 0; agreement < LookupAcceptance::kAgreements; ++agreement)
+                    request.chain_rates[depth * LookupAcceptance::kAgreements + agreement] = tree_lookup_acceptance.rate(
+                        match_length, depth, LookupAgreement(agreement));
             draft->memory.tree_request = request;
             const bool subset = use_static_draft_subset() && native::DFlashVocabulary::use_subset(history);
             block.resize(k + 1, mask);
@@ -1340,7 +1336,7 @@ slave_result Session::State::append(const std::string &text, int limit, std::str
             auto packed = draft->run(subset ? Pass::ProposeTreeSubset : Pass::ProposeTree, position, 0, block);
 
 #ifdef SLAVE_HAS_CUDA
-            request.tree.anchor[0] = uint32_t(anchor);
+            request.tree.anchor = uint32_t(anchor);
             const auto tree = native::cuda_select_tree(packed, request);
 #else
             native::DFlashTreeResult tree{};
@@ -1384,14 +1380,14 @@ slave_result Session::State::append(const std::string &text, int limit, std::str
 
             std::vector<uint32_t> selected;
             for (int row : path) selected.push_back(uint32_t(picks.at(row)));
-            VerifyBudget::Lane labels{false, VerifyBudget::treeLabels(
+            const auto labels = DFlashAcceptance::treeLabels(
                 {tree.tree_tokens, tree.size}, {tree.tree_rows, tree.size},
-                {tree.scores, 2 * tree.size}, {tree.caps, tree.size}, selected)};
-            tree_acceptance.observe(std::span<const VerifyBudget::Lane>(&labels, 1));
+                {tree.scores, 2 * tree.size}, {tree.caps, tree.size}, selected);
+            tree_acceptance.observe(labels);
             if (!chain.empty()) {
                 const auto outcome = lookupOutcome(chain, {tree.tree_tokens, tree.size},
                     {tree.tree_rows, tree.size}, tree.size, selected, tree.candidates);
-                tree_lookup_acceptance.observe(false, match_length, outcome.verified, outcome.accepted);
+                tree_lookup_acceptance.observe(match_length, outcome.verified, outcome.accepted);
             }
             autotune.finish_round(rounds, physical, int(path.size()), ms * 1000);
 

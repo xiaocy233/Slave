@@ -1,16 +1,9 @@
-// DFlash few-row projections. The 16x32x16 matrix fragment and the eight
-// interleaved K partitions follow Splash's gguf_matrix_tile.h and
-// linear_gguf_matrix.metal (Apache-2.0; see cmake/LICENSE.splash.txt).
-// Adaptation: read BF16 GGUF rows directly, without quantization or a persistent
-// weight copy. Cooperative-tensor indices describe the device's lane layout.
 #include <metal_stdlib>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 using namespace metal;
 using namespace mpp::tensor_ops;
 #pragma clang fp reassociate(off)
 
-// Splash AF4G64: one plane address per lane, four column chunks feeding both
-// K16 steps. Scale/bias and each packed word are loaded once per K32 group.
 kernel void sm_dflash_project_af4(device bfloat *input [[buffer(0)]],
                                  device const uchar *weight [[buffer(1)]],
                                  device float *output [[buffer(2)]],
@@ -71,10 +64,6 @@ kernel void sm_dflash_project_af4(device bfloat *input [[buffer(0)]],
     }
 }
 
-// Context injection: four independent M16 accumulators share each decoded
-// AF4 weight group, following Splash matrix_sums<...,4>. Each row keeps the
-// M16 K/reduction order. Guard absent fragments before any input access;
-// the input allocation is only rounded to 16, not 64 rows.
 kernel void sm_dflash_project_af4_m64(device bfloat *input [[buffer(0)]],
                                  device const uchar *weight [[buffer(1)]],
                                  device float *output [[buffer(2)]],
@@ -213,7 +202,6 @@ kernel void sm_dflash_project_bf16(device bfloat *input [[buffer(0)]],
     }
 }
 
-// Losslessly repacked Q8_0/Q6_K, using Splash's lane/column placement.
 template<bool Q6, uint Splits=1>
 kernel void sm_project_planes(device bfloat *input [[buffer(0)]],device const uchar *weight [[buffer(1)]],
                                device float *output [[buffer(2)]],constant uint *a [[buffer(3)]],
@@ -277,9 +265,6 @@ kernel void sm_project_planes(device bfloat *input [[buffer(0)]],device const uc
         output[(ulong(group.z)*rows+row)*N+col]=sum;
     }
 }
-// Splash's column traversal for one/two rows: no padded M16 multiply.
-// Q8 codes/scales are the same planes as sm_project_planes; BF16 input,
-// FP16 reconstructed weights and fixed FP32 accumulation order.
 kernel void sm_project_q8_column(device const bfloat *input [[buffer(0)]],
     device const uchar *weight [[buffer(1)]],device float *out [[buffer(2)]],
     constant uint *a [[buffer(3)]],uint group [[threadgroup_position_in_grid]],
@@ -317,10 +302,6 @@ kernel void sm_project_q8_column(device const bfloat *input [[buffer(0)]],
 template [[host_name("sm_project_q6_planes")]] kernel decltype(sm_project_planes<true>) sm_project_planes<true>;
 template [[host_name("sm_project_q8_planes")]] kernel decltype(sm_project_planes<false>) sm_project_planes<false>;
 
-
-// HC down has only 9 output tiles. Splitting its K=8192 into four
-// independent groups follows Splash's grid=8x4 and exposes enough work to
-// fill the GPU. Partial storage is owned by this graph node.
 template [[host_name("sm_project_q8_planes_k4")]] kernel decltype(sm_project_planes<false,4>) sm_project_planes<false,4>;
 kernel void sm_project_planes_reduce4(device const float *partials [[buffer(0)]],
     device float *out [[buffer(1)]],constant uint *a [[buffer(2)]],uint i [[thread_position_in_grid]]){
@@ -428,12 +409,6 @@ kernel void sm_hc_planes_mix(device bfloat *input [[buffer(0)]],
     }
 }
 
-// Register FP32 8x8 MMA for the target router, adapted from Splash's
-// shared/gguf_float.metal and common/sgmatrix.h (Apache-2.0). Unlike the
-// draft projection, both stored BF16 weights and FP32 activations widen/read
-// exactly: this path does not round activations to BF16. Eight independent
-// K partitions reuse each weight for all live rows; the odd 257th column is
-// guarded on both loads and stores.
 inline thread float2 &sm_router_elements(thread simdgroup_matrix<float,8,8>&m) {
     return reinterpret_cast<thread float2&>(m.thread_elements());
 }

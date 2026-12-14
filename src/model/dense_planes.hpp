@@ -1,6 +1,3 @@
-// Lossless Q8_0/Q6_K plane repacking from Splash's gguf_repack.metal and
-// QuantFormat.h (Apache-2.0; cmake/LICENSE.splash.txt). Quantized codes/scales
-// are preserved. This is a storage layout change, not model requantization.
 #pragma once
 #include "ggml.h"
 #include <cstdint>

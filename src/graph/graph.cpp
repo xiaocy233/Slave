@@ -1870,7 +1870,7 @@ void Plan::fill_round_control(int *dst, int pos, int back, std::span<const int> 
         dst[2 * n + 3] = back;
     }
     if (tree_verification) {
-        std::memcpy(dst + 2 * n + 4, mem.tree_result.rows, n * sizeof(SplashTreeRow));
+        std::memcpy(dst + 2 * n + 4, mem.tree_result.rows, n * sizeof(DFlashTreeRow));
         for (int j = 0; j < n; ++j) {
             dst[j] = pos + mem.tree_result.rows[j].depth;
             dst[4 * n + 4 + j] = pos + j;
@@ -1927,7 +1927,7 @@ std::vector<int> Plan::run(int pos, int back, std::span<const int> tokens, std::
         auto request = mem.tree_request;
         const int vocabulary = model.number("dflash2.vocab_size");
         auto &p = request.selector;
-        p.vocabulary = vocabulary; p.lanes = 1;
+        p.vocabulary = vocabulary;
 #ifdef SLAVE_HAS_METAL
         p.shards = sm_dflash_selector_shards();
 #else
@@ -1936,13 +1936,13 @@ std::vector<int> Plan::run(int pos, int back, std::span<const int> tokens, std::
         p.leading = dflash_subset ? DFlashVocabulary::leading : vocabulary;
         p.trailing = dflash_subset ? DFlashVocabulary::trailing : vocabulary;
         p.columns = p.stride = p.leading + vocabulary - p.trailing;
-        p.anchor[0] = uint32_t(tokens.front());
-        request.tree.anchor[0] = p.anchor[0];
+        p.anchor = uint32_t(tokens.front());
+        request.tree.anchor = p.anchor;
         request.tree.softcap = model.real("dflash2.logit_softcap", 0);
         ggml_backend_tensor_set(tree_config, &request, 0, sizeof(request));
     }
     if (tree_rows && !tree_rows->view_src) {
-        ggml_backend_tensor_set(tree_rows, mem.tree_result.rows, 0, n * sizeof(SplashTreeRow));
+        ggml_backend_tensor_set(tree_rows, mem.tree_result.rows, 0, n * sizeof(DFlashTreeRow));
         std::vector<int> physical(n); std::iota(physical.begin(), physical.end(), pos);
         ggml_backend_tensor_set(physical_positions, physical.data(), 0, n * sizeof(int));
     }

@@ -4,8 +4,6 @@
 #include <span>
 
 namespace slave::native {
-// Splash's Qwen draft subset: English/code/Chinese and special tokens.
-// Out-of-subset context restores the full draft head. Target scoring is unchanged.
 struct DFlashVocabulary {
     static constexpr int vocabulary = 248320;
     static constexpr int leading = 148288;

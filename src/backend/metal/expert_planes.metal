@@ -1,19 +1,17 @@
-// Splash column/staged expert traversal adapted to Slave's FP16 operands,
-// FP32 output, original cache slot table and compact IQ3_S. Apache-2.0.
 #pragma clang fp reassociate(off)
 template<class F> struct SmExpertPlaneColumn {
     device uchar *p0,*p1,*pm;
     typename F::Payload packed;typename F::Meta meta;
     void begin(device uchar*w,uint K,uint N,uint column,uint first=0) thread {
-        const uint G=K/32,U=G/F::MetaGroups,t=column/64,r=column%64;
-        p0=w+(ulong(t)*G*64+r)*F::P0;
-        p1=w+ulong(N)*G*F::P0+(ulong(t)*G*64+r)*F::P1;
-        pm=w+ulong(N)*G*(F::P0+F::P1)+(ulong(t)*U*64+r)*F::MetaBytes;
-        packed=F::load(p0+ulong(first)*64*F::P0,p1+ulong(first)*64*F::P1);meta=F::loadMeta(pm+ulong(first/F::MetaGroups)*64*F::MetaBytes);
+        const uint G=K/32,U=G/F::MetaGroups,t=column/kExpertTileRows,r=column%kExpertTileRows;
+        p0=w+(ulong(t)*G*kExpertTileRows+r)*F::P0;
+        p1=w+ulong(N)*G*F::P0+(ulong(t)*G*kExpertTileRows+r)*F::P1;
+        pm=w+ulong(N)*G*(F::P0+F::P1)+(ulong(t)*U*kExpertTileRows+r)*F::MetaBytes;
+        packed=F::load(p0+ulong(first)*kExpertTileRows*F::P0,p1+ulong(first)*kExpertTileRows*F::P1);meta=F::loadMeta(pm+ulong(first/F::MetaGroups)*kExpertTileRows*F::MetaBytes);
     }
     void next(uint g) thread {
-        packed=F::load(p0+ulong(g+1)*64*F::P0,p1+ulong(g+1)*64*F::P1);
-        if((g+1)/F::MetaGroups!=g/F::MetaGroups)meta=F::loadMeta(pm+ulong((g+1)/F::MetaGroups)*64*F::MetaBytes);
+        packed=F::load(p0+ulong(g+1)*kExpertTileRows*F::P0,p1+ulong(g+1)*kExpertTileRows*F::P1);
+        if((g+1)/F::MetaGroups!=g/F::MetaGroups)meta=F::loadMeta(pm+ulong((g+1)/F::MetaGroups)*kExpertTileRows*F::MetaBytes);
     }
 };
 // args: K,N,physical rows,job capacity,expert bytes. Both hit and miss

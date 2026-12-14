@@ -196,7 +196,7 @@ void Plan::dflash2() {
     auto *hidden = mm(model.get("selector.weight"), x);
 #ifndef SLAVE_HAS_CUDA
     if (tree_proposal) {
-        GGML_ASSERT(n >= 2 && n <= int(SPLASH_DRAFT_QUERY_ROWS));
+        GGML_ASSERT(n >= 2 && n <= int(SLAVE_DFLASH_QUERY_ROWS));
         tree_config = input(GGML_TYPE_I32, sizeof(DFlashTreeRequest) / 4);
         auto *selected = dflash_tree(c, logits, hidden, model.get("selector.predecessor"),
                                      model.get("selector.successor"), tree_config);
@@ -213,7 +213,7 @@ void Plan::dflash2() {
         model.mapped_dflash_codebooks.get());
 #ifdef SLAVE_HAS_CUDA
     if (tree_proposal) {
-        GGML_ASSERT(n >= 2 && n <= int(SPLASH_DRAFT_QUERY_ROWS));
+        GGML_ASSERT(n >= 2 && n <= int(SLAVE_DFLASH_QUERY_ROWS));
         // The device scratch ends with the top IDs and transition scores.
         selected->op_params[14] = 1;
         const size_t words = cuda_lattice_words(n - 1);
@@ -223,7 +223,7 @@ void Plan::dflash2() {
     } else if (mem.sampler && mem.sampler->rejection) {
         // Preserve the conditional edge logits. A sampled walk replaces
         // selector_walk and writes the exact per-step proposal law on device.
-        static_assert(proposal_support == SPLASH_DRAFT_CANDIDATES);
+        static_assert(proposal_support == SLAVE_DFLASH_CANDIDATES);
         selected->op_params[14] = 1;
         auto *sampled = cuda_sample_dflash(c, selected, sampling_input(), mem.sampler->probabilities, n - 1);
         ggml_backend_sched_set_tensor_backend(sched, sampled, devices.fast());

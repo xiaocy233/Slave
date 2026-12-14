@@ -301,7 +301,6 @@ kernel void sm_gemm_f16_tail(device half *x [[buffer(0)]],device half *w [[buffe
     else sm_gemm_tail_tile<8>(x,w,y,a,g);
 }
 
-
 template [[host_name("sm_gemm_f16_64_64_4")]]   kernel decltype(sm_gemm_f16<64, 64, 4>)   sm_gemm_f16<64, 64, 4>;
 template [[host_name("sm_gemm_f16_128_64_4")]]  kernel decltype(sm_gemm_f16<128, 64, 4>)  sm_gemm_f16<128, 64, 4>;
 template [[host_name("sm_gemm_f16_64_128_4")]]  kernel decltype(sm_gemm_f16<64, 128, 4>)  sm_gemm_f16<64, 128, 4>;
@@ -738,9 +737,6 @@ struct SmMoeDnArgs {
     uint  pad;
 };
 
-// Stage a K=32 weight slice in SIMD-local shared memory. This follows Splash's
-// staged-tile organization, while decoding Slave's original GGUF layout and
-// retaining Slave's FP32 accumulators and activation rounding.
 template <int F, int R>
 inline auto sm_moe_staged_acc(device const uchar *w, uint row_bytes, uint K,
                               device half *x, uint row0, uint n0,

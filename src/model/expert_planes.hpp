@@ -1,8 +1,6 @@
-// Lossless expert layout adapted from Splash (Apache-2.0). IQ3_S keeps the
-// original 110-byte block size; no second resident weight copy is required.
 #pragma once
 #include "ggml.h"
-#include "backend/metal/splash/QuantFormat.h"
+#include "expert_quant_layout.h"
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -11,25 +9,42 @@
 #include <sys/stat.h>
 namespace slave::native::expert_planes {
 inline constexpr int tensor_tag=0x53504c31;
-inline bool supported(ggml_type t){return t==GGML_TYPE_IQ3_XXS||t==GGML_TYPE_IQ3_S||t==GGML_TYPE_IQ2_S||t==GGML_TYPE_IQ4_XS||t==GGML_TYPE_Q4_K||t==GGML_TYPE_Q5_K;}
+inline constexpr const ExpertPlaneLayout *layout(ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_IQ3_XXS: return &kExpertIQ3XXS;
+        case GGML_TYPE_IQ3_S:   return &kExpertIQ3S;
+        case GGML_TYPE_IQ2_S:   return &kExpertIQ2S;
+        case GGML_TYPE_IQ4_XS:  return &kExpertIQ4XS;
+        case GGML_TYPE_Q4_K:    return &kExpertQ4K;
+        case GGML_TYPE_Q5_K:    return &kExpertQ5K;
+        default:                return nullptr;
+    }
+}
+inline bool supported(ggml_type type) { return layout(type) != nullptr; }
 inline bool supported(const ggml_tensor *t) {
     return t && supported(t->type) && ggml_is_contiguous(t) &&
-           t->ne[0] % 256 == 0 && t->ne[1] % 64 == 0 && t->ne[3] == 1;
+           t->ne[0] % kExpertBlockSize == 0 && t->ne[1] % kExpertTileRows == 0 && t->ne[3] == 1;
 }
 inline bool marked(const ggml_tensor*t){return t&&t->op_params[15]==tensor_tag;}
 inline ggml_tensor*mark(ggml_tensor*t, bool plane_layout){if(plane_layout&&supported(t))t->op_params[15]=tensor_tag;return t;}
-inline size_t bytes(ggml_type t,size_t k,size_t n){auto f=kQuantFormats[gguf_format_of(t)];return n*(k/32*(f.plane0_bytes+f.plane1_bytes)+k/32/f.meta_groups*f.meta_bytes);}
+inline size_t bytes(ggml_type type, size_t k, size_t n) {
+    const auto *format = layout(type);
+    if (!format || k % kExpertBlockSize) throw std::runtime_error("Unsupported expert plane format or width");
+    return n * (k / kExpertBlockSize) * block_bytes(*format);
+}
 inline std::vector<uint8_t>pack(const void*source,ggml_type type,uint32_t K,uint32_t N){
- if(!supported(type)||K%256||N%64)throw std::runtime_error("Unsupported expert plane shape");
- const auto&f=kQuantFormats[gguf_format_of(type)];const uint G=K/32,U=G/f.meta_groups;
+ if(!supported(type)||K%kExpertBlockSize||N%kExpertTileRows)throw std::runtime_error("Unsupported expert plane shape");
+ const auto &f = *layout(type);
+ const uint G = K / 32, U = G / kExpertMetaGroups;
  const size_t p1=size_t(N)*G*f.plane0_bytes,pm=p1+size_t(N)*G*f.plane1_bytes;
  std::vector<uint8_t>out(bytes(type,K,N));const auto*src=static_cast<const uint8_t*>(source);
  if(out.size()!=ggml_row_size(type,K)*N)throw std::runtime_error("Expert plane byte count changed");
  for(uint n=0;n<N;++n)for(uint g=0;g<G;++g){
-  uint j=g%8;const auto*b=src+(size_t(n)*U+g/8)*f.block_bytes;
+  const uint j = g % kExpertMetaGroups;
+  const auto *b = src + (size_t(n) * U + g / kExpertMetaGroups) * block_bytes(f);
   auto*o=out.data()+quant_tile_index(n,g,G)*f.plane0_bytes;
   auto*h=out.data()+p1+quant_tile_index(n,g,G)*f.plane1_bytes;
-  auto*m=out.data()+pm+quant_tile_index(n,g/8,U)*f.meta_bytes;
+  auto*m=out.data()+pm+quant_tile_index(n,g/kExpertMetaGroups,U)*f.meta_bytes;
   if(type==GGML_TYPE_IQ3_XXS){std::memcpy(o,b+2+8*j,8);std::memcpy(h,b+66+4*j,4);if(!j)std::memcpy(m,b,2);}
   else if(type==GGML_TYPE_IQ3_S){std::memcpy(o,b+2+8*j,8);std::memcpy(o+8,b+74+4*j,4);h[0]=b[66+j];if(!j){std::memcpy(m,b,2);std::memcpy(m+2,b+106,4);}}
   else if(type==GGML_TYPE_IQ2_S){std::memcpy(o,b+2+4*j,4);std::memcpy(o+4,b+34+4*j,4);h[0]=b[66+j];h[1]=b[74+j];if(!j)std::memcpy(m,b,2);}

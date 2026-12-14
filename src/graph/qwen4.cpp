@@ -335,7 +335,7 @@ void Plan::hash(int pos, std::span<const int> tokens, const std::function<void()
             for (int j = 1; j < s.ngram; ++j) {
                 if (ancestor >= 0) {
                     const auto parent = mem.tree_result.rows[ancestor].parent;
-                    ancestor = parent == SPLASH_TREE_ROOT ? -1 : int(parent);
+                    ancestor = parent == SLAVE_DFLASH_TREE_ROOT ? -1 : int(parent);
                 }
                 const int prev = ancestor >= 0 ? tokens[ancestor] : (--back < 0 ? s.eos : mem.token_history[back]);
                 cut = cut || prev == s.eos;

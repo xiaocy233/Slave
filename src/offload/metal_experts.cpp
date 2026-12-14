@@ -1,5 +1,5 @@
 #include "model/expert_planes.hpp"
-#include "graph/splash/SlotRecycler.hpp"
+#include "slot_recycler.hpp"
 #include "experts.hpp"
 #include "backend/cpu/cpu_pool.hpp"
 #include "backend/cpu/packed_q8_k.hpp"
@@ -328,7 +328,7 @@ struct PoolMapping {
 };
 
 struct SlotPool {
-    std::unique_ptr<splash::model::SlotRecycler> recycling;
+    std::unique_ptr<SlotRecycler> recycling;
     uint64_t recycle_serial=1;
     int slots_count = 0;
     int max_slots = 0;
@@ -3192,7 +3192,7 @@ class MetalExperts final : public Experts {
         if(enabled && cpu_cap==0){
             for(auto&l:layers)l->finish_prefetch_gpu_map();
             for(auto&ptr:slot_pools){auto&sp=*ptr;sp.recycle_serial=1;
-                sp.recycling=std::make_unique<splash::model::SlotRecycler>(sp.slots_count);
+                sp.recycling=std::make_unique<SlotRecycler>(sp.slots_count);
                 for(int slot=0;slot<sp.slots_count;++slot){const auto owner=sp.owners[slot];
                     const uint64_t key=owner.layer<0?UINT64_MAX-uint64_t(slot):(uint64_t(owner.layer)<<32)|uint32_t(owner.expert);
                     if(sp.recycling->claim(key,1,true)!=uint32_t(slot))throw std::runtime_error("Expert ARC initialization order");

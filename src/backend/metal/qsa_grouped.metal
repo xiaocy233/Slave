@@ -86,8 +86,6 @@ kernel void sm_qsa_group_attention_impl(device float *out [[buffer(0)]],device h
     for(ushort i=0;i<acc.get_capacity();++i)acc[i]=0;
     uint begin=0,end=count;
     if constexpr(Split){
-        // Splash sparse_attention_tile.h: balance whole eight-block units,
-        // at least 48 blocks per split or 32 splits for a short list.
         uint units=(count+7)/8,used=clamp(max((count+47)/48,min(32u,units)),1u,a[13]);
         uint per=((count+used-1)/used+7)/8*8;
         begin=min(count,g.z*per);end=min(count,begin+per);
@@ -133,9 +131,6 @@ kernel void sm_qsa_group_attention_impl(device float *out [[buffer(0)]],device h
             else
             ((threadgroup ulong2*)kv)[i]=masks[token/4]&&id<a[11]?*(device const ulong2*)(vc+ulong(id)*a[7]+ulong(kvhead)*a[6]+d*8):ulong2(0);
         }
-        // Four lanes per fused row, eight adjacent probabilities per lane.
-        // This follows Splash's sparse attention decomposition and avoids
-        // eight full-SIMD reductions for every staged token tile.
         for(uint sl=tid;sl<R*LP;sl+=Threads){
         uint h=sl/LP,col=(sl%LP)*8;float values[8],local=-INFINITY;
         for(uint j=0;j<8;++j){uint c=col+j;bool valid=(masks[c/4]>>(h/8*4+c%4))&1u;
@@ -155,9 +150,6 @@ kernel void sm_qsa_group_attention_impl(device float *out [[buffer(0)]],device h
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if constexpr(Packed){
-        // A contiguous cooperative store with live-row bounds, as Splash's
-        // sparse tile uses, instead of 64 scalar scatter-address calculations
-        // per thread into interleaved 258-word records. Statistics are separate.
         const uint slot=(group*a[9]+kvhead)*a[13]+g.z;
         const uint live_rows=min(QG,a[0]-group*QG)*8;
         auto target=tensor(out+ulong(slot)*live_rows*256,dextents<int,2>{256,int(live_rows)},array<int,2>{1,256});

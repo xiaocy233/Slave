@@ -42,9 +42,8 @@ add_library(slave_inference STATIC
     src/graph/qwen4.cpp
     src/graph/dflash_ops.cpp
     src/graph/dflash.cpp
-    src/graph/splash/VerifyBudget.cpp
-    src/graph/splash/LookupProposals.cpp
-    src/graph/splash/SlotRecycler.cpp
+    src/graph/dflash_acceptance.cpp
+    src/graph/dflash_lookup.cpp
     src/model/chat_tools.cpp
     src/model/vocab.cpp)
 target_include_directories(slave_inference PUBLIC include PRIVATE src)

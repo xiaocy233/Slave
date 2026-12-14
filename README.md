@@ -168,3 +168,55 @@ cmake --build build\release --target slave-autotune slave-cli
 公开入口在 [inference.h](include/slave/inference.h)。用 `slave_default_options()` 初始化参数，通过 `slave_session_open` 打开模型，连续调用 `slave_session_append` 可以复用已提交的 KV、递归状态和计算图，最后调用 `slave_session_close`。token 回调同时提供 ID 和 UTF-8 字节，放置和草稿截断策略通过回调接入。只生成一次可调用 `slave_generate`。CMake 链接目标为 `slave_inference`。
 
 从开发版迁移时，CLI 的 `--cpu-experts` 和 C 配置的 `cpu_experts` 分别改为 `--gpu-experts 0` 和 `gpu_experts = 0`。
+
+## 第三方代码与许可
+
+Slave 参考和修改了 [Splash](https://github.com/incoai/splash/tree/fff7d4e0e6ad34ffb47ed743f824c5727e7915dd) 的部分实现，适用 [Apache License 2.0](cmake/LICENSE.Apache-2.0.txt)。下表列出来源和 Slave 的主要改动。
+
+| 模块 | 参考实现与本地改动 |
+|---|---|
+| [DFlash 树验证](src/graph/dflash_tree_abi.h) | 将执行几何、验证行和选择器参数整理为单序列布局。主机和设备共用行结构，按前序验证，按深度计算位置。 |
+| [历史匹配](src/graph/dflash_lookup.cpp)与[接受率估计](src/graph/dflash_acceptance.cpp) | 从 `LookupProposals` 和 `VerifyBudget` 提取匹配和校准逻辑。会话只索引新增的已提交 token，重置时清空。 |
+| [Metal 选择器](src/backend/metal/dflash_tree.metal)与[CUDA 选树](src/graph/cuda_tree.hpp) | 参考 `sampling.metal`、`DraftSelector::shards` 和 Qwen 草稿词表子集。Metal 依据 GPU 核心数划分工作，使用 FP32 隐状态。CUDA 在设备上计算候选和边分数，在主机上扩树。 |
+| [草稿注意力](src/backend/metal/dflash_attention.metal) | 参考 `draft.metal` 和 `dense_attention.metal` 的滑动窗口、分块与归约，实现按 token 排列的 FP16 环形缓存与 FP32 输出。 |
+| [权重打包](src/model/dflash_affine.hpp)与[投影](src/backend/metal/dflash_mpp.metal) | 参考 AF4G64、`gguf_repack.metal`、`gguf_matrix_tile.h`、`gguf_float.metal` 和 `sgmatrix.h`。适配 BF16 草稿投影、Q8_0 和 Q6_K 无损重排、少行矩阵乘及 FP32 路由。 |
+| [专家权重](src/model/expert_quant_layout.h)与[Metal 解码](src/backend/metal/expert_planes.metal) | 参考量化表、分块反量化和分组专家输出。保留六种专家格式，IQ3_S 每 256 个权重仍占 110 字节，计算采用 FP16 操作数和 FP32 输出。 |
+| [专家槽位](src/offload/slot_recycler.cpp) | 将 `SlotRecycler` 的自适应替换策略接入固定容量的物理缓存池，保护当前路由和预取中的槽位，沿用预填阶段的容量下限。 |
+| [预填](src/backend/metal/prefill_mpp.metal)、[稀疏注意力](src/backend/metal/qsa_grouped.metal)与 [GDN](src/backend/metal/round.metal) | 参考权重分块、`sparse_attention_tile.h`、GDN 行分区与延迟状态合并。使用 Slave 的 GGUF 布局、FP32 状态和接受路径记录。 |
+| [Metal 命令重放](src/backend/metal/replay.mm) | 参考 `host_step_wait`、`HostSteps::stepReturned` 和 `HostStepRunner` 的同步顺序，在提交消费命令后释放等待。 |
+
+专家解码表还使用了 llama.cpp 的量化数据。[构建脚本](cmake/gguf.cmake)将其 MIT 许可复制到构建目录的 `LICENSE.ggml.txt`。
+
+<details>
+<summary>上游文件与 SHA-256 校验值</summary>
+
+以下校验值对应移植前的原始文件，版本为 `fff7d4e0e6ad34ffb47ed743f824c5727e7915dd`。
+
+```text
+runtime/metal/abi/ExecutionGeometry.h  ed99fe61bce8ac34252cad1abe999027a19ae6d0d0782691501570df4654b77c
+runtime/metal/abi/VerifyTree.h  80227c4940b120ceba5dc6424ee9132b88f52b8b0074409a3c8efb77947c1011
+runtime/metal/abi/Sampling.h  d97c7b0b5444b620ce92cdea28e024bd7ea599ce655c226fef448b154731a471
+runtime/ops/LaneRows.hpp  11ea36febdeaf6e9844a882b752974f761a200965fd680770f8a773550d1fdb5
+runtime/model/VerifyBudget.hpp  36c4fe2c6509d7bea8f47108899ab696d42f0df1c1c472bcd7f2bd2132b3339e
+runtime/model/VerifyBudget.cpp  6b38d4408c6ded64327d1a94b4e6468bb023be4dfeab5942e63b84dc2a695404
+runtime/model/LookupProposals.hpp  a0364dadc90ef2ef7025d2370c6e9e1a2298662c7cd21c730468308cd6275e00
+runtime/model/LookupProposals.cpp  1c2e53def9d301745d3594e624f188a9159793a0d5a61369695c14da87af081b
+runtime/metal/kernels/decode/sampling.metal  4b227af8dd57e67ac741f31b02668aee75d45f6ca39c53f5ce30d28b2390821a
+runtime/model/GgufPreparation.cpp  7c352256f46a71af794a618b81aeb0ca757930bc3fa0af52db80f7abe1a6cf65
+runtime/model/Bfloat16.hpp  948d6faad0caee521de9e2520928973a89d2596d0406124d54bedaff6416dae4
+runtime/metal/abi/QuantFormat.h  86a677d1f4d03f347c19dfd24e345c374636af7979930b66961c001dcb4c95aa
+runtime/metal/kernels/shared/gguf_repack.metal  2f07b44e81c963d3896407a314b2faab60e20a6ae9bdc22c797c56a1c5ede0d2
+runtime/metal/kernels/common/gguf_matrix_tile.h  02078aeb77fbb5dab2643ef1d2d3b11e8ec3c2bde70852c2e1933fdbe11a0c1d
+runtime/metal/kernels/common/gguf_staged.h  aac5c5a8345e166ed434d55fc8a4764c65d628455d4ceb1b5b99a069340296fe
+runtime/metal/kernels/decode/linear_gguf_matrix.metal  ef0dd7b989223c8c7240995aa2078ba00d5df7e4d7cc4033e2197628adff162f
+runtime/metal/kernels/decode/draft.metal  aafb0c0ff766313299650f4b6206dff1d6883ea363dd2f18332546616eac2db9
+runtime/metal/kernels/shared/dense_attention.metal  66bd04160f26fa0fd4890668c4f84141a629efdbe3384fdee0dbffb2fadbe7a0
+runtime/metal/kernels/decode/gdn.metal  f0eb16dc92f61cce68fa01a35167ae5606b225b9b0ce6da773d36247f530e381
+runtime/metal/kernels/common/moe_gguf_expert_tile.h  65d909ab03a66096af804504c57f62d543180865ab704b8e9e19d8d908c3d165
+runtime/metal/abi/QuantTables.h  ad136b1119b63ec59470a447c08a286ca8d6a6f4d6fdc00c9cfce159a2cd449e
+runtime/metal/kernels/common/quant_formats.h  6316b5105d495bf7662037af1d3f5f992116c8ade3d9d16df24bd08350d1f64c
+runtime/model/SlotRecycler.hpp  a78a362c61888e0b2da743fccad4f8be3e3d21a628bdcd46223217ae752d4dc2
+runtime/model/SlotRecycler.cpp  fbdb4f1e24480d53f990b3f3de07cfd3a3b21508aa0018e0dd20b6280d907d24
+```
+
+</details>

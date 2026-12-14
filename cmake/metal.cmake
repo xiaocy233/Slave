@@ -8,13 +8,8 @@ file(READ "${metal_ext}/round.metal" shader)
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${metal_ext}/dflash.metal")
 file(READ "${metal_ext}/dflash.metal" dflash_shader)
 set(tree_shader "#include <metal_stdlib>\nusing namespace metal;\n")
-foreach(tree_part IN ITEMS "../graph/splash/ExecutionGeometry.h" "../graph/splash/VerifyTree.h" "../graph/splash/Sampling.h" "backend/metal/dflash_tree.metal")
-    # Resolve the imported ABI relative to src/backend, and the shader to src.
-    if(tree_part MATCHES "^[.][.]/")
-        set(tree_path "${PROJECT_SOURCE_DIR}/src/backend/${tree_part}")
-    else()
-        set(tree_path "${PROJECT_SOURCE_DIR}/src/${tree_part}")
-    endif()
+foreach(tree_part IN ITEMS graph/dflash_tree_abi.h backend/metal/dflash_tree.metal)
+    set(tree_path "${PROJECT_SOURCE_DIR}/src/${tree_part}")
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${tree_path}")
     file(READ "${tree_path}" tree_part_source)
     string(REGEX REPLACE "#pragma once|#include \"[^\"]+\"" "" tree_part_source "${tree_part_source}")
@@ -229,9 +224,15 @@ string(APPEND mpp_source "\n${dflash_mpp_source}")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${metal_ext}/dflash_attention.metal")
 file(READ "${metal_ext}/dflash_attention.metal" dflash_attention_source)
 string(APPEND mpp_source "\n${dflash_attention_source}")
-foreach(expert_part IN ITEMS splash/QuantFormat.h splash/QuantTables.h splash/quant_formats.h splash/gguf_staged.h expert_planes.metal)
-    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${metal_ext}/${expert_part}")
-    file(READ "${metal_ext}/${expert_part}" expert_source)
+foreach(expert_part IN ITEMS
+        model/expert_quant_layout.h
+        backend/metal/expert_quant_tables.h
+        backend/metal/expert_quant_decode.h
+        backend/metal/expert_dequant.h
+        backend/metal/expert_planes.metal)
+    set(expert_path "${PROJECT_SOURCE_DIR}/src/${expert_part}")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${expert_path}")
+    file(READ "${expert_path}" expert_source)
     string(APPEND mpp_source "\n${expert_source}")
 endforeach()
 set(mpp_shader "${headers}\n${mpp_source}")
@@ -244,4 +245,9 @@ find_library(SLAVE_IOKIT_FRAMEWORK IOKit REQUIRED)
 target_link_libraries(ggml-metal PRIVATE "${SLAVE_IOKIT_FRAMEWORK}")
 target_include_directories(ggml-metal PRIVATE "${metal_dir}" "${metal_ext}" "${CMAKE_CURRENT_BINARY_DIR}")
 target_include_directories(slave_inference PRIVATE "${metal_dir}/..")
-target_sources(slave_inference PRIVATE "${metal_ext}/round.cpp" src/offload/metal_experts.cpp src/model/expert_planes.cpp src/backend/cpu/cpu_pool.cpp)
+target_sources(slave_inference PRIVATE
+    "${metal_ext}/round.cpp"
+    src/offload/metal_experts.cpp
+    src/offload/slot_recycler.cpp
+    src/model/expert_planes.cpp
+    src/backend/cpu/cpu_pool.cpp)

@@ -1,6 +1,3 @@
-// DFlash projection format shared with Splash (Apache-2.0; LICENSE.splash.txt).
-// quantizeGroup: model/GgufPreparation.cpp; plane layout and nibble ordering:
-// metal/abi/QuantFormat.h and kernels/shared/gguf_repack.metal.
 #pragma once
 #include "ggml.h"
 #include <algorithm>

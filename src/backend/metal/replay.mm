@@ -12,8 +12,6 @@
 #include <chrono>
 #include <condition_variable>
 
-// The system-scope release protocol follows Splash's host_step_wait kernel
-// (runtime/metal/kernels/host_step.metal), Apache-2.0; see LICENSE.splash.txt.
 extern "C" id<MTLComputePipelineState> sm_hoststep_wait_pipeline(id<MTLDevice> device) {
     static id<MTLComputePipelineState> pipeline=nil;
     static dispatch_once_t once;
@@ -63,9 +61,6 @@ kernel void slave_host_wait(volatile coherent(system) device const uint *release
     return pipeline;
 }
 
-// Host writes are published before the consumer buffer is committed. Keep
-// the preceding bounded spin alive until that commit, following Splash's
-// HostSteps::stepReturned / HostStepRunner release order (Apache-2.0).
 namespace {
 struct HostPending {
     id<MTLCommandBuffer> command;

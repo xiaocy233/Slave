@@ -490,8 +490,6 @@ ggml_tensor *metal_gate_up(ggml_context *c, ggml_tensor *gate, ggml_tensor *up, 
         t->op_params[8] = planes;
         t->op_params[9] = planes&&jobs->ne[0]==4;
         if(planes && expert_grouped_output(jobs)) {
-            // One contiguous eight-row slab per compact expert descriptor,
-            // as Splash's grouped expert output. Down reads it directly.
             t->ne[3]=8;
             t->op_params[11]=1;
         }

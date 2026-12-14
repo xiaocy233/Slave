@@ -1,5 +1,5 @@
 #include "round.hpp"
-#include "graph/splash/VerifyTree.h"
+#include "graph/dflash_tree_abi.h"
 #include "graph/spec_ops.hpp"
 #include "dispatch.hpp"
 #include "ggml-cuda/common.cuh"
@@ -101,7 +101,7 @@ __device__ __forceinline__ float ple_exact_silu(float x) {
 }
 __global__ void ple_state_conv4(const float *normed, float *state, int slot_stride, const int *back,
                                 const __half *taps, const float *gated, const float *residual,
-                                float *result, int channels, int tokens, int ngram, int slots, const SplashTreeRow *tree) {
+                                float *result, int channels, int tokens, int ngram, int slots, const DFlashTreeRow *tree) {
     const int ch = blockIdx.x * blockDim.x + threadIdx.x;
     if (ch >= channels) return;
     const int h = 3 * ngram;
@@ -760,7 +760,7 @@ ggml_tensor *ple_state_convolution(ggml_context *c, ggml_tensor *normed, ggml_te
             static_cast<const float *>(dst->src[4]->data),
             static_cast<const float *>(dst->src[5]->data),
             static_cast<float *>(dst->data), channels, tokens, dst->op_params[6], dst->op_params[7],
-            dst->src[6] ? static_cast<const SplashTreeRow *>(dst->src[6]->data) : nullptr);
+            dst->src[6] ? static_cast<const DFlashTreeRow *>(dst->src[6]->data) : nullptr);
     }, nullptr);
     ggml_set_name(out, "ple_state_conv4");
     return out;

@@ -1,18 +1,13 @@
-// Adapted from Splash (Apache-2.0); see src/graph/splash/ORIGIN.md and LICENSE.
-#include "LookupProposals.hpp"
+#include "dflash_lookup.hpp"
 
 #include <algorithm>
 #include <bit>
 #include <cmath>
 #include <stdexcept>
 
-namespace splash::model {
+namespace slave::native {
 namespace {
 
-// The transition table's first size in slots, 4 KB a request, which holds
-// the transitions of a prompt of a few hundred tokens before it first
-// doubles; a 100K-token prompt doubles it 9 times, which took 2 of the 6 ms
-// its append took.
 constexpr uint32_t kInitialSlots = 1024;
 
 uint64_t slotHash(uint32_t from, uint32_t token) noexcept {
@@ -22,13 +17,20 @@ uint64_t slotHash(uint32_t from, uint32_t token) noexcept {
   return key ^ (key >> 31);
 }
 
-} // namespace
+}
 
 LookupIndex::LookupIndex() : states_(1), slots_(kInitialSlots, 0) {}
 
 void LookupIndex::append(std::span<const uint32_t> tokens) {
   for (const uint32_t token : tokens)
     extend(token);
+}
+
+void LookupIndex::appendCommitted(std::span<const int> history) {
+  if (history.size() < tokens_.size())
+    throw std::logic_error("Tree lookup history shortened without a session reset");
+  for (int token : history.subspan(tokens_.size()))
+    extend(static_cast<uint32_t>(token));
 }
 
 std::span<const uint32_t> LookupIndex::proposals(uint32_t count) const noexcept {
@@ -71,8 +73,6 @@ void LookupIndex::connect(uint32_t from, uint32_t token, uint32_t to) {
   }
 }
 
-// The suffix automaton's online construction, then the match of the new
-// token and the end of every class it ends that a match reads.
 void LookupIndex::extend(uint32_t token) {
   const auto position = static_cast<uint32_t>(tokens_.size());
   tokens_.push_back(token);
@@ -86,8 +86,6 @@ void LookupIndex::extend(uint32_t token) {
     if (states_[state].length + 1 == states_[next].length) {
       states_[current].link = next;
     } else {
-      // The strings of `next` up to state's length plus one also end here
-      // now: they move to a class of their own, which ends where `next` did.
       const auto clone = static_cast<uint32_t>(states_.size());
       states_.push_back({states_[state].length + 1, states_[next].link, kNone, states_[next].recent});
       for (uint32_t edge = states_[next].edges; edge != kNone; edge = edges_[edge].next)
@@ -104,9 +102,6 @@ void LookupIndex::extend(uint32_t token) {
   }
   last_ = current;
 
-  // The class of the last min(size, kLongestMatch) tokens: past the first
-  // kLongestMatch, the previous one's last kLongestMatch - 1 tokens (in it or
-  // its link, once the clone above took its shorter strings) and this token.
   if (position < kLongestMatch) {
     capped_ = current;
   } else {
@@ -117,17 +112,11 @@ void LookupIndex::extend(uint32_t token) {
       held = states_[held].link;
     capped_ = edges_[find(held, token)].to;
   }
-  // The longest suffix that also ended before is the longest string of
-  // current's link; one longer than kLongestMatch counts as its last
-  // kLongestMatch tokens, capped_'s. Neither class's recent has this token
-  // yet: it is where their strings ended before.
   const uint32_t repeated = states_[current].link;
   const uint32_t length = states_[repeated].length;
   match_ = length < kMinimumMatch
                ? Match{}
                : Match{std::min(length, kLongestMatch), states_[length > kLongestMatch ? capped_ : repeated].recent};
-  // Every class that holds a suffix of kMinimumMatch to kLongestMatch tokens
-  // now ends here.
   for (state = capped_; states_[state].length >= kMinimumMatch; state = states_[state].link)
     states_[state].recent = position;
 }
@@ -142,29 +131,28 @@ uint32_t LookupAcceptance::depthBucket(uint32_t depth) noexcept {
   return std::min(static_cast<uint32_t>(std::bit_width(depth)), kDepthBuckets - 1);
 }
 
-float LookupAcceptance::rate(bool samples, uint32_t length, uint32_t depth, LookupAgreement agreement) const {
+float LookupAcceptance::rate(uint32_t length, uint32_t depth, LookupAgreement agreement) const {
   const uint32_t l = lengthBucket(length), d = depthBucket(depth);
   const auto a = static_cast<uint32_t>(agreement);
-  const Count &count = counts_[samples][l][d][a];
+  const Count &count = counts_[l][d][a];
   return static_cast<float>((count.accepted + kPriorLabels * kPrior[l][d][a]) / (count.labels + kPriorLabels));
 }
 
-void LookupAcceptance::observe(bool samples, uint32_t length, std::span<const LookupAgreement> verified,
+void LookupAcceptance::observe(uint32_t length, std::span<const LookupAgreement> verified,
                                uint32_t accepted) {
   const uint32_t l = lengthBucket(length);
   if (accepted > verified.size())
     throw std::invalid_argument("invalid lookup outcome");
   const size_t labels = std::min<size_t>(accepted + 1, verified.size());
   const double decay = std::exp2(-static_cast<double>(labels) / kHalfLife);
-  Counts &counts = counts_[samples];
-  for (auto &depths : counts)
+  for (auto &depths : counts_)
     for (auto &agreements : depths)
       for (Count &count : agreements) {
         count.accepted *= decay;
         count.labels *= decay;
       }
   for (uint32_t depth = 0; depth < labels; ++depth) {
-    auto &cells = counts[l][depthBucket(depth)];
+    auto &cells = counts_[l][depthBucket(depth)];
     const double label = depth < accepted ? 1.0 : 0.0;
     const auto add = [&](LookupAgreement agreement) {
       Count &count = cells[static_cast<uint32_t>(agreement)];
@@ -178,7 +166,7 @@ void LookupAcceptance::observe(bool samples, uint32_t length, std::span<const Lo
 }
 
 LookupAgreement lookupAgreement(uint32_t token, uint32_t depth, std::span<const uint32_t> candidates) {
-  constexpr uint32_t kCandidates = SPLASH_DRAFT_CANDIDATES;
+  constexpr uint32_t kCandidates = SLAVE_DFLASH_CANDIDATES;
   if ((uint64_t{depth} + 1) * kCandidates > candidates.size())
     return LookupAgreement::Unknown;
   const std::span<const uint32_t> at = candidates.subspan(uint64_t{depth} * kCandidates, kCandidates);
@@ -188,7 +176,7 @@ LookupAgreement lookupAgreement(uint32_t token, uint32_t depth, std::span<const 
 }
 
 LookupOutcome lookupOutcome(std::span<const uint32_t> chain, std::span<const uint32_t> treeTokens,
-                            std::span<const ops::TreeRow> tree, uint32_t verifyRows, std::span<const uint32_t> retained,
+                            std::span<const DFlashTreeRow> tree, uint32_t verifyRows, std::span<const uint32_t> retained,
                             std::span<const uint32_t> candidates) {
   if (verifyRows > treeTokens.size() || verifyRows > tree.size())
     throw std::invalid_argument("invalid lookup outcome tree");
@@ -209,4 +197,4 @@ LookupOutcome lookupOutcome(std::span<const uint32_t> chain, std::span<const uin
   return outcome;
 }
 
-} // namespace splash::model
+}
