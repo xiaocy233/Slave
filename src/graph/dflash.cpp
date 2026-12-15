@@ -1,4 +1,5 @@
-#include "graph.hpp"
+#include "plan.hpp"
+#include "runner.hpp"
 #include "dflash_ops.hpp"
 #ifdef QWENEDGE_HAS_CUDA
 #include "backend/cuda/linear/dense.hpp"

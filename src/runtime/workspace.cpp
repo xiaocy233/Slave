@@ -169,17 +169,28 @@ void Session::State::reserve_q4_context(int required, int prefill) {
         draft.reset();
         target.reset();
     }
-    auto replacement = std::make_unique<Runner>(devices, model, model, cap, width, false, cb, std::span<const int>{},
-                                                nullptr, split.get(), mtp, next_rows, true, nullptr, false, false,
-                                                o.kv_format, false, target_host_kv);
+    RunnerConfig main{.capacity = cap,
+                      .prefill_rows = next_rows,
+                      .width = width,
+                      .growing = true,
+                      .host_layers = target_host_kv,
+                      .kv_format = o.kv_format,
+                      .capture_final = mtp,
+                      .experts = split.get()};
+    auto replacement = std::make_unique<Runner>(devices, model, model, cb, main);
 #ifdef QWENEDGE_HAS_METAL
     replacement->memory.metal_batch = batch;
 #endif
     std::unique_ptr<Runner> proposal;
-    if (has_draft)
-        proposal = std::make_unique<Runner>(devices, model, model, cap, 0, false, cb, std::span<const int>{},
-                                            &replacement->memory, nullptr, false, next_rows, true, nullptr, false,
-                                            false, o.kv_format, false, draft_host_kv);
+    if (has_draft) {
+        RunnerConfig config{.capacity = cap,
+                            .prefill_rows = next_rows,
+                            .growing = true,
+                            .host_layers = draft_host_kv,
+                            .kv_format = o.kv_format,
+                            .source = &replacement->memory};
+        proposal = std::make_unique<Runner>(devices, model, model, cb, config);
+    }
     bind_sampler(*replacement, proposal.get());
     if (!history.empty()) {
         target->memory.copy_to(replacement->memory, position);

@@ -1,4 +1,4 @@
-#include "graph.hpp"
+#include "plan.hpp"
 #include "backend/metal/dispatch.h"
 #include "backend/metal/operators.hpp"
 #include "spec_ops.hpp"

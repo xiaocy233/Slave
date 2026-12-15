@@ -59,5 +59,10 @@ struct Shape {
     std::vector<int> ratios;
     explicit Shape(const Weights &, bool head_only = false);
     int warmup_layers() const;
+    // Shape indices are local. Embedded MTP starts after the target layers.
+    int qsa_ratio(int i) const { return ratios.empty() ? 0 : ratios[first_layer + i]; }
+    bool archives_kv(int i, BlockGraph graph) const {
+        return !recurrent[i] && (graph == BlockGraph::Hybrid || qsa_ratio(i) > 0);
+    }
 };
 } // namespace qwenedge::native

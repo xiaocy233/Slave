@@ -17,7 +17,7 @@ QwenEdge 是面向单用户、单序列的 Qwen GGUF 推理框架。C++20 执行
 | [src/backend/metal/](src/backend/metal/) | Apple GPU 投机、量化专家和 GDN 算子，间接命令重放与共享事件 |
 | [src/backend/cuda/](src/backend/cuda/) | CUDA 算子注册、GDN 与投机算子。`linear/` 放稠密投影与预填算子，`moe/` 放驻 GPU 专家和路由算子 |
 
-跟一次 MTP 请求可以从会话的 `append` 看草稿宽度、接受和提交，再到计算图的 `mtp_verify` 看设备上的草稿与验证如何衔接。[会话执行](src/runtime/generate.cpp) · [MTP 计算图](src/graph/graph.cpp)
+跟一次 MTP 请求可以从会话的 `append` 看草稿宽度、接受和提交，再到计算图的 `mtp_verify` 看设备上的草稿与验证如何衔接。[会话执行](src/runtime/generate.cpp) · [MTP 计算图](src/graph/mtp.cpp)
 
 ## 构建
 
@@ -113,7 +113,7 @@ Metal 上的 Qwen4 FP16 QSA 可在常驻 KV 和 SSD KV 下共用分组 Prefill�
 ## 接入其他模型
 
 - 引擎按 GGUF 的 `general.architecture` 选择架构。权重文件名、参数量和量化后缀不参与分派。使用同一计算图和张量布局的其他尺寸从 GGUF 读取层数、隐藏维度、注意力头数、专家数量、每个 token 选用的专家数和循环层布局。[架构表与 GGUF 元数据解析](src/model/architecture.cpp)
-- 接入新的架构标识时，在架构表中指定 block 类型、查询门控、FFN 归一化权重、路由专家权重名和聊天格式。已有三类图分别处理普通混合注意力、带超连接的目标模型和 DFlash 特征草稿。新架构如果改变了层内计算、缓存或回滚规则，需要实现相应的图和状态逻辑。[架构描述](src/model/architecture.hpp) · [计算图](src/graph/graph.cpp) · [超连接实现](src/graph/qwen4.cpp)
+- 接入新的架构标识时，在架构表中指定 block 类型、查询门控、FFN 归一化权重、路由专家权重名和聊天格式。已有三类图分别处理普通混合注意力、带超连接的目标模型和 DFlash 特征草稿。新架构如果改变了层内计算、缓存或回滚规则，需要实现相应的图和状态逻辑。[架构描述](src/model/architecture.hpp) · [计算图](src/graph/plan.cpp) · [超连接实现](src/graph/qwen4.cpp)
 - 分词按 `tokenizer.ggml.model` 和 `tokenizer.ggml.pre` 选择。当前字节级 BPE 支持 `qwen2`、`qwen35` 和 `qwen4`。Qwen4 优先匹配词表中的完整预分词片段，文本聊天默认关闭思考，可用 `--thinking` 启用。原始文本模式可以使用缺少聊天标记的词表。[分词与对话编码](src/model/vocab.cpp)
 - 增加专用 CUDA 算子时，在算子边界声明它接受的形状和权重类型，保留通用图用于其他形状。例如驻 GPU 的 IQ2 专家内核支持隐藏维度 2048、专家中间维度 512、top‑8，其他组合走通用专家矩阵乘。接入验收应使用相同提示逐 token 对比目标单步与投机输出，并覆盖拒绝草稿后的续写。[IQ 专家形状约束](src/backend/cuda/moe/iq_moe.h) · [权重匹配与调用](src/backend/cuda/moe/gpu_moe.cpp)
 

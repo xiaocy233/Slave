@@ -90,7 +90,7 @@ size_t estimate_metal_full_residency_bytes(const GenerationOptions &o, const nat
             state +=
                 (size_t(s.state_dim) * s.state_dim * s.v_groups + 3 * size_t(conv_ch)) * sizeof(float) * size_t(slots);
         } else if (!o.cpu_kv) {
-            const int ratio = !s.ratios.empty() ? s.ratios[i] : 0;
+            const int ratio = s.qsa_ratio(i);
             state += qsa_kv_row_bytes(s.head_dim, s.kv_heads, ratio > 0 ? o.kv_format : QsaKvFormat::F16) * size_t(ctx);
             if (ratio > 0 && s.index_dim > 0) {
                 state += (size_t(ctx / ratio + 64) + 64) * size_t(s.index_dim) * sizeof(uint16_t);
@@ -182,10 +182,9 @@ native::Vocab load_target(native::Devices &devices, native::Weights &model, cons
         if (warm_hc) rows = std::min({o.context, o.prefill_rows, 2048});
 #endif
         const int window = kv_window(o.context, rows);
-        Memory scratch(devices, model, shape, window, 0, o.cpu_kv || cb.host_kv != nullptr, {}, false, {}, false,
-                       o.prefill_rows, false, nullptr, false, false, o.kv_format);
-        Plan prefill(devices, model, model, shape, scratch, nullptr, nullptr, Pass::WarmPrefill, rows, window);
-        prefill.run(0, 0, std::vector<int>(rows, 0), nullptr);
+        Runner::warmup(devices, model, shape, rows,
+                       {.capacity = window, .prefill_rows = o.prefill_rows,
+                        .host_kv = o.cpu_kv || cb.host_kv != nullptr, .kv_format = o.kv_format});
     } catch (const std::bad_alloc &) {
         // The real prompt can be smaller than the preparation batch.
     } catch (const std::runtime_error &) {
@@ -481,9 +480,7 @@ void Session::State::open_archive(const KvBudget &kv_budget) {
     Shape target_shape(model);
     int qsa_count = 0;
     for (int i = 0; i < target_shape.layers; ++i)
-        if (!target_shape.recurrent[i] && (model.architecture.graph == BlockGraph::Hybrid ||
-                                           (!target_shape.ratios.empty() && target_shape.ratios[i] > 0)))
-            ++qsa_count;
+        if (target_shape.archives_kv(i, model.architecture.graph)) ++qsa_count;
     if (mtp) ++qsa_count;
     kv_ssd = make_qsa_ssd_store(devices, o.kv_ssd_dir, o.context, qsa_count, model.dimensions.blocks, ssd_gpu_mb,
                                 ssd_host_mb, std::max(o.prefill_rows, width + 1));
@@ -526,7 +523,7 @@ void Session::State::configure_metal_batch(bool measure_growth, bool auto_slots,
         bool supported = s.head_dim == 256 && s.heads == s.kv_heads * 8 && s.index_dim == 128 &&
                          s.index_budget == 2048 && !s.ratios.empty() && s.swa.empty();
         for (int i = 0; supported && i < s.layers; ++i)
-            if (!s.recurrent[i] && s.ratios[i + s.first_layer] != 4) supported = false;
+            if (!s.recurrent[i] && s.qsa_ratio(i) != 4) supported = false;
         if (model.architecture.graph == BlockGraph::Hybrid) {
             if (s.head_dim != 256 || s.kv_heads % 2 || !s.swa.empty())
                 throw std::invalid_argument(
@@ -633,15 +630,34 @@ Session::State::State(const GenerationOptions &options, const qwenedge_callbacks
     allocate_sampler(draft_weights);
 #endif
     auto create_runners = [&](int ctx, int rows, bool measure_only = false) {
-        const bool capture_decode = draft_weights && draft_weights->architecture.dflash2();
-        target = std::make_unique<Runner>(devices, model, model, ctx, width, o.cpu_kv, cb, taps, nullptr, split.get(),
-                                          mtp, rows, grow_q4_context, kv_ssd, measure_only, tree_dflash, o.kv_format,
-                                          capture_decode, target_host_kv);
-        if (draft_weights)
-            draft = std::make_unique<Runner>(devices, *draft_weights, model, ctx, 0, o.cpu_kv, cb,
-                                             std::span<const int>{}, &target->memory, nullptr, false, rows,
-                                             grow_q4_context, mtp ? kv_ssd : nullptr, measure_only, false,
-                                             mtp ? o.kv_format : QsaKvFormat::F16, capture_decode, draft_host_kv);
+        RunnerConfig main{.capacity = ctx,
+                          .prefill_rows = rows,
+                          .width = width,
+                          .growing = grow_q4_context,
+                          .measure_only = measure_only,
+                          .host_kv = o.cpu_kv,
+                          .host_layers = target_host_kv,
+                          .kv_ssd = kv_ssd,
+                          .kv_format = o.kv_format,
+                          .taps = taps,
+                          .capture_final = mtp,
+                          .capture_decode = draft_weights && draft_weights->architecture.dflash2(),
+                          .tree_verification = tree_dflash,
+                          .experts = split.get()};
+        target = std::make_unique<Runner>(devices, model, model, cb, main);
+        if (draft_weights) {
+            RunnerConfig proposal{.capacity = ctx,
+                                  .prefill_rows = rows,
+                                  .growing = grow_q4_context,
+                                  .measure_only = measure_only,
+                                  .host_kv = o.cpu_kv,
+                                  .host_layers = draft_host_kv,
+                                  .kv_ssd = mtp ? kv_ssd : nullptr,
+                                  .kv_format = mtp ? o.kv_format : QsaKvFormat::F16,
+                                  .capture_decode = main.capture_decode,
+                                  .source = &target->memory};
+            draft = std::make_unique<Runner>(devices, *draft_weights, model, cb, proposal);
+        }
         bind_sampler(*target, draft.get());
     };
     const bool measure_growth = auto_slots && (capacity != o.context || allocated_prefill != o.prefill_rows);

@@ -1,0 +1,279 @@
+#include "memory.hpp"
+#include <algorithm>
+#include <cstring>
+#include <limits>
+
+namespace qwenedge::native {
+
+static int kv_capacity(const Weights &w, const Shape &s, int cap, bool gpu) {
+    if (!w.architecture.dflash2()) return cap;
+    int rows = std::min(cap, s.window);
+#ifdef QWENEDGE_HAS_CUDA
+    // A fused CUDA round may write rejected rows before rollback.
+    rows = std::min(cap, s.window + 8);
+#elif defined(QWENEDGE_HAS_METAL)
+    // Ring MPP loads a full 128-key tile, including its masked tail.
+    if (gpu && s.window == 2048) rows = (rows + 127) / 128 * 128;
+#endif
+    (void)gpu;
+    return rows;
+}
+
+std::vector<uint8_t> KvBudget::plan(const Weights &w, int context, bool gpu, bool force_host,
+                                    const qwenedge_callbacks &cb, bool draft, bool tree, bool ssd, QsaKvFormat format) {
+    if (gpu_mb < 0 && host_mb < 0) return {};
+    const Shape s(w, draft && !w.architecture.feature_draft());
+    std::vector<uint8_t> host(s.layers);
+    for (int i = 0; i < s.layers; ++i) {
+        if (s.recurrent[i]) continue;
+        const int layer = i + s.first_layer;
+        const bool qsa = s.qsa_ratio(i) > 0;
+        bool cpu = !gpu || force_host || (cb.host_kv && cb.host_kv(cb.user, layer, draft));
+        if (ssd && s.archives_kv(i, w.architecture.graph)) {
+            host[i] = cpu;
+            continue; // SSD slots and pages use the budget left after resident KV.
+        }
+        const auto type = qsa ? format : QsaKvFormat::F16;
+        const size_t row = qsa_kv_row_bytes(s.head_dim, s.kv_heads, type);
+        const size_t bytes = row * kv_capacity(w, s, context, true);
+        if (!cpu && (gpu_mb < 0 || gpu_bytes + bytes <= (size_t(gpu_mb) << 20))) {
+            gpu_bytes += bytes;
+            ++gpu_layers;
+            continue;
+        }
+        if (tree || type == QsaKvFormat::Q8)
+            throw std::invalid_argument("Insufficient --kv-gpu-mb for GPU-only tree or Q8 KV");
+        host[i] = 1;
+        host_bytes += row * kv_capacity(w, s, context, false);
+        ++host_layers;
+        if (host_mb >= 0 && host_bytes > (size_t(host_mb) << 20))
+            throw std::invalid_argument("Insufficient --kv-gpu-mb / --kv-host-mb for whole KV layers at this --ctx");
+    }
+    return host;
+}
+
+Memory::Memory(Devices &d, const Weights &w, const Shape &s, const qwenedge_callbacks &cb, const RunnerConfig &cfg)
+    : fast_arena(arena((9 * size_t(s.layers) + 8) * ggml_tensor_overhead())),
+      host_arena(arena((3 * size_t(s.layers) + 8) * ggml_tensor_overhead())), kv_ssd(cfg.kv_ssd),
+      layers(s.layers), capacity(cfg.capacity), slots(cfg.width + 1), tree_tape(cfg.tree_verification) {
+    const bool is_draft = cfg.source != nullptr;
+    const int cap = cfg.capacity, width = cfg.width;
+    const auto host_layers = cfg.host_layers;
+    const bool any_host = cfg.host_kv || cb.host_kv || std::find(host_layers.begin(), host_layers.end(), 1) != host_layers.end();
+    for (int i = 0; i < s.layers; ++i) {
+        auto &l = layers[i];
+        if (s.recurrent[i]) {
+            auto *kernel = w.get("blk." + std::to_string(i) + ".ssm_conv1d.weight");
+            int conv_slots=slots;
+#ifdef QWENEDGE_HAS_METAL
+            if (cfg.tree_verification && d.gpu && !is_draft && s.hc > 1 && s.state_dim == 128)
+                ++conv_slots;
+#endif
+            // Tree fusion reads committed history at slot zero while all
+            // speculative snapshots are written to disjoint slots 1..8.
+            l.conv = ggml_new_tensor_2d(fast_arena.get(), GGML_TYPE_F32,
+                                        (kernel->ne[0] - 1) * kernel->ne[1], conv_slots);
+            const int64_t state_size = int64_t(s.state_dim) * s.state_dim * s.v_groups;
+#if defined(QWENEDGE_HAS_METAL) || defined(QWENEDGE_HAS_CUDA)
+#ifdef QWENEDGE_HAS_CUDA
+            const bool compact = s.hc == 4 && w.canonical_q6 &&
+                kernel->ne[0] == 4 && kernel->type == GGML_TYPE_F32 && ggml_is_contiguous(kernel) &&
+                s.k_groups > 0 && s.v_groups % s.k_groups == 0;
+#else
+            const bool compact = (w.resident_backbone || s.hc > 1) && (!s.experts || s.hc > 1) && (cfg.tree_verification || width > 1);
+#endif
+            if (compact && d.gpu && (cfg.capture_final || (s.hc > 1 && !cfg.taps.empty())) && width > 0 && width < 16 &&
+                !any_host && !cb.place && !cb.keep && s.state_dim == 128) {
+                auto *bias = w.find(Weights::layer_name(i, "ssm_dt.bias"));
+                auto *rate = w.find(Weights::layer_name(i, "ssm_a"));
+                if (bias && rate && bias->type == GGML_TYPE_F32 && rate->type == GGML_TYPE_F32 &&
+                    ggml_nelements(bias) == s.v_groups && ggml_nelements(rate) == s.v_groups) {
+                    if (!update_control)
+                        update_control = ggml_new_tensor_1d(fast_arena.get(), GGML_TYPE_I32, 3);
+                    // The anchor is followed by two alternating banks of aligned (key, delta, decay) records.
+                    const int64_t record_size = int64_t(s.v_groups) * (2 * s.state_dim + 4);
+                    l.updates = ggml_new_tensor_1d(fast_arena.get(), GGML_TYPE_F32,
+                                                  state_size + 2 * slots * record_size);
+                    l.recurrent = ggml_view_2d(fast_arena.get(), l.updates, state_size, 1,
+                                              state_size * sizeof(float), 0);
+                }
+            }
+#endif
+            if (!l.recurrent)
+                l.recurrent = ggml_new_tensor_2d(fast_arena.get(), GGML_TYPE_F32, state_size, slots);
+        } else {
+            const bool on_cpu = d.gpu && (host_layers.empty()
+                ? cfg.host_kv || (cb.host_kv && cb.host_kv(cb.user, i + s.first_layer, is_draft))
+                : host_layers[i] != 0);
+            auto *a = on_cpu ? host_arena.get() : fast_arena.get();
+            const int global_layer = i + s.first_layer;
+            const int ratio = s.qsa_ratio(i);
+            if (kv_ssd && w.architecture.graph == BlockGraph::Hybrid) {
+                kv_ssd->init_layer(global_layer, s.head_dim, s.kv_heads, 0);
+            } else if (kv_ssd && ratio > 0) {
+                kv_ssd->init_layer(global_layer, s.head_dim, s.kv_heads, s.index_budget);
+                const int ring_cap = ((std::max(cfg.prefill_rows, std::max(slots, 16)) + 32 + 63) / 64) * 64;
+                const int max_groups = (cap + ratio - 1) / ratio;
+                l.index_keys = ggml_new_tensor_2d(a, GGML_TYPE_F16, s.index_dim, ring_cap);
+                l.pooled_index_keys = ggml_new_tensor_2d(a, GGML_TYPE_F16, s.index_dim, max_groups);
+            } else {
+                const int rows = kv_capacity(w, s, cap, d.gpu && !on_cpu);
+                const bool q8 = cfg.kv_format == QsaKvFormat::Q8 && ratio > 0;
+                if (q8 && (!d.gpu || on_cpu || s.head_dim != 256 || s.heads != 8 * s.kv_heads))
+                    throw std::invalid_argument("Q8 QSA KV requires GPU attention with head dimension 256 and GQA 8");
+                l.k = ggml_new_tensor_2d(a, q8 ? GGML_TYPE_I8 : GGML_TYPE_F16,
+                                       s.kv_heads * s.head_dim, rows);
+                l.v = ggml_dup_tensor(a, l.k);
+                if (q8)
+                    l.qsa_scales = ggml_new_tensor_2d(a, GGML_TYPE_F32, 2 * s.kv_heads, rows);
+                if (!s.ratios.empty() && (cap > s.index_budget || cfg.growing) && ratio > 0) {
+#if defined(QWENEDGE_HAS_CUDA) || defined(QWENEDGE_HAS_METAL)
+                    if (d.gpu && !any_host) {
+                        const int ring_cap = std::max(2112, ((std::max(cfg.prefill_rows, std::max(slots, 16)) + 32 + 63) / 64) * 64);
+                        const int max_groups = (cap + ratio - 1) / ratio;
+                        l.index_keys = ggml_new_tensor_2d(a, GGML_TYPE_F16, s.index_dim, ring_cap);
+                        l.pooled_index_keys = ggml_new_tensor_2d(a, GGML_TYPE_F16, s.index_dim, max_groups);
+                    } else
+#endif
+                    {
+                        l.index_keys =
+                            ggml_new_tensor_2d(a, GGML_TYPE_F16, s.index_dim, (cap + ratio - 1) / ratio * ratio);
+                    }
+                }
+            }
+        }
+        if (i == s.ple_layer) {
+            token_history.resize(cap);
+            auto *kernel = w.get("blk." + std::to_string(i) + ".ple_conv1d.weight");
+            l.ple = ggml_new_tensor_2d(fast_arena.get(), GGML_TYPE_F32,
+                                       (kernel->ne[0] - 1) * s.ngram * s.hc * s.hidden, slots);
+        }
+#if defined(QWENEDGE_HAS_METAL) || defined(QWENEDGE_HAS_CUDA)
+        if (cfg.tree_verification && l.pooled_index_keys && !is_draft)
+            l.tree_index_keys = ggml_new_tensor_2d(fast_arena.get(), GGML_TYPE_F32, s.index_dim, slots);
+#endif
+    }
+    int feature_rows = std::min(std::max(cfg.prefill_rows, slots), cap);
+#ifdef QWENEDGE_HAS_METAL
+    // DFlash2 consumes at most window - 1 prompt rows and all live verification rows.
+    if (d.gpu && !is_draft && !any_host && w.architecture.graph == BlockGraph::HyperConnection)
+        feature_rows = std::min(feature_rows, std::max(dflash2_window, slots));
+#endif
+    for (int i : cfg.taps) {
+        if (i < 0 || i >= s.layers || layers[i].feature)
+            throw std::runtime_error("Invalid DFlash target layer");
+        layers[i].feature = ggml_new_tensor_2d(fast_arena.get(), GGML_TYPE_F32, s.hidden, feature_rows);
+    }
+    if (cfg.capture_final)
+        final_hidden =
+            ggml_new_tensor_2d(fast_arena.get(), GGML_TYPE_F32, s.hidden * s.hc,
+                              std::min(std::max(cfg.prefill_rows, slots), cap));
+    if (!is_draft && (cfg.capture_final || !cfg.taps.empty()) && w.mtp_vocab_tiles)
+        proposal_tiles = ggml_new_tensor_1d(fast_arena.get(), GGML_TYPE_I32, w.mtp_vocab_tiles);
+#ifdef QWENEDGE_HAS_CUDA
+    if (cfg.tree_verification && proposal_tiles)
+        tree_tile_peaks = ggml_new_tensor_2d(fast_arena.get(), GGML_TYPE_F32,
+                                              w.output_weight()->ne[1] / w.mtp_tile_width, slots);
+#endif
+    if (s.first_layer) {
+        pending = ggml_new_tensor_1d(fast_arena.get(), GGML_TYPE_F32, s.hidden * s.hc);
+        chain = ggml_dup_tensor(fast_arena.get(), pending);
+    }
+    auto allocate = [&](Arena &a, ggml_backend_t backend, Buffer &b) {
+        if (!ggml_get_first_tensor(a.get()))
+            return;
+        if (cfg.measure_only) {
+            auto buft = ggml_backend_get_default_buffer_type(backend);
+            if (backend == d.fast())
+                planned_fast_bytes = ggml_backend_alloc_ctx_tensors_from_buft_size(a.get(), buft);
+            b.reset(ggml_backend_buft_alloc_buffer(buft, 0));
+            if (!b) throw std::bad_alloc();
+            // External leaves need placement and a non-null identity for the GGML
+            // measuring allocator. This full-context runner is never executed.
+            for (auto *t = ggml_get_first_tensor(a.get()); t; t = ggml_get_next_tensor(a.get(), t)) {
+                t->buffer = b.get();
+                t->data = t;
+            }
+            return;
+        }
+        b.reset(ggml_backend_alloc_ctx_tensors(a.get(), backend));
+        if (!b)
+            throw std::runtime_error("Model state allocation failed");
+        ggml_backend_buffer_clear(b.get(), 0);
+    };
+    allocate(fast_arena, d.fast(), fast_buffer);
+    allocate(host_arena, d.cpu.get(), host_buffer);
+}
+void Memory::copy_to(Memory &dst, int live_positions) const {
+    if (live_positions < 0 || live_positions > capacity || capacity > dst.capacity)
+        throw std::runtime_error("Invalid live prefix during context growth");
+    auto copy = [](Tensor *from, Tensor *to) {
+        if (!from) return;
+        if (!to || from->type != to->type || ggml_nbytes(to) < ggml_nbytes(from))
+            throw std::runtime_error("Incompatible inference state during context growth");
+        auto slice = *from;
+        slice.view_src = nullptr;
+        slice.view_offs = 0;
+        slice.buffer = to->buffer;
+        slice.data = to->data;
+        ggml_backend_tensor_copy(from, &slice);
+    };
+    auto copy_prefix = [&](Tensor *from, Tensor *to) {
+        if (!from || !live_positions) return;
+        if (!to || from->ne[0] != to->ne[0] || from->ne[1] < live_positions || !ggml_is_matrix(from))
+            throw std::runtime_error("Incompatible KV prefix during context growth");
+        Tensor prefix = *from;
+        prefix.ne[1] = live_positions;
+        prefix.nb[3] = prefix.nb[2] = prefix.nb[1] * live_positions;
+        copy(&prefix, to);
+    };
+    for (size_t i = 0; i < layers.size(); ++i) {
+        const auto &old = layers[i], &next = dst.layers[i];
+        copy_prefix(old.k, next.k);
+        copy_prefix(old.v, next.v);
+        copy_prefix(old.qsa_scales, next.qsa_scales);
+        copy(old.conv, next.conv);
+        copy(old.ple, next.ple);
+        if (old.pooled_index_keys) {
+            copy(old.index_keys, next.index_keys);
+            const int live_groups = live_positions / 4;
+            if (live_groups > 0) {
+                Tensor prefix = *old.pooled_index_keys;
+                prefix.ne[1] = live_groups;
+                prefix.nb[3] = prefix.nb[2] = prefix.nb[1] * live_groups;
+                copy(&prefix, next.pooled_index_keys);
+            }
+        } else {
+            copy_prefix(old.index_keys, next.index_keys);
+        }
+#if defined(QWENEDGE_HAS_CUDA) || defined(QWENEDGE_HAS_METAL)
+        if (old.updates) copy(old.updates, next.updates);
+        else
+#endif
+            copy(old.recurrent, next.recurrent);
+    }
+    copy(final_hidden, dst.final_hidden);
+    copy(pending, dst.pending);
+    copy(chain, dst.chain);
+    copy(proposal_tiles, dst.proposal_tiles);
+    if (!token_history.empty())
+        std::copy_n(token_history.begin(), live_positions, dst.token_history.begin());
+#if defined(QWENEDGE_HAS_CUDA) || defined(QWENEDGE_HAS_METAL)
+    copy(update_control, dst.update_control);
+    dst.update_rows = update_rows;
+    dst.read_half = read_half;
+#endif
+}
+void Memory::reset() {
+    if (fast_buffer)
+        ggml_backend_buffer_clear(fast_buffer.get(), 0);
+    if (host_buffer)
+        ggml_backend_buffer_clear(host_buffer.get(), 0);
+    std::fill(token_history.begin(), token_history.end(), 0);
+#if defined(QWENEDGE_HAS_CUDA) || defined(QWENEDGE_HAS_METAL)
+    update_rows = 0;
+    read_half = 0;
+#endif
+}
+
+} // namespace qwenedge::native

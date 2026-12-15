@@ -1,7 +1,7 @@
 #pragma once
 #include "options.hpp"
 #include "sampler.hpp"
-#include "graph/graph.hpp"
+#include "graph/runner.hpp"
 #include "graph/dflash_acceptance.hpp"
 #include "graph/dflash_lookup.hpp"
 #include <chrono>

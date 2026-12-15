@@ -1,0 +1,107 @@
+#pragma once
+#include "model/model.hpp"
+#include "model/kv_format.hpp"
+#include "offload/experts.hpp"
+#include "offload/kv_ssd.hpp"
+#include "execution_limits.hpp"
+#include "dflash_tree.hpp"
+#ifdef QWENEDGE_HAS_CUDA
+#include "backend/cuda/sampling.hpp"
+#endif
+#include <array>
+#include <future>
+#include <span>
+
+namespace qwenedge::native {
+
+struct LayerState {
+    Tensor *k = nullptr, *v = nullptr, *conv = nullptr, *recurrent = nullptr, *feature = nullptr;
+    Tensor *ple = nullptr, *index_keys = nullptr, *pooled_index_keys = nullptr;
+    Tensor *tree_index_keys = nullptr;
+    Tensor *qsa_scales = nullptr;
+#if defined(QWENEDGE_HAS_METAL) || defined(QWENEDGE_HAS_CUDA)
+    Tensor *updates = nullptr;
+#endif
+};
+
+// K/V payload budgets are shared by the target and proposal runners.
+// Plan once for the requested context so growth cannot move live cache rows.
+struct KvBudget {
+    int gpu_mb, host_mb;
+    size_t gpu_bytes = 0, host_bytes = 0;
+    int gpu_layers = 0, host_layers = 0;
+    static int remaining(int limit, size_t used) {
+        return limit < 0 ? -1 : int(((size_t(limit) << 20) - used) >> 20);
+    }
+    std::vector<uint8_t> plan(const Weights &, int context, bool gpu, bool force_host,
+                              const qwenedge_callbacks &, bool draft, bool tree, bool ssd, QsaKvFormat);
+};
+
+struct Memory;
+// Consumed at construction only. Spans borrow session-owned storage and
+// the draft's source points at the target memory for its whole lifetime.
+struct RunnerConfig {
+    int capacity;
+    int prefill_rows;
+    int width = 0;
+    bool growing = false;
+    bool measure_only = false;
+    bool host_kv = false;
+    std::span<const uint8_t> host_layers{};
+    std::shared_ptr<QsaSsdStore> kv_ssd{};
+    QsaKvFormat kv_format = QsaKvFormat::F16;
+    std::span<const int> taps{};
+    bool capture_final = false;
+    bool capture_decode = false;
+    bool tree_verification = false;
+    const Memory *source = nullptr;
+    Experts *experts = nullptr;
+};
+
+struct Memory {
+    Arena fast_arena, host_arena;
+    Buffer fast_buffer, host_buffer;
+    size_t planned_fast_bytes = 0;
+    std::shared_ptr<QsaSsdStore> kv_ssd;
+    std::vector<LayerState> layers;
+    std::vector<int> token_history;
+#ifdef QWENEDGE_HAS_METAL
+    // Fixed for the lifetime of the target runner. Storage and synchronization
+    // live in kv_ssd only when the target actually has an archive.
+    struct MetalBatch {
+        int chunk_rows = 0, group_rows = 0;
+        explicit operator bool() const { return chunk_rows > 0; }
+    } metal_batch;
+    // One host embedding batch for the next Metal prefill group.
+    std::vector<int> embedding_tokens;
+    std::future<std::vector<char>> pending_embeddings;
+    struct PackedPle {
+        const Tensor *table = nullptr;
+        std::vector<int> rows;
+        std::vector<uint8_t> data;
+    } prefetched_ple;
+#endif
+    // Only the target runner exports logits. Draft heads still return proposals.
+    bool sample_target = false;
+    std::vector<float> logits;
+    Tensor *final_hidden = nullptr, *pending = nullptr, *chain = nullptr;
+    Tensor *proposal_tiles = nullptr;
+#ifdef QWENEDGE_HAS_CUDA
+    Tensor *tree_tile_peaks = nullptr;
+    DeviceSampler *sampler = nullptr;
+#endif
+    int capacity, slots;
+    // Tree verification writes raw GDN tapes that must be folded before chunked Prefill.
+    bool tree_tape;
+    DFlashTreeRequest tree_request{};
+    DFlashTreeLayout tree_result{};
+#if defined(QWENEDGE_HAS_METAL) || defined(QWENEDGE_HAS_CUDA)
+    Tensor *update_control = nullptr;
+    int update_rows = 0, read_half = 0;
+#endif
+    Memory(Devices &, const Weights &, const Shape &, const qwenedge_callbacks &, const RunnerConfig &);
+    void copy_to(Memory &, int live_positions) const;
+    void reset();
+};
+
+} // namespace qwenedge::native

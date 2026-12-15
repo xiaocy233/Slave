@@ -44,7 +44,18 @@ add_library(qwenedge_inference STATIC
     src/model/architecture.cpp
     src/offload/autotune.cpp
     src/offload/kv_ssd.cpp
-    src/graph/graph.cpp
+    src/graph/memory.cpp
+    src/graph/plan.cpp
+    src/graph/runner.cpp
+    src/graph/execute.cpp
+    src/graph/projection.cpp
+    src/graph/attention.cpp
+    src/graph/recurrent.cpp
+    src/graph/ffn.cpp
+    src/graph/hybrid.cpp
+    src/graph/mtp.cpp
+    src/graph/ple.cpp
+    src/graph/qsa.cpp
     src/graph/qwen4.cpp
     src/graph/dflash_ops.cpp
     src/graph/dflash.cpp

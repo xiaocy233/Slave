@@ -29,7 +29,7 @@ DFlash2 的 Metal 草稿计算默认包含以下功能；树与线性策略均�
 
 未指定提案数时，在初始化阶段选择默认宽度。显式指定的 `--draft-tokens` 优先。树模式的概率校准仅影响分支排序。
 
-入口：[推理循环](../src/runtime/generate.cpp)、[草稿网络及树提交](../src/graph/dflash.cpp)、[图构建](../src/graph/graph.cpp)、[权重准备](../src/model/model.cpp)、[kernel 条件](../src/backend/metal/round.cpp)、[kernel 选择](../src/backend/metal/encode.mm)。
+入口：[推理循环](../src/runtime/decode.cpp)、[草稿网络及树提交](../src/graph/dflash.cpp)、[图构建](../src/graph/plan.cpp)、[权重准备](../src/model/model.cpp)、[kernel 条件](../src/backend/metal/round.cpp)、[kernel 选择](../src/backend/metal/encode.mm)。
 
 ## 内置的专家缓存、读取和调度
 
@@ -57,7 +57,7 @@ DFlash2 的 Metal 草稿计算默认包含以下功能；树与线性策略均�
 - 驻留 HC Prefill 按实际 attention 分块估算图节点容量；PLE/NGram I/O 使用动态工作领取粒度，让读取任务更均衡。
 - 使用外部草稿、跳过内置 MTP、且 embedding 与 head 分离的 HC 目标，将 embedding 留在主机映射，只上传选中行。普通内置 MTP 不满足这一入口条件。
 
-入口：[权重放置与 I/O](../src/model/model.cpp)、[目标图与 attention](../src/graph/graph.cpp)、[HC/专家连接](../src/graph/qwen4.cpp)、[小批量 kernel 条件](../src/backend/metal/round.cpp)。
+入口：[权重放置与 I/O](../src/model/model.cpp)、[目标图与 attention](../src/graph/attention.cpp)、[HC/专家连接](../src/graph/qwen4.cpp)、[小批量 kernel 条件](../src/backend/metal/round.cpp)。
 
 ## QSA KV 格式
 
