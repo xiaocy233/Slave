@@ -111,7 +111,14 @@ int Session::State::prefill(int prompt, int limit, const RoundModes &modes) {
 #if defined(QWENEDGE_HAS_CUDA) || defined(QWENEDGE_HAS_METAL)
         if (dual_guard.ex) {
             const int rem_after = prompt - (position + chunk_len);
-            const bool seed_decode_cache = chunk_len >= kDualPrefillThreshold && rem_after < kDualPrefillThreshold;
+#ifdef QWENEDGE_HAS_METAL
+            // The staging layout is fixed for this prompt. Swapping experts
+            // before another staged tail would invalidate its file spans.
+            constexpr int staged_rows = metal_min_staged_rows;
+#else
+            constexpr int staged_rows = kDualPrefillThreshold;
+#endif
+            const bool seed_decode_cache = chunk_len >= staged_rows && rem_after < staged_rows;
             if (chunk_len > step)
                 dual_guard.ex->begin_prefill_group(step, group.chunks(), seed_decode_cache);
             else
