@@ -11,24 +11,21 @@ typedef struct qwenedge_options {
     const char *draft; /* optional matching DFlash or MTP GGUF */
     const char *prompt;
     int32_t tokens, context, threads, draft_tokens; /* -1 chooses the draft width */
-    int32_t gpu_layers, gpu_experts; /* -1 selects automatic placement */
+    int32_t gpu_layers, gpu_experts;                /* -1 selects automatic placement */
     uint8_t chat, cpu_kv;
-    uint8_t reserved_v1; /* initialize to zero via qwenedge_default_options() */
 } qwenedge_options;
 
-/* Optional tuning for the native runtime. Keep the original options ABI
- * usable by callers that were compiled before expert offload was added. */
+/* Initialize with qwenedge_default_runtime_options() before overriding fields. */
 typedef struct qwenedge_runtime_options {
     uint32_t struct_size;
-    int32_t pin_expert_layers; /* deprecated/ignored: dynamic expert caching is always enabled */
     int32_t expert_prefetch, cpu_expert_cap, expert_threads;
     int32_t prefill_rows, mtp_vocab_tiles; /* MTP / CUDA DFlash dynamic tiles: -1 auto, 0 full vocabulary (MTP only) */
     uint8_t thinking;
-    const char *kv_ssd_dir; /* optional directory for SSD-backed QSA KV archive */
-    int32_t kv_gpu_mb;      /* GPU KV MiB: -1 auto, 0 host KV or SSD staging only */
-    int32_t kv_host_mb;     /* host KV MiB: -1 auto, 0 no host KV or SSD page cache */
-    uint8_t no_online_tune; /* nonzero disables default online (p, c) search in dynamic cache mode */
-    const char *tune_profile; /* optional path to hardware-aware autotune JSON profile */
+    const char *kv_ssd_dir;       /* optional directory for SSD-backed QSA KV archive */
+    int32_t kv_gpu_mb;            /* GPU KV MiB: -1 auto, 0 host KV or SSD staging only */
+    int32_t kv_host_mb;           /* host KV MiB: -1 auto, 0 no host KV or SSD page cache */
+    uint8_t no_online_tune;       /* nonzero disables default online (p, c) search in dynamic cache mode */
+    const char *tune_profile;     /* optional path to hardware-aware autotune JSON profile */
     const char *reasoning_effort; /* optional: "off", "low", "medium", "high", "xhigh" */
     const char *tools_json;       /* optional JSON array/object of function tool definitions */
 } qwenedge_runtime_options;
@@ -47,8 +44,7 @@ typedef struct qwenedge_callbacks {
 
 typedef struct qwenedge_result {
     const char *mode;
-    int32_t prompt_tokens, generated, rounds, proposed, verified, accepted, rollbacks, target_plans,
-        target_runs;
+    int32_t prompt_tokens, generated, rounds, proposed, verified, accepted, rollbacks, target_plans, target_runs;
     uint64_t cpu_assignments, gpu_assignments, captured_passes;
     double prefill_ms, decode_ms;
 } qwenedge_result;
@@ -60,18 +56,18 @@ typedef struct qwenedge_session qwenedge_session;
  * Each append reuses the model, graph plans and committed conversation state.
  * The prompt and tokens fields of options are only used by qwenedge_generate. */
 int qwenedge_session_open(const qwenedge_options *, const qwenedge_callbacks *, qwenedge_session **, char *error,
-                       size_t error_capacity);
+                          size_t error_capacity);
 int qwenedge_session_open_ex(const qwenedge_options *, const qwenedge_runtime_options *, const qwenedge_callbacks *,
-                          qwenedge_session **, char *error, size_t error_capacity);
-int qwenedge_session_append(qwenedge_session *, const char *text, int32_t max_tokens, qwenedge_result *,
-                         char *error, size_t error_capacity);
+                             qwenedge_session **, char *error, size_t error_capacity);
+int qwenedge_session_append(qwenedge_session *, const char *text, int32_t max_tokens, qwenedge_result *, char *error,
+                            size_t error_capacity);
 int qwenedge_session_reset(qwenedge_session *, char *error, size_t error_capacity);
 void qwenedge_session_close(qwenedge_session *);
 /* Synchronous single-sequence entry point. Returns zero on success. */
 int qwenedge_generate(const qwenedge_options *, const qwenedge_callbacks *, qwenedge_result *, char *error,
-                   size_t error_capacity);
+                      size_t error_capacity);
 int qwenedge_generate_ex(const qwenedge_options *, const qwenedge_runtime_options *, const qwenedge_callbacks *,
-                      qwenedge_result *, char *error, size_t error_capacity);
+                         qwenedge_result *, char *error, size_t error_capacity);
 
 #ifdef __cplusplus
 }

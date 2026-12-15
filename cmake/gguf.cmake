@@ -1,6 +1,8 @@
 include(FetchContent)
 if(QWENEDGE_ENABLE_METAL)
-    enable_language(OBJCXX)
+    # GGML provides Objective-C .m sources alongside our Objective-C++ .mm files.
+    # Register both languages even when the embedding project already enabled C.
+    enable_language(OBJC OBJCXX)
 endif()
 set(BUILD_SHARED_LIBS OFF)
 if(QWENEDGE_ENABLE_METAL)
