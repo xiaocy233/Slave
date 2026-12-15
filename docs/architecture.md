@@ -31,7 +31,7 @@
 | 任务 | 修改位置 | 要保持的约束 |
 |---|---|---|
 | 改变 KV 常驻与归档范围 | [Shape](../src/model/architecture.hpp) · [KvBudget](../src/graph/memory.cpp) | 目标与草稿共享预算。计入常驻的行不能再次分给归档热槽 |
-| 改变分块或分组 | [调度](../src/runtime/prefill_schedule.hpp) · [Metal 分组图](../src/graph/metal_ssd.cpp) | 预取和执行用相同边界，留足尾块的草稿特征，保持首组稠密前缀和最后一组的路由语义 |
+| 改变分块或分组 | [调度](../src/runtime/prefill_schedule.hpp) · [Metal 分组图](../src/graph/metal_ssd.cpp) | 预取和执行用相同边界，留足尾块的草稿特征，保持首组稠密前缀和最后一组的路由语义。分组用 `MetalBatch::active()` 判断，FP16 专用算子用 `fp16_kernels` 判断 |
 | 改变读写与缓存 | [页归档](../src/offload/kv/archive.hpp) · [层写入](../src/offload/kv/layer.cpp) · [读取](../src/offload/kv/gather.cpp) | 未完成的页、异步写回和覆盖后的旧页都要按提交顺序处理 |
 | 改变设备同步 | [Metal 事件工作线程](../src/offload/metal_kv_store.cpp) · [CUDA 邮箱](../src/offload/kv/mailbox.cpp) | 设备读取前发布就绪信号。取消或 I/O 失败时唤醒等待方，并把错误带回调用者 |
 | 改变专家池 | [公共配置与接口](../src/offload/experts.hpp) · [Metal 容量](../src/offload/metal/capacity.cpp) · [CUDA 专家](../src/offload/experts.cu) | 规划和分配使用一致的对齐、暂存与峰值估算。移动权重时同步更新图中引用 |

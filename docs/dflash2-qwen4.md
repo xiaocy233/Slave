@@ -59,3 +59,11 @@ or DFlash's own ring attention. Q8 requires CUDA or Metal QSA (head dimension
 256, GQA 8), without CPU KV placement or QSA KV SSD offload. Metal reads
 Q8 directly. CUDA unpacks one temporary FP16 attention window at a time,
 reusing the graph workspace across layers.
+
+On Metal, resident Q8 can share streamed experts across physical Prefill
+chunks. The scheduler keeps each chunk's original attention window,
+including groups that cross from dense to sparse QSA. Each feature tap
+copies its part of the group's suffix into the existing buffer. When a
+physical chunk holds fewer rows than the draft needs, the scheduler limits
+the group so that all required rows are injected before the buffer is reused.
+The draft and target keep their usual Q8-session Decode paths.

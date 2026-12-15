@@ -108,6 +108,8 @@ qwenedge-cli generate --model MODEL.gguf --prompt "你好" --greedy 0 --temperat
 
 Metal 上的 Qwen4 FP16 QSA 可在常驻 KV 和 SSD KV 下共用分组 Prefill。使用 DFlash2 或单主模型时，`generate` 还支持 `--ubatch 4096`。首组按 2048 行切分，后续每组最多 4 × 4096 行。常驻模式直接读写各层 K、V，按预算测量图工作区和专家槽。
 
+Metal 上使用 `--kv-q8 1` 和专家卸载时，兼容的 Qwen4 模型也会按预算把多个物理块放入同一张图，逐层复用本次加载的专家。Q8 保留原来的物理分块、注意力窗口和解码算子。使用 DFlash2 或单主模型、上下文和工作区可容纳至少两块时，也可以指定 `--ubatch 4096`。较小分块的尾部会根据草稿窗口自动缩短分组。
+
 普通 KV 按 `--ctx` 规划，目标和草稿共用预算。按层优先放到 GPU，放不下的整层转到主存。DFlash2 环形 KV 按实际环形容量计费。主存也不足时会报错。预算包括常驻 K/V 和量化比例因子，不包括索引、GDN 状态、计算图工作区或模型权重。
 
 `--kv-ssd-dir` 支持 QSA 分页和 Metal 上的 Qwen3.5 单主模型全注意力层。Metal FP16 路径将多个 Prefill 块放进同一张图，按层轮转历史 K/V，QSA 验证按需读取选中页。Metal QSA SSD 默认线性验证，可显式选择 DFlash2 树。Q8 QSA 仍要求 GPU 常驻。详见 [Metal SSD KV](docs/metal-ssd-kv.md) 和 [QSA KV 格式](docs/dflash2-qwen4.md#qsa-kv-format)。
