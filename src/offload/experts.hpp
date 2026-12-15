@@ -98,16 +98,24 @@ class Experts {
 #ifdef QWENEDGE_HAS_METAL
 size_t metal_host_reclaimable_bytes(size_t page);
 inline constexpr int metal_min_staged_rows = 64;
-std::unique_ptr<Experts> make_metal_experts(const Weights &, ggml_backend_t, int capacity, int threads, int rows,
-                                            bool movable, int prefetch, int cpu_cap, bool staging,
-                                            const MeasureExpertGraphs &, const ExpertBudget &, bool build_miss_grid = false);
 #endif
 #ifdef QWENEDGE_HAS_CUDA
 ExpertBudget cuda_expert_budget(std::optional<size_t> requested);
-std::unique_ptr<Experts> make_experts(const Weights &, int layers, int used, int resident, int threads,
-                                      int max_rows, bool movable, int prefetch, int cpu_cap,
-                                      int prefill_rows, int decode_rows, bool staging, const MeasureExpertGraphs &,
-                                      const ExpertBudget &, int requested_pin_layers = -1,
-                                      CodebookPlacement *codebooks = nullptr);
+#endif
+
+#if defined(QWENEDGE_HAS_CUDA) || defined(QWENEDGE_HAS_METAL)
+// The same request is used for fixed placement and graph-measured auto sizing.
+// The backend consumes it synchronously and owns the resulting buffers.
+struct ExpertConfig {
+    int resident = -1, threads = 0, workspace_rows = 0;
+    int prefetch = 0, cpu_cap = 0;
+    bool movable = false, staging = false;
+    int prefill_rows = 0, decode_rows = 0, pin_layers = -1;
+    bool build_miss_grid = false;
+    CodebookPlacement *codebooks = nullptr;
+};
+
+std::unique_ptr<Experts> make_experts(const Weights &, ggml_backend_t, const ExpertConfig &,
+                                      const MeasureExpertGraphs &, const ExpertBudget &);
 #endif
 } // namespace qwenedge::native

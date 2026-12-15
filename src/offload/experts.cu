@@ -2291,11 +2291,14 @@ ExpertBudget cuda_expert_budget(std::optional<size_t> requested) {
     require_cuda(cudaMemGetInfo(&free, &total));
     return ExpertBudget::from_device(free, total, requested);
 }
-std::unique_ptr<Experts> make_experts(const Weights &m, int layers, int top, int resident, int threads,
-                                      int rows, bool movable, int prefetch, int cpu_cap,
-                                      int prefill_rows, int decode_rows, bool staging, const MeasureExpertGraphs &measure,
-                                      const ExpertBudget &budget, int requested_pin_layers,
-                                      CodebookPlacement *codebooks) {
+std::unique_ptr<Experts> make_experts(const Weights &m, ggml_backend_t, const ExpertConfig &cfg,
+                                      const MeasureExpertGraphs &measure, const ExpertBudget &budget) {
+    const int layers = m.dimensions.target_blocks(), top = m.dimensions.used;
+    const int threads = cfg.threads, rows = cfg.workspace_rows, prefetch = cfg.prefetch, cpu_cap = cfg.cpu_cap;
+    const int prefill_rows = cfg.prefill_rows, decode_rows = cfg.decode_rows, requested_pin_layers = cfg.pin_layers;
+    const bool movable = cfg.movable, staging = cfg.staging;
+    auto *codebooks = cfg.codebooks;
+    int resident = cfg.resident;
     int pin_layers = -1;
     ExpertWorkspace graphs;
     const int total = m.dimensions.experts;

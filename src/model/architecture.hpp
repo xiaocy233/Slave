@@ -6,6 +6,9 @@
 
 namespace qwenedge::native {
 struct Weights;
+enum class Backend;
+inline constexpr int dflash2_window = 2048;
+void validate_draft(const Weights &target, const Weights &draft, int vocabulary, Backend backend);
 
 enum class BlockGraph { Hybrid, HyperConnection, FeatureDraft };
 struct RoutedWeights {

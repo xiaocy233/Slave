@@ -1,9 +1,9 @@
 #include "session_state.hpp"
+#include "placement.hpp"
 #include "ggml-cpu.h"
 #include "graph/execution_limits.hpp"
 #ifdef QWENEDGE_HAS_METAL
 #include "backend/metal/replay.h"
-#include <unistd.h>
 #endif
 #ifdef QWENEDGE_HAS_CUDA
 #include "backend/cuda/moe/gpu_moe.hpp"
@@ -44,91 +44,11 @@ GenerationOptions resolve_initial_options(GenerationOptions o, native::SavedTune
     if (o.chat) o.thinking = resolve_thinking_enabled(eff, o.thinking);
     return o;
 }
-#ifdef QWENEDGE_HAS_METAL
-constexpr int gpu_dflash_width = 2;
-#else
-constexpr int gpu_dflash_width = 5;
-#endif
 bool resident_round(const native::Weights &model) {
 #ifdef QWENEDGE_HAS_METAL
     return model.resident_backbone && model.architecture.graph == native::BlockGraph::Hybrid;
 #else
     return bool(model.gpu_moe);
-#endif
-}
-native::ExpertBudget initial_expert_budget(const GenerationOptions &o, const native::Weights &model,
-                                           const native::Devices &devices) {
-    if (o.available_memory && !devices.gpu)
-        throw std::invalid_argument("--available-memory-gib requires a visible GPU");
-    if (!devices.gpu) return {};
-#ifdef QWENEDGE_HAS_CUDA
-    // A DFlash drafter needs a budget even when expert capacity is explicit.
-    if ((!model.dimensions.used || o.resident >= 0) && o.draft.empty()) return {};
-    return native::cuda_expert_budget(o.available_memory);
-#else
-    if (!model.dimensions.used || o.resident >= 0) return {};
-    size_t free = 0, total = 0;
-    ggml_backend_dev_memory(ggml_backend_get_device(devices.fast()), &free, &total);
-    return native::ExpertBudget::from_device(free, total, o.available_memory);
-#endif
-}
-#ifdef QWENEDGE_HAS_METAL
-size_t estimate_metal_full_residency_bytes(const GenerationOptions &o, const native::Weights &model) {
-    using namespace native;
-    const size_t weights =
-        model.device_weight_bytes() - (o.draft.empty() && o.width != 0 ? 0 : model.embedded_mtp_weight_bytes());
-    Shape s(model);
-    const int width = o.width < 0 ? 3 : o.width;
-    const int slots = std::max(1, width + 1);
-    const int ctx = std::max(1, o.context);
-    const int rows = std::min(std::max(o.prefill_rows, slots), ctx);
-
-    size_t state = 0;
-    for (int i = 0; i < s.layers; ++i) {
-        if (s.recurrent[i]) {
-            const int conv_ch = s.state_dim * (2 * s.k_groups + s.v_groups);
-            state +=
-                (size_t(s.state_dim) * s.state_dim * s.v_groups + 3 * size_t(conv_ch)) * sizeof(float) * size_t(slots);
-        } else if (!o.cpu_kv) {
-            const int ratio = s.qsa_ratio(i);
-            state += qsa_kv_row_bytes(s.head_dim, s.kv_heads, ratio > 0 ? o.kv_format : QsaKvFormat::F16) * size_t(ctx);
-            if (ratio > 0 && s.index_dim > 0) {
-                state += (size_t(ctx / ratio + 64) + 64) * size_t(s.index_dim) * sizeof(uint16_t);
-            }
-        }
-    }
-    if (o.draft.empty() && o.width != 0 && model.dimensions.mtp_blocks > 0) {
-        if (!o.cpu_kv)
-            state += qsa_kv_row_bytes(s.head_dim, s.kv_heads,
-                                      !s.ratios.empty() && s.ratios.back() > 0 ? o.kv_format : QsaKvFormat::F16) *
-                     size_t(ctx);
-        state += size_t(s.hidden) * std::max(1, s.hc) * size_t(rows) * sizeof(float);
-    }
-    state = state + state / 16; // +6.25% alignment & PLE/snapshot state margin
-
-    // Full residency uses serial_prefill_rows = 512, but Decode plans + Prefill arena + residency page padding need:
-    const size_t graphs_and_margin = (size_t{640} << 20) + size_t(rows) * (size_t{256} << 10) +
-                                     size_t(ctx) * (size_t{12} << 10) + (size_t{512} << 20);
-    return native::add_bytes(native::add_bytes(weights, state), graphs_and_margin);
-}
-#endif
-
-bool split_experts(const GenerationOptions &o, const native::Weights &model, const native::Devices &devices, bool place,
-                   const native::ExpertBudget &memory) {
-#ifdef QWENEDGE_HAS_METAL
-    if (!devices.gpu || !model.dimensions.used) return false;
-    if (o.resident >= 0 || place) return true;
-    if (o.gpu_layers >= 0) return false;
-    if (o.available_memory) return true;
-    return estimate_metal_full_residency_bytes(o, model) >
-           std::min(memory.limit, native::metal_host_reclaimable_bytes(getpagesize()));
-#else
-    if (o.available_memory && devices.gpu && model.dimensions.used) return true;
-    (void)memory;
-    (void)model;
-    (void)devices;
-    (void)place;
-    return o.offline_calibration_mode || o.resident >= 0 || o.gpu_layers < 0 || o.pin_layers >= 0;
 #endif
 }
 native::Vocab load_target(native::Devices &devices, native::Weights &model, const GenerationOptions &o,
@@ -183,8 +103,10 @@ native::Vocab load_target(native::Devices &devices, native::Weights &model, cons
 #endif
         const int window = kv_window(o.context, rows);
         Runner::warmup(devices, model, shape, rows,
-                       {.capacity = window, .prefill_rows = o.prefill_rows,
-                        .host_kv = o.cpu_kv || cb.host_kv != nullptr, .kv_format = o.kv_format});
+                       {.capacity = window,
+                        .prefill_rows = o.prefill_rows,
+                        .host_kv = o.cpu_kv || cb.host_kv != nullptr,
+                        .kv_format = o.kv_format});
     } catch (const std::bad_alloc &) {
         // The real prompt can be smaller than the preparation batch.
     } catch (const std::runtime_error &) {
@@ -228,96 +150,51 @@ Weights *Session::State::load_draft(std::vector<int> &taps) {
     } else if (width && model.dimensions.mtp_blocks > 0)
         draft_weights = &model;
     report_memory("weights");
-    if (draft_weights) {
-        mtp = !draft_weights->architecture.feature_draft();
-        if ((mtp && &draft_weights->architecture != &model.architecture) ||
-            (!mtp && !model.architecture.accepts_feature_draft()))
-            throw std::runtime_error("Incompatible target and draft architectures");
-        if (draft_weights->dimensions.hidden != model.dimensions.hidden)
-            throw std::runtime_error("Draft hidden dimension differs from target");
-        if (mtp) {
-            if (draft_weights->dimensions.mtp_blocks != 1) throw std::runtime_error("No compatible trained MTP head");
-        } else {
-            const bool df2 = draft_weights->architecture.dflash2();
-            if (df2) {
-                Shape shape(*draft_weights);
-                const int revision = draft_weights->number("dflash2.converter_revision", 0);
-                if (revision == 2) {
-#ifdef QWENEDGE_HAS_CUDA
-                    if (!devices.gpu || draft_weights->text("dflash2.projection_dtype") != "af4")
-                        throw std::runtime_error("DFlash2 revision 2 requires CUDA AF4G64");
-#else
-                    throw std::runtime_error("CUDA AF4G64 draft requires a CUDA backend");
-#endif
-                }
-                if ((revision != 1 && revision != 2) ||
-                    draft_weights->text("dflash2.target_architecture") != model.architecture.name ||
-                    draft_weights->text("dflash2.target_capture") != "next_layer_mix" ||
-                    model.architecture.graph != BlockGraph::HyperConnection ||
-                    draft_weights->number("dflash2.vocab_size") != vocab.size() || shape.hidden != 2048 ||
-                    shape.heads != 16 || shape.kv_heads != 2 || shape.head_dim != 128 ||
-                    shape.window != native::dflash2_window || !shape.draft_causal ||
-                    draft_weights->number("dflash2.selector_rank") != 256 ||
-                    draft_weights->number("dflash2.selector_top_k") != 16)
-                    throw std::runtime_error("Incompatible Qwen4 DFlash2 checkpoint");
-                for (int tap : shape.taps)
-                    if (tap < 0 || tap + 1 >= model.dimensions.target_blocks())
-                        throw std::runtime_error("DFlash2 next-layer capture is outside target layers");
-            } else if (model.architecture.graph == BlockGraph::HyperConnection)
-                throw std::runtime_error("Qwen4 requires DFlash2 next-layer-mix features");
-            if (o.width < 0 && devices.gpu && (mixed || resident_round(model))) {
-                width = df2 ? 7 : gpu_dflash_width;
+    if (!draft_weights) return nullptr;
+    validate_draft(model, *draft_weights, vocab.size(), devices.backend());
+    mtp = !draft_weights->architecture.feature_draft();
+    if (mtp) return draft_weights;
+    const bool df2 = draft_weights->architecture.dflash2();
+    if (o.width < 0 && devices.gpu && (mixed || resident_round(model))) {
+        width = df2 ? 7 : devices.backend() == Backend::Metal ? 2 : 5;
 #ifdef QWENEDGE_HAS_METAL
-                // With streamed experts, seven proposals multiply SSD
-                // misses before their acceptance is known. Four target
-                // rows reuse the deduplicated hit/miss overlap path.
-                // Keep an explicit --draft-tokens choice authoritative.
-                if (df2 && mixed && expert_budget.limit &&
-                    estimate_metal_full_residency_bytes(o, model) > expert_budget.limit)
-                    width = 3;
+        // With streamed experts, seven proposals multiply SSD
+        // misses before their acceptance is known. Four target
+        // rows reuse the deduplicated hit/miss overlap path.
+        // Keep an explicit --draft-tokens choice authoritative.
+        if (df2 && mixed && expert_budget.limit && estimate_metal_full_residency_bytes(o, model) > expert_budget.limit)
+            width = 3;
 #endif
-            }
-            taps = draft_weights->integers(draft_weights->architecture.key("target_layers"));
-            if (df2) {
-                if (o.mtp_vocab_tiles == 0 ||
-                    (o.mtp_vocab_tiles > 0 && int64_t(o.mtp_vocab_tiles) * model.mtp_tile_width >= vocab.size()))
-                    throw std::invalid_argument(
-                        "DFlash2 requires a reduced tile count or automatic vocabulary selection");
-            }
-            bool use_tree = o.dflash_strategy == DFlashStrategy::Tree;
-#ifdef QWENEDGE_HAS_METAL
-            if (o.dflash_strategy == DFlashStrategy::Default) use_tree = devices.gpu != nullptr && o.kv_ssd_dir.empty();
-#endif
-            if (df2 && use_tree) {
-#if defined(QWENEDGE_HAS_METAL) || defined(QWENEDGE_HAS_CUDA)
-                if (!devices.gpu)
-                    throw std::invalid_argument(
-                        "DFlash tree requires GPU execution; use --dflash-strategy linear on CPU");
-                if (o.cpu_kv || cb.host_kv || cb.place)
-                    throw std::invalid_argument(
-                        "DFlash tree requires GPU KV and internal expert placement; use --dflash-strategy linear");
-                if (width < 1 || width > int(QWENEDGE_DFLASH_PROPOSAL_TOKENS))
-                    throw std::invalid_argument("DFlash2 tree requires --draft-tokens in [1, 7]");
-                if (cb.keep) throw std::invalid_argument("DFlash tree does not support a prefix-only draft callback");
-#ifdef QWENEDGE_HAS_METAL
-                if (!o.kv_ssd_dir.empty() &&
-                    (model.architecture.graph != BlockGraph::HyperConnection || o.kv_format != QsaKvFormat::F16))
-#else
-                if (!o.kv_ssd_dir.empty())
-#endif
-                    throw std::invalid_argument("DFlash tree with SSD KV requires Metal QSA FP16");
-                tree_dflash = true;
-#else
-                throw std::invalid_argument("DFlash tree requires CUDA or Metal; use --dflash-strategy linear");
-#endif
-            }
-            mask = draft_weights->number("tokenizer.ggml.mask_token_id");
-            width = std::min(width, draft_weights->number(draft_weights->architecture.key("block_size")) - 1);
-            if (width < 1 || taps.empty() || mask < 0 || mask >= vocab.size())
-                throw std::runtime_error("Invalid DFlash metadata");
-        }
     }
-
+    taps = draft_weights->integers(draft_weights->architecture.key("target_layers"));
+    if (df2) {
+        if (o.mtp_vocab_tiles == 0 ||
+            (o.mtp_vocab_tiles > 0 && int64_t(o.mtp_vocab_tiles) * model.mtp_tile_width >= vocab.size()))
+            throw std::invalid_argument("DFlash2 requires a reduced tile count or automatic vocabulary selection");
+    }
+    const auto backend = devices.backend();
+    const bool use_tree =
+        o.dflash_strategy == DFlashStrategy::Tree ||
+        (o.dflash_strategy == DFlashStrategy::Default && backend == Backend::Metal && o.kv_ssd_dir.empty());
+    if (df2 && use_tree) {
+        if (backend == Backend::Cpu)
+            throw std::invalid_argument("DFlash tree requires GPU execution; use --dflash-strategy linear on CPU");
+        if (o.cpu_kv || cb.host_kv || cb.place)
+            throw std::invalid_argument(
+                "DFlash tree requires GPU KV and internal expert placement; use --dflash-strategy linear");
+        if (width < 1 || width > int(QWENEDGE_DFLASH_PROPOSAL_TOKENS))
+            throw std::invalid_argument("DFlash2 tree requires --draft-tokens in [1, 7]");
+        if (cb.keep) throw std::invalid_argument("DFlash tree does not support a prefix-only draft callback");
+        if (!o.kv_ssd_dir.empty() &&
+            (backend != Backend::Metal || model.architecture.graph != BlockGraph::HyperConnection ||
+             o.kv_format != QsaKvFormat::F16))
+            throw std::invalid_argument("DFlash tree with SSD KV requires Metal QSA FP16");
+        tree_dflash = true;
+    }
+    mask = draft_weights->number("tokenizer.ggml.mask_token_id");
+    width = std::min(width, draft_weights->number(draft_weights->architecture.key("block_size")) - 1);
+    if (width < 1 || taps.empty() || mask < 0 || mask >= vocab.size())
+        throw std::runtime_error("Invalid DFlash metadata");
     return draft_weights;
 }
 
@@ -347,11 +224,8 @@ KvBudget Session::State::plan_kv(const Weights *draft_weights) {
     if (devices.gpu && mixed && model.architecture.graph == BlockGraph::HyperConnection && o.context > 512) {
         size_t available = 0, total = 0;
         ggml_backend_dev_memory(ggml_backend_get_device(devices.fast()), &available, &total);
-#ifdef QWENEDGE_HAS_CUDA
-        compact_q4 = total > 0 && total <= (size_t(10) << 30);
-#else
-        compact_q4 = total > 0 && total <= (size_t(20) << 30);
-#endif
+        const size_t compact_limit_gib = devices.backend() == Backend::Cuda ? 10 : 20;
+        compact_q4 = total > 0 && total <= (compact_limit_gib << 30);
     }
     grow_q4_context = !use_kv_ssd && compact_q4 && !drafter && !o.cpu_kv && !cb.place && !cb.host_kv && !cb.keep;
 #endif
@@ -372,58 +246,6 @@ KvBudget Session::State::plan_kv(const Weights *draft_weights) {
 #endif
     return kv_budget;
 }
-
-#if defined(QWENEDGE_HAS_CUDA) || defined(QWENEDGE_HAS_METAL)
-void Session::State::create_experts(const MeasureExpertGraphs &measure, CodebookPlacement &codebooks) {
-    const bool use_kv_ssd = !o.kv_ssd_dir.empty();
-    const bool staging = o.context >= kDualPrefillThreshold;
-#ifdef QWENEDGE_HAS_METAL
-    int work_rows = std::min(std::max(o.prefill_rows, std::max(width + 1, 16)), o.context);
-    expert_workspace_rows = work_rows;
-    if (grow_q4_context || (use_kv_ssd && compact_q4)) trim_experts_above = 256;
-    split = make_metal_experts(model, devices.fast(), o.resident, o.expert_threads ? o.expert_threads : o.threads,
-                               work_rows, cb.place != nullptr, o.prefetch, o.cpu_expert_cap < 0 ? 0 : o.cpu_expert_cap,
-                               staging && o.prefill_rows >= metal_min_staged_rows, measure, expert_budget,
-                               model.architecture.graph == BlockGraph::HyperConnection &&
-                                   (use_kv_ssd || (!o.cpu_kv && !cb.place && !cb.host_kv)));
-#else
-    const int eff_expert_threads = o.expert_threads ? o.expert_threads : o.threads;
-    const int eff_cpu_cap = o.cpu_expert_cap < 0 ? 8 : o.cpu_expert_cap;
-    hw_plan.expert_threads = eff_expert_threads;
-    hw_plan.threads = o.threads;
-    if (o.pin_layers >= 0) hw_plan.pin_layers = o.pin_layers;
-    int req_resident = o.resident;
-    if (req_resident < 0 && o.pin_layers >= 0 && !o.available_memory) req_resident = hw_plan.gpu_experts;
-    int work_rows = std::min(std::max(o.prefill_rows, width + 1), o.context);
-    if (grow_q4_context) work_rows = std::min(work_rows, 128);
-    expert_workspace_rows = work_rows;
-    if (grow_q4_context || (use_kv_ssd && compact_q4) || (compact_q4 && drafter && drafter->architecture.dflash2()))
-        trim_experts_above = 256;
-    // A short append can retain any workspace up to the trim threshold.
-    const int peak_rows = std::min(o.prefill_rows, o.context);
-    const int decode_rows = trim_experts_above ? std::max(width + 1, std::min(peak_rows, trim_experts_above))
-                                               : std::max(work_rows, peak_rows);
-    split =
-        make_experts(model, model.dimensions.target_blocks(), model.dimensions.used, req_resident, eff_expert_threads,
-                     work_rows, cb.place != nullptr, o.prefetch, eff_cpu_cap, peak_rows, decode_rows, staging, measure,
-                     expert_budget, o.pin_layers, codebooks.bytes ? &codebooks : nullptr);
-    if (split) hw_plan.gpu_experts = split->resident_slots();
-    if (split && split->supports_autotune()) {
-        const auto *init_costs = has_loaded_profile ? &loaded_profile.costs : nullptr;
-        if (o.offline_calibration_mode) {
-            autotune.init(AutotuneController::Mode::OfflineCalibration, split.get(), {o.prefetch, eff_cpu_cap},
-                          model.dimensions.used, eff_expert_threads, hw_plan.p_max, hw_plan.c_max, init_costs);
-        } else if (!o.no_online_tune && !cb.place) {
-            autotune.init(AutotuneController::Mode::Online, split.get(), {o.prefetch, eff_cpu_cap},
-                          model.dimensions.used, eff_expert_threads, hw_plan.p_max, hw_plan.c_max, init_costs);
-        } else {
-            split->set_tuning_policy(o.prefetch, eff_cpu_cap,
-                                     /*fixed_policy=*/true, /*tunable_graph=*/false);
-        }
-    }
-#endif
-}
-#endif
 
 void Session::State::configure_vocabulary(const Weights *draft_weights) {
 #ifdef QWENEDGE_HAS_METAL

@@ -32,8 +32,10 @@ if(QWENEDGE_ENABLE_CUDA)
 endif()
 
 add_library(qwenedge_inference STATIC
+    src/backend/devices.cpp
     src/runtime/api.cpp
     src/runtime/session_setup.cpp
+    src/runtime/placement.cpp
     src/runtime/workspace.cpp
     src/runtime/generate.cpp
     src/runtime/prefill.cpp
@@ -42,6 +44,8 @@ add_library(qwenedge_inference STATIC
     src/runtime/tune.cpp
     src/model/model.cpp
     src/model/architecture.cpp
+    src/model/chat_tools.cpp
+    src/model/vocab.cpp
     src/offload/autotune.cpp
     src/offload/kv_ssd.cpp
     src/offload/kv/archive.cpp
@@ -63,19 +67,33 @@ add_library(qwenedge_inference STATIC
     src/graph/dflash_ops.cpp
     src/graph/dflash.cpp
     src/graph/dflash_acceptance.cpp
-    src/graph/dflash_lookup.cpp
-    src/model/chat_tools.cpp
-    src/model/vocab.cpp)
+    src/graph/dflash_lookup.cpp)
 target_include_directories(qwenedge_inference PUBLIC include PRIVATE src)
 target_link_libraries(qwenedge_inference PRIVATE Threads::Threads)
 
-add_executable(qwenedge-cli cli/main.cpp cli/command.cpp)
-target_include_directories(qwenedge-cli PRIVATE src)
-target_compile_definitions(qwenedge-cli PRIVATE QWENEDGE_VERSION="${PROJECT_VERSION}")
-add_executable(qwenedge-autotune tools/autotune_main.cpp cli/command.cpp)
-target_include_directories(qwenedge-autotune PRIVATE src cli)
-if(MINGW)
-    target_link_options(qwenedge-cli PRIVATE -municode)
-    target_link_options(qwenedge-autotune PRIVATE -municode)
-endif()
+add_library(QwenEdge::inference ALIAS qwenedge_inference)
 include(cmake/gguf.cmake)
+if(QWENEDGE_ENABLE_CUDA)
+    include(cmake/expert-cuda.cmake)
+endif()
+if(QWENEDGE_ENABLE_METAL)
+    include(cmake/metal.cmake)
+    target_compile_definitions(qwenedge_inference PRIVATE QWENEDGE_HAS_METAL=1)
+    target_link_libraries(qwenedge_inference PRIVATE ggml-metal)
+endif()
+
+# Compile the shared parser once. ggml's headers are private to the command
+# implementation. Consumers of the inference library only need the C header.
+add_library(qwenedge_commands OBJECT cli/command.cpp)
+target_include_directories(qwenedge_commands PRIVATE src include)
+target_link_libraries(qwenedge_commands PRIVATE ggml-base)
+add_executable(qwenedge-cli cli/main.cpp)
+target_compile_definitions(qwenedge-cli PRIVATE QWENEDGE_VERSION="${PROJECT_VERSION}")
+add_executable(qwenedge-autotune tools/autotune_main.cpp)
+foreach(tool IN ITEMS qwenedge-cli qwenedge-autotune)
+    target_include_directories(${tool} PRIVATE cli)
+    target_link_libraries(${tool} PRIVATE qwenedge_commands QwenEdge::inference)
+    if(MINGW)
+        target_link_options(${tool} PRIVATE -municode)
+    endif()
+endforeach()

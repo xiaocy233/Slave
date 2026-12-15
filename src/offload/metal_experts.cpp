@@ -381,11 +381,11 @@ void MetalExperts::stats(qwenedge_result &r) const {
 
 namespace qwenedge::native {
 
-std::unique_ptr<Experts> make_metal_experts(const Weights &m, ggml_backend_t gpu, int cap, int threads,
-                                            int rows, bool movable, int prefetch, int cpu_cap,
-                                            bool staging, const MeasureExpertGraphs &measure, const ExpertBudget &budget,
-                                            bool build_miss_grid) {
-    return std::make_unique<metal::MetalExperts>(m, gpu, cap, threads, rows, movable, prefetch, cpu_cap, staging, measure, budget, build_miss_grid);
+std::unique_ptr<Experts> make_experts(const Weights &m, ggml_backend_t gpu, const ExpertConfig &cfg,
+                                      const MeasureExpertGraphs &measure, const ExpertBudget &budget) {
+    return std::make_unique<metal::MetalExperts>(m, gpu, cfg.resident, cfg.threads, cfg.workspace_rows,
+                                                 cfg.movable, cfg.prefetch, cfg.cpu_cap, cfg.staging, measure,
+                                                 budget, cfg.build_miss_grid);
 }
 
 } // namespace qwenedge::native

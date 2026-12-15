@@ -120,4 +120,34 @@ int Shape::warmup_layers() const {
         ++count;
     return count == limit ? 1 : count + 1;
 }
+
+void validate_draft(const Weights &target, const Weights &draft, int vocabulary, Backend backend) {
+    const bool mtp = !draft.architecture.feature_draft();
+    if (mtp ? &draft.architecture != &target.architecture : !target.architecture.accepts_feature_draft())
+        throw std::runtime_error("Incompatible target and draft architectures");
+    if (draft.dimensions.hidden != target.dimensions.hidden)
+        throw std::runtime_error("Draft hidden dimension differs from target");
+    if (mtp) {
+        if (draft.dimensions.mtp_blocks != 1) throw std::runtime_error("No compatible trained MTP head");
+        return;
+    }
+    if (!draft.architecture.dflash2()) {
+        if (target.architecture.graph == BlockGraph::HyperConnection)
+            throw std::runtime_error("Qwen4 requires DFlash2 next-layer-mix features");
+        return;
+    }
+    const Shape shape(draft);
+    const int revision = draft.number("dflash2.converter_revision", 0);
+    if (revision == 2 && (backend != Backend::Cuda || draft.text("dflash2.projection_dtype") != "af4"))
+        throw std::runtime_error("DFlash2 revision 2 requires CUDA AF4G64");
+    if ((revision != 1 && revision != 2) || draft.text("dflash2.target_architecture") != target.architecture.name ||
+        draft.text("dflash2.target_capture") != "next_layer_mix" || target.architecture.graph != BlockGraph::HyperConnection ||
+        draft.number("dflash2.vocab_size") != vocabulary || shape.hidden != 2048 || shape.heads != 16 ||
+        shape.kv_heads != 2 || shape.head_dim != 128 || shape.window != dflash2_window || !shape.draft_causal ||
+        draft.number("dflash2.selector_rank") != 256 || draft.number("dflash2.selector_top_k") != 16)
+        throw std::runtime_error("Incompatible Qwen4 DFlash2 checkpoint");
+    for (int tap : shape.taps)
+        if (tap < 0 || tap + 1 >= target.dimensions.target_blocks())
+            throw std::runtime_error("DFlash2 next-layer capture is outside target layers");
+}
 } // namespace qwenedge::native

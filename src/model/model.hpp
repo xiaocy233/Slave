@@ -1,10 +1,8 @@
 #pragma once
 #include "architecture.hpp"
 #include "chat_tools.hpp"
-#include "ggml.h"
+#include "backend/devices.hpp"
 #include "gguf.h"
-#include "ggml-backend.h"
-#include "ggml-alloc.h"
 #include <memory>
 #include <span>
 #include <string>
@@ -14,25 +12,9 @@
 #include <unordered_set>
 
 namespace qwenedge::native {
-using Tensor = ggml_tensor;
-template <class T, auto Free> struct Deleter {
-    void operator()(T *p) const { Free(p); }
-};
-template <class T, auto Free> using Owner = std::unique_ptr<T, Deleter<T, Free>>;
-using Arena = Owner<ggml_context, ggml_free>;
-using Buffer = Owner<ggml_backend_buffer, ggml_backend_buffer_free>;
-using Device = Owner<ggml_backend, ggml_backend_free>;
-using Schedule = Owner<ggml_backend_sched, ggml_backend_sched_free>;
-Arena arena(size_t bytes);
 size_t expert_pack_budget();
 void discard_mapped_pages(const Tensor &tensor);
 std::string shard_path(const std::string &first, int one_based_index, int count);
-struct Devices {
-    Device cpu, gpu;
-    std::vector<ggml_backend_t> order;
-    Devices(int threads, int layers);
-    ggml_backend_t fast() const { return order.front(); }
-};
 class Mapping;
 class GpuMoe;
 class DraftExpertCache;
