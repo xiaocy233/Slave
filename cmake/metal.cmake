@@ -3,8 +3,24 @@
 get_target_property(metal_dir ggml-metal SOURCE_DIR)
 get_target_property(metal_sources ggml-metal SOURCES)
 set(metal_ext "${PROJECT_SOURCE_DIR}/src/backend/metal")
+foreach(kernel IN ITEMS qsa moe verify)
+    set(source_path "${metal_ext}/ssd_${kernel}.metal")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${source_path}")
+    file(READ "${source_path}" kernel_source)
+    file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/slave-ssd-${kernel}.h"
+         CONTENT "static const char slave_ssd_${kernel}[] = R\"MSL(${kernel_source})MSL\";" @ONLY)
+endforeach()
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${metal_ext}/round.metal")
 file(READ "${metal_ext}/round.metal" shader)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${metal_ext}/gdn_step.metal")
+file(READ "${metal_ext}/gdn_step.metal" gdn_step)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${metal_ext}/ssd_linear.metal")
+file(READ "${metal_ext}/ssd_linear.metal" ssd_linear)
+file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/slave-ssd-linear.h"
+     CONTENT "static const char slave_ssd_linear[] = R\"MSL(#include <metal_stdlib>\nusing namespace metal;\n${gdn_step}\n${ssd_linear})MSL\";" @ONLY)
+string(REPLACE "#include \"gdn_step.metal\"" "${gdn_step}" shader "${shader}")
+file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/slave-tree-forward.h"
+     CONTENT "static const char slave_tree_forward[] = R\"MSL(#include <metal_stdlib>\nusing namespace metal;\n#define SM_SSD_TREE_FORWARD\n${gdn_step})MSL\";" @ONLY)
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${metal_ext}/dflash.metal")
 file(READ "${metal_ext}/dflash.metal" dflash_shader)
 set(tree_shader "#include <metal_stdlib>\nusing namespace metal;\n")
@@ -92,6 +108,8 @@ foreach(name IN ITEMS ggml-metal-common.cpp ggml-metal-device.m ggml-metal-conte
     if (!slave_metal_handles(op)) return false;
     switch (op->op_params[6]) {
         case SM_EXPERT_BEGIN: return i == 4;
+        case SM_KV_PUBLISH:
+        case SM_KV_READY:     return i == 0;
         case SM_CONV4:        return i == 2;
         case SM_GDN128:          return i == 7;
         case SM_GDN_TREE_GATE:   return i == 5;
@@ -212,6 +230,8 @@ endforeach()
 include("${CMAKE_CURRENT_LIST_DIR}/metal-masked-mv.cmake")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${metal_ext}/prefill_mpp.metal")
 file(READ "${metal_ext}/prefill_mpp.metal" mpp_source)
+file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/slave-ssd-flash.h"
+     CONTENT "static const char slave_ssd_flash[] = R\"MSL(#include <metal_stdlib>\nusing namespace metal;\n#define SM_SSD_ROW_V\n${mpp_source})MSL\";" @ONLY)
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${metal_ext}/qsa_grouped.metal")
 file(READ "${metal_ext}/qsa_grouped.metal" qsa_grouped_source)
 string(APPEND mpp_source "\n${qsa_grouped_source}")
@@ -246,6 +266,7 @@ target_link_libraries(ggml-metal PRIVATE "${SLAVE_IOKIT_FRAMEWORK}")
 target_include_directories(ggml-metal PRIVATE "${metal_dir}" "${metal_ext}" "${CMAKE_CURRENT_BINARY_DIR}")
 target_include_directories(slave_inference PRIVATE "${metal_dir}/..")
 target_sources(slave_inference PRIVATE
+    src/graph/metal_ssd.cpp
     "${metal_ext}/round.cpp"
     src/offload/metal_experts.cpp
     src/offload/slot_recycler.cpp

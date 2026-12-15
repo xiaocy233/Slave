@@ -35,7 +35,7 @@ void sm_hoststep_signal(id<MTLSharedEvent>);
 void sm_hoststep_wait_submitted(id<MTLCommandBuffer>);
 id<MTLComputePipelineState> sm_hoststep_wait_pipeline(id<MTLDevice>);
 void sm_expert_event_wait(struct ggml_metal_encoder *, id<MTLSharedEvent>, uint64_t,
-                          id<MTLComputePipelineState>, id<MTLBuffer>, size_t);
+                          id<MTLComputePipelineState>, id<MTLBuffer>, size_t, id<MTLSharedEvent> publication);
 void *slave_metal_native_encoder(struct ggml_metal_encoder *);
 #endif
 #ifdef __cplusplus

@@ -14,7 +14,11 @@ static inline half4 sm_hsat4(float4 v) {
 // ---- 0. Runtime COOP_K4 layout probe ------------------------------------------------------------------------------
 template <int TM, int TN, int TK>
 kernel void sm_coop_layout(device int *out [[buffer(0)]], ushort lane [[thread_index_in_simdgroup]]) {
+#ifdef SM_SSD_ROW_V
+    constexpr auto desc = matmul2d_descriptor(TM, TN, TK, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+#else
     constexpr auto desc = matmul2d_descriptor(TM, TN, TK, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+#endif
     matmul2d<desc, execution_simdgroup> op;
     auto r = op.template get_right_input_cooperative_tensor<half, half, float>();
     for (uint16_t i = 0; i < r.get_capacity() && i < 128; ++i) {
@@ -44,6 +48,14 @@ kernel void sm_qsa_flash_mpp(device float *out [[buffer(0)]],
                              ushort sg [[simdgroup_index_in_threadgroup]],
                              ushort lane [[thread_index_in_simdgroup]]) {
     constexpr int QCH = 64;
+#ifdef SM_SSD_ROW_V
+    // The SSD host selects this variant only for eight query heads.
+    // The MPP operation retains its 16-row tile, but tensor extents,
+    // threadgroup storage and softmax work cover only the active rows.
+    constexpr int ActiveHeads = 8;
+#else
+    constexpr int ActiveHeads = 16;
+#endif
     uint g = tg.x, row = tg.y;
     uint n_rows = a[0], n_sel = a[1], q_s1 = a[2], q_s2 = a[3];
     uint k_s1 = a[4], k_s2 = a[5], v_s1 = a[6], v_s2 = a[7];
@@ -51,13 +63,13 @@ kernel void sm_qsa_flash_mpp(device float *out [[buffer(0)]],
     uint kv_heads = a[9], gqa = a[10];
     if (g >= kv_heads || row >= n_rows) return;
 
-    threadgroup half  sq[16 * 256];
-    threadgroup float sp[4][16 * QCH];
-    threadgroup half  p[16 * QCH];
+    threadgroup half  sq[ActiveHeads * 256];
+    threadgroup float sp[4][ActiveHeads * QCH];
+    threadgroup half  p[ActiveHeads * QCH];
     threadgroup int   cid[QCH];
     threadgroup float fac[16], lsum[16], mrun[16];
 
-    for (uint idx4 = tid; idx4 < 16 * 64; idx4 += 128) {
+    for (uint idx4 = tid; idx4 < ActiveHeads * 64; idx4 += 128) {
         uint h = idx4 >> 6;
         uint c4 = idx4 & 63u;
         float4 q4 = 0.0f;
@@ -74,14 +86,18 @@ kernel void sm_qsa_flash_mpp(device float *out [[buffer(0)]],
     }
 
     constexpr auto dS = matmul2d_descriptor(16, QCH, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+#ifdef SM_SSD_ROW_V
+    constexpr auto dO = matmul2d_descriptor(16, 64, 32, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+#else
     constexpr auto dO = matmul2d_descriptor(16, 64, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+#endif
     matmul2d<dS, execution_simdgroup> opS;
     matmul2d<dO, execution_simdgroup> opO;
 
-    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tQ(sq, dextents<int32_t, 2>(256, 16));
-    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tP(p, dextents<int32_t, 2>(QCH, 16));
+    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tQ(sq, dextents<int32_t, 2>(256, ActiveHeads));
+    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tP(p, dextents<int32_t, 2>(QCH, ActiveHeads));
     auto rv = opO.template get_right_input_cooperative_tensor<half, half, float>();
-    auto tPh = tP.template slice<32, 16>(0, 0);
+    auto tPh = tP.template slice<32, ActiveHeads>(0, 0);
     auto acc = opO.template get_destination_cooperative_tensor<
         __tensor_ops_detail::__remove_addrspace_t<decltype(tPh)>,
         __tensor_ops_detail::__remove_addrspace_t<decltype(rv)>, float>();
@@ -105,7 +121,7 @@ kernel void sm_qsa_flash_mpp(device float *out [[buffer(0)]],
         // 1. S partial over this simdgroup's 64 dims (d0 .. d0 + 63)
         {
             auto rk = opS.template get_right_input_cooperative_tensor<half, half, float>();
-            auto tA = tQ.template slice<32, 16>(d0, 0);
+            auto tA = tQ.template slice<32, ActiveHeads>(d0, 0);
             auto s = opS.template get_destination_cooperative_tensor<
                 __tensor_ops_detail::__remove_addrspace_t<decltype(tA)>,
                 __tensor_ops_detail::__remove_addrspace_t<decltype(rk)>, float>();
@@ -124,25 +140,32 @@ kernel void sm_qsa_flash_mpp(device float *out [[buffer(0)]],
                     for (uint16_t i = 0; i < rk.get_capacity(); i += 4) {
                         const auto ix = rk.get_multidimensional_index(i);
                         const int k = k0 + ix[0], kv_pos = cid[ix[1]];
+#ifdef SM_SSD_ROW_V
+                        // Padded scores are masked before softmax. Give every
+                        // lane a legal address so the gather can issue together.
+                        device const half *kp = k_cache + size_t(max(kv_pos, 0)) * k_s2 + size_t(g) * k_s1 + uint(k);
+                        half4 w = *(device const half4 *)kp;
+#else
                         half4 w = half4(0.0h);
                         if (kv_pos >= 0) {
                             device const half *kp = k_cache + size_t(kv_pos) * k_s2 + size_t(g) * k_s1 + uint(k);
                             w = *(device const half4 *)kp;
                         }
+#endif
                         rk[i] = w.x; rk[i + 1] = w.y; rk[i + 2] = w.z; rk[i + 3] = w.w;
                     }
                 }
-                tA = tQ.template slice<32, 16>(k0, 0);
+                tA = tQ.template slice<32, ActiveHeads>(k0, 0);
                 opS.run(tA, rk, s);
             }
-            tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline> tS(sp[sg], dextents<int32_t, 2>(QCH, 16));
+            tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline> tS(sp[sg], dextents<int32_t, 2>(QCH, ActiveHeads));
             s.store(tS);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         // 2. Parallel 4-warp x 32-lane online softmax over QCH = 64 cells
         int id0 = cid[lane], id1 = cid[lane + 32];
-        for (uint h = sg; h < 16; h += 4) {
+        for (uint h = sg; h < ActiveHeads; h += 4) {
             uint q0 = h * QCH + lane, q1 = q0 + 32;
             if (h < gqa) {
                 float s0 = id0 >= 0 ? ((sp[0][q0] + sp[1][q0]) + (sp[2][q0] + sp[3][q0])) : -INFINITY;
@@ -174,13 +197,27 @@ kernel void sm_qsa_flash_mpp(device float *out [[buffer(0)]],
             if (acc.is_valid_element(i)) acc[i] = 0.0f;
         }
         for (int cs = 0; cs < QCH; cs += 32) {
+#ifdef SM_SSD_ROW_V
+            // A row-major right operand groups four adjacent features of
+            // one selected value. The host checks this MPP layout at load.
+#pragma clang loop unroll(full)
+            for (uint16_t i = 0; i < rv.get_capacity(); i += 4) {
+                const auto ix = rv.get_multidimensional_index(i);
+                const int kv_pos = cid[cs + ix[1]];
+                // A zero probability alone would not mask a non-finite V.
+                device const half *vp = v_cache + size_t(max(kv_pos, 0)) * v_s2 + size_t(g) * v_s1;
+                half4 w = select(half4(0), *(device const half4 *)(vp + d0 + ix[0]), bool4(kv_pos >= 0));
+                rv[i] = w.x; rv[i+1] = w.y; rv[i+2] = w.z; rv[i+3] = w.w;
+            }
+#else
 #pragma clang loop unroll(full)
             for (uint16_t i = 0; i < rv.get_capacity(); ++i) {
                 const auto ix = rv.get_multidimensional_index(i);
                 const int c = cs + ix[0], d = d0 + ix[1], kv_pos = cid[c];
                 rv[i] = kv_pos >= 0 ? v_cache[size_t(kv_pos) * v_s2 + size_t(g) * v_s1 + uint(d)] : half(0.0h);
             }
-            tPh = tP.template slice<32, 16>(cs, 0);
+#endif
+            tPh = tP.template slice<32, ActiveHeads>(cs, 0);
             opO.run(tPh, rv, acc);
         }
         for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
@@ -206,6 +243,7 @@ kernel void sm_qsa_flash_mpp(device float *out [[buffer(0)]],
 
 // Gather sparse KV tiles cooperatively before QK/PV instead of fetching their
 // elements through each matrix accumulator's register layout.
+#ifndef SM_SSD_ROW_V
 
 // ---- 2. Dense Prefill GEMM (act_f16 + once-per-chunk dq_f16 + zero-loop dynamic-K matmul2d) ------------------------
 struct SmActF16Args {
@@ -255,6 +293,7 @@ SM_DEFINE_DQ_F16(q8_0, block_q8_0, 32u,  dequantize_q8_0)
 SM_DEFINE_DQ_F16(q4_K, block_q4_K, 256u, dequantize_q4_K)
 SM_DEFINE_DQ_F16(q5_K, block_q5_K, 256u, dequantize_q5_K)
 SM_DEFINE_DQ_F16(q6_K, block_q6_K, 256u, dequantize_q6_K)
+#endif // !SM_SSD_ROW_V
 
 struct SmGemmArgs {
     int M;
@@ -263,6 +302,7 @@ struct SmGemmArgs {
     int pad;
 };
 
+#ifndef SM_SSD_ROW_V
 template <int TM, int TN, int SG>
 kernel void sm_gemm_f16(device half *A [[buffer(0)]],
                         device half *B [[buffer(1)]],
@@ -305,12 +345,13 @@ template [[host_name("sm_gemm_f16_64_64_4")]]   kernel decltype(sm_gemm_f16<64, 
 template [[host_name("sm_gemm_f16_128_64_4")]]  kernel decltype(sm_gemm_f16<128, 64, 4>)  sm_gemm_f16<128, 64, 4>;
 template [[host_name("sm_gemm_f16_64_128_4")]]  kernel decltype(sm_gemm_f16<64, 128, 4>)  sm_gemm_f16<64, 128, 4>;
 template [[host_name("sm_gemm_f16_64_32_4")]]   kernel decltype(sm_gemm_f16<64, 32, 4>)   sm_gemm_f16<64, 32, 4>;
+#endif // !SM_SSD_ROW_V
 
 // Each SIMD group computes one HC stream; reduce the four gate projections
 // after a single GEMM pass, preserving the FP32 normalization and mix order.
-template<int Rows,int Cols=64>
+template<int Rows,int Cols=64,typename Out=float>
 kernel void sm_dense_hc_stream(device half *X [[buffer(0)]],device half *W [[buffer(1)]],
-                               device float *Y [[buffer(2)]],constant SmGemmArgs &a [[buffer(3)]],
+                               device Out *Y [[buffer(2)]],constant SmGemmArgs &a [[buffer(3)]],
                                device const float *normalized [[buffer(4)]],device const float *gamma [[buffer(5)]],
                                device const float *inv_rms [[buffer(6)]],uint2 tg [[threadgroup_position_in_grid]],
                                ushort tid [[thread_index_in_threadgroup]],ushort sg [[simdgroup_index_in_threadgroup]]) {
@@ -329,11 +370,18 @@ kernel void sm_dense_hc_stream(device half *X [[buffer(0)]],device half *W [[buf
         for(uint s=0;s<4;++s){float norm=normalized[ulong(row)*8192+s*2048+col];
             if(a.pad)norm=(norm*inv_rms[ulong(row)*4+s])*gamma[s*2048+col];
             sum=fma(norm,1.f/(1.f+exp(-gates[s*Rows*Cols+i])),sum);}
-        Y[ulong(row)*2048+col]=sum*.25f;
+        // Match sm_act_f16 at the original input precision boundary.
+        if constexpr (sizeof(Out)==2) Y[ulong(row)*2048+col]=sm_hsat(sum*.25f);
+        else Y[ulong(row)*2048+col]=sum*.25f;
     }
 }
+#ifndef SM_SSD_ROW_V
 template [[host_name("sm_dense_hc_narrow")]] kernel decltype(sm_dense_hc_stream<32,16>) sm_dense_hc_stream<32,16>;
+#else
+template [[host_name("sm_ssd_hc_half")]] kernel decltype(sm_dense_hc_stream<32,16,half>) sm_dense_hc_stream<32,16,half>;
+#endif
 
+#ifndef SM_SSD_ROW_V
 // ---- 3. Grouped Ragged-Tile MoE Prefill (v6 COOP_K4 register-direct Gate+Up & Down) --------------------------------
 struct SmMoePlanArgs {
     uint n_ent;      // rows * topk
@@ -991,3 +1039,4 @@ kernel void sm_moe_combine(device const half *YE [[buffer(0)]],
     }
     out[ulong(t) * a.n_embd + d] = s + sval;
 }
+#endif // !SM_SSD_ROW_V

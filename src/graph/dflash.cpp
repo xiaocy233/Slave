@@ -126,7 +126,13 @@ void Plan::dflash2() {
         auto *dynamic = project(i, "attention_conv.weight", normed);
         auto *base = weight(i, "attention_conv.base_kernel");
         auto *input = dflash_conv(c, normed, dynamic, base, x, false);
-        const bool strided = devices.gpu && n == 8;
+        bool vector_gather = false;
+#ifdef SLAVE_HAS_METAL
+        vector_gather = devices.gpu && n == 5 && !tree_proposal && source && source->metal_batch &&
+                     s.window == 2048 && s.head_dim == 128 &&
+                     s.heads == 16 && s.kv_heads == 2;
+#endif
+        const bool strided = devices.gpu && (n == 8 || vector_gather);
         // The joined projection already holds Q/K/V in each token row.
         // RMS normalization accepts a row stride, and ring packing can read
         // V in place; copying each projection adds no useful computation.
@@ -146,8 +152,14 @@ void Plan::dflash2() {
         }
 #endif
         if (!attn) {
-            k = dflash_gather_kv(c, mem.layers[i].k, ggml_cont_2d(c, k, s.head_dim * s.kv_heads, n), positions, span, s.window);
+            // RoPE already materializes K. Keep its original FP32 values
+            // and the same FP16 gather and FP32 attention accumulation.
+            auto *current_k = vector_gather && ggml_is_contiguous(k)
+                                ? ggml_reshape_2d(c, k, s.head_dim * s.kv_heads, n)
+                                : ggml_cont_2d(c, k, s.head_dim * s.kv_heads, n);
+            k = dflash_gather_kv(c, mem.layers[i].k, current_k, positions, span, s.window);
             v = dflash_gather_kv(c, mem.layers[i].v, ggml_is_contiguous(v) ? v : ggml_cont(c, v), positions, span, s.window);
+            if (vector_gather) k->op_params[12] = v->op_params[12] = 1;
             k = ggml_reshape_3d(c, k, s.head_dim, s.kv_heads, span);
             v = ggml_reshape_3d(c, v, s.head_dim, s.kv_heads, span);
             attn = ggml_flash_attn_ext(c, ggml_permute(c, q, 0, 2, 1, 3),
@@ -211,6 +223,11 @@ void Plan::dflash2() {
     auto *selected = dflash_select(c, partial, hidden, model.get("selector.predecessor"), model.get("selector.successor"),
         ids, model.number("dflash2.vocab_size"), model.real("dflash2.logit_softcap", 0), picks, confidence,
         model.mapped_dflash_codebooks.get());
+#ifdef SLAVE_HAS_METAL
+    // The GPU selector reserves seven independent position lists.
+    const bool parallel_select = source && source->metal_batch && n >= 2 && n <= 8;
+    partial->op_params[12] = selected->op_params[12] = int(parallel_select);
+#endif
 #ifdef SLAVE_HAS_CUDA
     if (tree_proposal) {
         GGML_ASSERT(n >= 2 && n <= int(SLAVE_DFLASH_QUERY_ROWS));

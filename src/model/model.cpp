@@ -1,4 +1,5 @@
 #include "model.hpp"
+#include "ple_set_directory.hpp"
 #include "ple_windows.hpp"
 #include "dflash_affine.hpp"
 #include "dense_planes.hpp"
@@ -236,6 +237,7 @@ class PleRowCache {
     };
 
     Set *sets = nullptr;
+    PleSetDirectory directory;
     uint32_t num_sets = 0;
     size_t byte_size = 0;
     bool direct_io = false;
@@ -258,7 +260,7 @@ class PleRowCache {
     uint8_t *cur_out = nullptr;
     const uint8_t *cur_base = nullptr;
 
-    explicit PleRowCache(size_t budget_bytes, const std::string &ple_path = {}, size_t table_off = 0)
+    explicit PleRowCache(size_t budget_bytes, const std::string &ple_path, size_t table_off, bool compact)
         : direct_io(!ple_path.empty()), file_offset(table_off) {
         fds.fill(-1);
         size_t count = budget_bytes / sizeof(Set);
@@ -282,7 +284,13 @@ class PleRowCache {
 #endif
             }
             if (fds[0] < 0) direct_io = false;
-            else ensure_pool();
+            else {
+                // A random first batch can fault most pages of the sparse
+                // mapping. Only the direct SSD reader uses dense placement.
+                // A failed directory allocation keeps the original layout.
+                if (compact) directory = PleSetDirectory(num_sets);
+                ensure_pool();
+            }
         }
     }
     void ensure_pool() {
@@ -488,21 +496,32 @@ bool Weights::gather_ple_rows(const Tensor &table, std::span<const int> rows, vo
     Miss *misses = rows.size() <= 128 ? small_miss : (large_miss.resize(rows.size()), large_miss.data());
     size_t miss_count = 0;
 
-    for (size_t j = 0; j < rows.size(); ++j) {
-        if (j + 8 < rows.size()) {
-            uint32_t ps = PleRowCache::index_for(uint32_t(rows[j + 8]), nsets);
-            __builtin_prefetch(&sets[ps], 0, 3);
+    // Select once per batch. Use direct lookup when no directory was allocated.
+    auto probe = [&]<bool compact>() {
+        for (size_t j = 0; j < rows.size(); ++j) {
+            if (j + 8 < rows.size()) {
+                uint32_t ps = PleRowCache::index_for(uint32_t(rows[j + 8]), nsets);
+                if constexpr (compact) {
+                    ps = ple_cache->directory.lookup(ps);
+                    if (ps != UINT32_MAX) __builtin_prefetch(&sets[ps], 0, 3);
+                } else {
+                    __builtin_prefetch(&sets[ps], 0, 3);
+                }
+            }
+            const uint32_t r = uint32_t(rows[j]);
+            const uint32_t tag = r + 1;
+            uint32_t sidx = PleRowCache::index_for(r, nsets);
+            if constexpr (compact) sidx = ple_cache->directory.resolve(sidx);
+            const auto &set = sets[sidx];
+            if (set.tags[0] == tag) { std::memcpy(out + j * PleRowCache::row_bytes, set.data[0], PleRowCache::row_bytes); continue; }
+            if (set.tags[1] == tag) { std::memcpy(out + j * PleRowCache::row_bytes, set.data[1], PleRowCache::row_bytes); continue; }
+            if (set.tags[2] == tag) { std::memcpy(out + j * PleRowCache::row_bytes, set.data[2], PleRowCache::row_bytes); continue; }
+            if (set.tags[3] == tag) { std::memcpy(out + j * PleRowCache::row_bytes, set.data[3], PleRowCache::row_bytes); continue; }
+            misses[miss_count++] = {rows[j], uint32_t(j), sidx};
         }
-        const uint32_t r = uint32_t(rows[j]);
-        const uint32_t tag = r + 1;
-        const uint32_t sidx = PleRowCache::index_for(r, nsets);
-        const auto &set = sets[sidx];
-        if (set.tags[0] == tag) { std::memcpy(out + j * PleRowCache::row_bytes, set.data[0], PleRowCache::row_bytes); continue; }
-        if (set.tags[1] == tag) { std::memcpy(out + j * PleRowCache::row_bytes, set.data[1], PleRowCache::row_bytes); continue; }
-        if (set.tags[2] == tag) { std::memcpy(out + j * PleRowCache::row_bytes, set.data[2], PleRowCache::row_bytes); continue; }
-        if (set.tags[3] == tag) { std::memcpy(out + j * PleRowCache::row_bytes, set.data[3], PleRowCache::row_bytes); continue; }
-        misses[miss_count++] = {rows[j], uint32_t(j), sidx};
-    }
+    };
+    if (ple_cache->directory) probe.template operator()<true>();
+    else probe.template operator()<false>();
     if (!miss_count)
         return true;
 
@@ -635,7 +654,7 @@ Weights::Weights(const std::string &path, Devices &dev, int gpu_layers, bool cpu
     place_tensors(dev, gpu_layers, cpu_experts, draft);
 }
 void Weights::place_tensors(Devices &dev, int gpu_layers, bool cpu_experts, bool draft,
-                            EmbeddedMtp embedded_mtp) {
+                            EmbeddedMtp embedded_mtp, [[maybe_unused]] bool compact_ple) {
     const bool skip_mtp = !draft && embedded_mtp == EmbeddedMtp::Skip;
     const int layers = skip_mtp ? dimensions.target_blocks() : dimensions.blocks;
     size_t skipped_tensors = 0;
@@ -1032,7 +1051,7 @@ void Weights::place_tensors(Devices &dev, int gpu_layers, bool cpu_experts, bool
                 }
                 if (budget) {
                     auto src = tensor_source(*ple);
-                    auto cache = std::make_unique<PleRowCache>(budget, src.path, src.offset);
+                    auto cache = std::make_unique<PleRowCache>(budget, src.path, src.offset, compact_ple);
                     if (cache->sets) {
                         if (cache->direct_io)
                             discard_mapped_pages(*ple);

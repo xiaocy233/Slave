@@ -103,7 +103,7 @@ struct Weights : Part {
     explicit Weights(const std::string &path);
     Weights(const std::string &path, Devices &dev, int gpu_layers, bool cpu_experts, bool draft = false);
     void place_tensors(Devices &dev, int gpu_layers, bool cpu_experts, bool draft = false,
-                       EmbeddedMtp embedded_mtp = EmbeddedMtp::Load);
+                       EmbeddedMtp embedded_mtp = EmbeddedMtp::Load, bool compact_ple = false);
     size_t embedded_mtp_weight_bytes() const;
     size_t dflash_codebook_device_bytes(Devices &) const;
     bool place_dflash_codebooks_on_device(Devices &);

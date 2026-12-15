@@ -1,12 +1,15 @@
 #include "operators.hpp"
+#include "expert_miss_grid.hpp"
 #include "dispatch.h"
 #include "ggml-backend.h"
 #include <cstdlib>
 #include <cstring>
 #include <cmath>
 #include "graph/spec_ops.hpp"
+#include "graph/dflash_tree_abi.h"
 #include "model/expert_planes.hpp"
 #include <algorithm>
+#include <unordered_map>
 namespace slave::native {
 static void require_metal(ggml_tensor *, int, int, void *) { GGML_ABORT("Metal operation assigned to CPU"); }
 static ggml_tensor *node(ggml_context *c, ggml_tensor *src, slave_metal_op op, ggml_type type, int width,
@@ -46,6 +49,15 @@ static ggml_tensor *op(ggml_context *c, slave_metal_op kind, ggml_type type, int
     auto *t = ggml_custom_4d(c, type, a, b, d, 1, inputs, src.size(), require_metal, 1, nullptr);
     t->op_params[6] = kind;
     t->op_params[14] = SLAVE_METAL_TAG;
+    return t;
+}
+ggml_tensor *metal_kv_event(ggml_context *c, void *events, int ordinal, bool publish,
+                            ggml_tensor *storage, ggml_tensor *dep, ggml_tensor *previous) {
+    auto *t = op(c, publish ? SM_KV_PUBLISH : SM_KV_READY, GGML_TYPE_I32, 1, 1, 1,
+                 {storage, dep, previous});
+    t->op_params[7] = ordinal;
+    std::memcpy(t->op_params + 10, &events, sizeof(events));
+    ggml_set_name(t, publish ? "kv_publish" : "kv_ready");
     return t;
 }
 static constexpr int hc_packed_tag=0x48435031;
@@ -235,6 +247,15 @@ ggml_tensor *metal_qsa_update_index_keys(ggml_context *c, ggml_tensor *k_raw, gg
     std::memcpy(p->op_params + 11, &theta_scale, sizeof(float));
     return p;
 }
+ggml_tensor *metal_ssd_qsa_scores(ggml_context *c, ggml_tensor *pool, ggml_tensor *queries,
+                                  ggml_tensor *positions, ggml_tensor *dependency) {
+    if (positions->ne[0] < 16) {
+        GGML_ASSERT(queries->ne[0] == 128 && queries->ne[1] == 4 * positions->ne[0]);
+        queries = ggml_pad(c, queries, 0, 64 - int(queries->ne[1]), 0, 0);
+    }
+    return op(c, SM_SSD_QSA_SCORES, GGML_TYPE_F32, pool->ne[1], positions->ne[0], 1,
+              {pool, queries, positions, dependency});
+}
 ggml_tensor *metal_qsa_relu_sum(ggml_context *c, ggml_tensor *scores, int groups, int heads, int rows) {
     auto *t = op(c, SM_QSA_RELU_SUM, GGML_TYPE_F32, groups, rows, 1, {scores});
     t->op_params[7] = groups;
@@ -243,14 +264,48 @@ ggml_tensor *metal_qsa_relu_sum(ggml_context *c, ggml_tensor *scores, int groups
     return t;
 }
 ggml_tensor *metal_qsa_select_cells(ggml_context *c, ggml_tensor *scores, ggml_tensor *positions,
-                                    int n_sel, int pool, int top, ggml_tensor *dependency) {
+                                    int n_sel, int pool, int top, ggml_tensor *dependency, bool ssd_index) {
     auto *t = dependency ? op(c, SM_QSA_SELECT_CELLS, GGML_TYPE_I32, n_sel, scores->ne[1], 1, {scores, positions, dependency})
                          : op(c, SM_QSA_SELECT_CELLS, GGML_TYPE_I32, n_sel, scores->ne[1], 1, {scores, positions});
     t->op_params[7] = pool;
     t->op_params[8] = top;
+    t->op_params[9] = ssd_index;
+    GGML_ASSERT(!ssd_index || (n_sel == 2080 && pool == 4 && top == 512 &&
+                scores->ne[0] <= 65536 && ggml_is_contiguous(scores)));
+    return t;
+}
+// The verification mailbox has one writer and is consumed only after its
+// publish event. Give the selector that destination before graph expansion,
+// keeping scores, positions and any index update in their original bindings.
+ggml_tensor *metal_ssd_publish_selection(ggml_context *c, ggml_tensor *selection, ggml_tensor *table) {
+    if (!slave_metal_handles(selection) || selection->op_params[6] != SM_QSA_SELECT_CELLS ||
+        !selection->op_params[9] || selection->src[3] || table->type != GGML_TYPE_I32 ||
+        !ggml_are_same_shape(selection, table) || !ggml_is_contiguous(table))
+        return ggml_cpy(c, selection, table);
+    auto *t = ggml_custom_inplace(c, table, nullptr, 0, require_metal, 1, nullptr);
+    std::memcpy(t->op_params, selection->op_params, sizeof(t->op_params));
+    const int inputs = selection->src[2] ? 3 : 2;
+    std::copy_n(selection->src, inputs, t->src);
+    t->src[inputs] = table;
     return t;
 }
 static ggml_tensor *ensure_prefill_scratch(ggml_context *, ggml_tensor *&, size_t);
+ggml_tensor *metal_ssd_qsa_tiled(ggml_context *c, ggml_tensor *pool, ggml_tensor *queries,
+                                  ggml_tensor *positions, ggml_tensor *dependency, ggml_tensor *&scratch) {
+    constexpr int tile = 256;
+    const auto n = positions->ne[0], blocks = pool->ne[1];
+    // Short final tiles may use GGML's vector reduction in the previous graph.
+    if (n <= tile || (n % tile != 0 && n % tile < 16) || blocks <= 256 || blocks > 65536 ||
+        blocks % 64 || pool->type != GGML_TYPE_F16 || pool->ne[0] != 128 || !ggml_is_contiguous(pool) ||
+        queries->type != GGML_TYPE_F32 || queries->ne[0] != 128 || queries->ne[1] != n * 4 ||
+        !ggml_is_contiguous(queries) || positions->type != GGML_TYPE_I32 || !ggml_is_contiguous(positions) ||
+        !sm_device_has_ssd_qsa()) return nullptr;
+    auto *scores = ensure_prefill_scratch(c, scratch, blocks * tile * sizeof(float));
+    auto *t = op(c, SM_SSD_QSA_TILED, GGML_TYPE_I32, 2080, n, 1,
+                 {pool, queries, positions, scores, dependency});
+    t->op_params[7] = tile;
+    return t;
+}
 ggml_tensor *metal_qsa_cache_q8(ggml_context *c,ggml_tensor *k,ggml_tensor *v,ggml_tensor *positions,ggml_tensor *qk,ggml_tensor *qv,ggml_tensor *scales){
     GGML_ASSERT(k->type==GGML_TYPE_F32&&v->type==GGML_TYPE_F32&&k->ne[0]==256);
     GGML_ASSERT(qk->type==GGML_TYPE_I8&&qv->type==GGML_TYPE_I8&&scales->type==GGML_TYPE_F32);
@@ -267,9 +322,9 @@ ggml_tensor *metal_qsa_selected_mask(ggml_context *c, ggml_tensor *sel_ids, int 
     return op(c, SM_QSA_SELECTED_MASK, GGML_TYPE_F16, window, sel_ids->ne[1], 1, {sel_ids});
 }
 ggml_tensor *metal_qsa_sparse_attn(ggml_context *c, ggml_tensor *q, ggml_tensor *k_cache, ggml_tensor *v_cache,
-                                   ggml_tensor *sel_ids, float scale, ggml_tensor *&scratch_slot,ggml_tensor *kv_scales,ggml_tensor *cache_dependency) {
+                                   ggml_tensor *sel_ids, float scale, ggml_tensor *&scratch_slot,ggml_tensor *kv_scales,ggml_tensor *cache_dependency, int logical_window) {
     const int rows = int(q->ne[2]);
-    if(rows<=8 && sm_device_has_qsa_group() &&
+    if(rows<=8 && logical_window<=24576 && sm_device_has_qsa_group() &&
        q->ne[0]==256 && q->ne[1]==k_cache->ne[1]*8 && k_cache->ne[2]<=24576){
         constexpr int splits=32;
         auto*partial=op(c,SM_QSA_SPARSE_ATTN_SPLITK,GGML_TYPE_F32,258*q->ne[1],splits,rows,{q,k_cache,v_cache,sel_ids});
@@ -317,7 +372,7 @@ ggml_tensor *metal_qsa_sparse_attn(ggml_context *c, ggml_tensor *q, ggml_tensor 
     std::memcpy(t->op_params + 7, &scale, sizeof(float));
     if (sm_device_has_mpp() && rows >= 128 &&
         q->ne[0] == 256 && q->ne[1] == k_cache->ne[1] * 8 && sel_ids->ne[0] >= 1024 &&
-        k_cache->ne[2] <= 16384) {
+        k_cache->ne[2] <= 16384 && logical_window<=16384) {
         SmQsaGroupOffsets lay;
         constexpr int query_group = 2;
         lay.init(uint32_t(rows), uint32_t(k_cache->ne[2]), uint32_t(k_cache->ne[1]), query_group);
@@ -328,6 +383,22 @@ ggml_tensor *metal_qsa_sparse_attn(ggml_context *c, ggml_tensor *q, ggml_tensor 
     }
     return t;
 }
+bool metal_ssd_stage_verify(ggml_context *c, ggml_tensor *partial, ggml_tensor *&scratch) {
+    if (!partial || partial->op != GGML_OP_CUSTOM || partial->op_params[14] != SLAVE_METAL_TAG ||
+        partial->op_params[6] != SM_QSA_SPARSE_ATTN_SPLITK || partial->op_params[9] || partial->src[4])
+        return false;
+    const auto *q = partial->src[0], *k = partial->src[1], *v = partial->src[2], *ids = partial->src[3];
+    if (q->type != GGML_TYPE_F32 || q->ne[0] != 256 || q->ne[1] != 16 || q->ne[2] != 5 ||
+        k->type != GGML_TYPE_F16 || v->type != GGML_TYPE_F16 || k->ne[0] != 256 ||
+        k->ne[1] != 2 || !ggml_are_same_shape(k, v) || !ggml_are_same_stride(k, v) ||
+        (k->nb[2] != 1024 && k->nb[2] != 2048) || k->nb[1] != 512 || k->ne[2] > INT32_MAX / 1024 ||
+        ids->type != GGML_TYPE_I32 || ids->ne[0] != 2080 || ids->ne[1] != 5 ||
+        !ggml_is_contiguous(ids) || !sm_device_has_mpp() || !sm_device_has_ssd_verify()) return false;
+    partial->src[4] = ensure_prefill_scratch(c, scratch, SmSsdVerifyOffsets(partial).bytes);
+    partial->op_params[13] = 1;
+    return true;
+}
+
 ggml_tensor *metal_gdn128(ggml_context *c, ggml_tensor *q, ggml_tensor *k, ggml_tensor *v,
                           ggml_tensor *alpha, ggml_tensor *beta, ggml_tensor *bias, ggml_tensor *rate,
                           ggml_tensor *storage, ggml_tensor *control, int update_slots, bool chunked,
@@ -361,6 +432,9 @@ ggml_tensor *metal_gdn_tree_gate(ggml_context *c,ggml_tensor *mixed,ggml_tensor 
 }
 ggml_tensor *metal_gdn_tree_conv_gate(ggml_context*c,ggml_tensor*old) {
     if (old->op_params[6] != SM_GDN_TREE_GATE) return nullptr;
+    // Keep the existing fusion policy independent of the history offset.
+    // A full-width bank also serves shorter trees at the end of a request.
+    if (old->op_params[7] != int(SLAVE_DFLASH_QUERY_ROWS)) return nullptr;
     auto*mixed=old->src[0];
     if(mixed->op!=GGML_OP_CUSTOM || mixed->op_params[6]!=SM_CONV4 ||
        !mixed->src[4] || !mixed->op_params[8] || !mixed->op_params[10])return nullptr;
@@ -510,7 +584,10 @@ ggml_tensor *metal_gate_up_inplace(ggml_context *c, ggml_tensor *mid, ggml_tenso
             x=ggml_cast(c,x,GGML_TYPE_F16);
         }
     auto *t = ggml_custom_inplace(c, mid, nullptr, 0, require_metal, 1, nullptr);
-    if(planes)jobs=expert_merge_jobs(c,jobs,int(ids->ne[1]),int(gate->ne[0]),int(gate->ne[1]),dep);
+    const bool host_grid = planes && jobs->op == GGML_OP_VIEW && jobs->ne[0] == 4 &&
+                           jobs->ne[1] == 8 * ids->ne[1] + MetalMissGrid::grids;
+    if(planes && !host_grid)jobs=expert_merge_jobs(c,jobs,int(ids->ne[1]),int(gate->ne[0]),int(gate->ne[1]),dep);
+    t->op_params[12]=host_grid;
     t->op_params[8]=planes;
     t->op_params[9]=planes&&jobs->ne[0]==4;
     t->op_params[11]=mid->op_params[11];
@@ -575,6 +652,7 @@ ggml_tensor *metal_down_exps_inplace(ggml_context *c, ggml_tensor *out, ggml_ten
     t->src[1] = down;
     t->src[2] = jobs;
     t->src[3] = out;
+    t->op_params[12] = merged && mid->op_params[12];
     t->op_params[6] = SM_DOWN_EXPS;
     t->op_params[7] = mid->ne[2] > 4 ? 5 : 3;
     if(planes&&!grouped){
@@ -594,7 +672,8 @@ ggml_tensor *metal_expert_sum(ggml_context *c, ggml_tensor *down, ggml_tensor *w
                 : op(c, SM_EXPERT_SUM, GGML_TYPE_F32, down->ne[0], down->ne[2], 1, {down, weights, shared});
 }
 ggml_tensor *metal_conv4(ggml_context *c, ggml_tensor *qkv, ggml_tensor *kernel, ggml_tensor *bank,
-                         ggml_tensor *back, int slots, int norm_columns, float eps, ggml_tensor *tree) {
+                         ggml_tensor *back, int slots, int norm_columns, float eps, ggml_tensor *tree,
+                         bool reserved_root) {
     auto *t = op(c, SM_CONV4, GGML_TYPE_F32, qkv->ne[0], qkv->ne[1], 1, {qkv, kernel, bank, back});
     t->op_params[7] = slots > 0 ? slots : int(qkv->ne[1]);
     t->op_params[8] = norm_columns;
@@ -602,7 +681,10 @@ ggml_tensor *metal_conv4(ggml_context *c, ggml_tensor *qkv, ggml_tensor *kernel,
     if (tree) {
         GGML_ASSERT(qkv->ne[1] <= 8 && qkv->ne[0] % 128 == 0);
         t->src[4] = tree;
-        t->op_params[10] = bank->ne[1] == 9 && norm_columns > 0;
+        // Match the commit operator even when this verify has fewer rows
+        // than the configured proposal width (including a one-row tail).
+        GGML_ASSERT(!reserved_root || bank->ne[1] > qkv->ne[1]);
+        t->op_params[10] = reserved_root;
     }
     return t;
 }
@@ -684,6 +766,23 @@ ggml_tensor *metal_dflash_project(ggml_context *c, ggml_tensor *w, ggml_tensor *
     return out;
 }
 
+// Only the projection requests this representation. Keep the graph's
+// original FP32 gate intact for any other consumer.
+static ggml_tensor *metal_ssd_gate_pack(ggml_context *c, ggml_tensor *x) {
+    auto *g = x->view_src;
+    if (!g || x->op != GGML_OP_RESHAPE || x->view_offs || !ggml_is_contiguous(x) ||
+        g->op != GGML_OP_CUSTOM || g->op_params[14] != SLAVE_METAL_TAG ||
+        g->op_params[6] != SM_GATE_NORM || g->op_params[9] != 1 || g->type != GGML_TYPE_F32 ||
+        g->ne[0] != 128 || g->ne[1] != 32 || g->ne[2] != x->ne[1] || x->ne[0] != 4096 ||
+        x->ne[1] < 1 || x->ne[1] > 8 || !ggml_is_matrix(x))
+        return nullptr;
+    if (!sm_device_has_ssd_linear()) return nullptr;
+    auto *p = op(c, SM_GATE_NORM, GGML_TYPE_BF16, x->ne[0], 16, 1, {g->src[0], g->src[1], g->src[2]});
+    p->op_params[7] = g->op_params[7];
+    p->op_params[8] = g->op_params[8];
+    return p;
+}
+
 ggml_tensor *metal_dense_project_planes(ggml_context *c, ggml_tensor *w, ggml_tensor *x,
     ggml_type type, int full_columns, int column_offset, int columns, ggml_tensor *&scratch_slot) {
     if (!w || !x || w->type!=GGML_TYPE_I8 || !ggml_is_matrix(x) || x->ne[0]%256 || x->ne[1]<1 ||
@@ -701,6 +800,7 @@ ggml_tensor *metal_dense_project_planes(ggml_context *c, ggml_tensor *w, ggml_te
     }
     if(x->type!=GGML_TYPE_F32 || x->nb[0]!=4 || x->nb[1]%4) return nullptr;
     auto *packed=metal_hc_prepacked_bf16(c,x);
+    if (!packed && K == 4096 && M <= 8) packed = metal_ssd_gate_pack(c, x);
     if(!packed){packed=op(c,SM_DFLASH_PACK_BF16,GGML_TYPE_BF16,K,(M+15)/16*16,1,{x});
         ggml_set_name(packed,"dense_planes.pack_bf16");}
     const bool split=type==GGML_TYPE_Q8_0 &&
@@ -803,6 +903,90 @@ ggml_tensor *metal_dense_gemm(ggml_context *c, ggml_tensor *w, ggml_tensor *x, g
     out->op_params[8] = int(N);
     out->op_params[9] = int(K);
     return out;
+}
+
+// Run on the complete SSD prefill graph, before measuring or allocating it.
+// Both GDN projections already saturate and pack exactly the same FP32
+// activation. Move that pack to the HC store only if every use permits it.
+// In particular a DFlash feature tap must keep the original FP32 value.
+void metal_pack_ssd_gdn_inputs(ggml_cgraph *graph) {
+    if (!sm_device_has_ssd_hc_half()) return;
+    constexpr unsigned qkvz = 1, rates = 2;
+    std::unordered_map<ggml_tensor *, unsigned> inputs;
+    for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
+        auto *t = ggml_graph_node(graph, i);
+        const bool dense = slave_metal_handles(t) && t->op_params[6] == SM_DENSE_GEMM;
+        if (dense && t->op_params[10] == 1 && !t->view_src && !t->data && !t->buffer &&
+            !(t->flags & (GGML_TENSOR_FLAG_INPUT | GGML_TENSOR_FLAG_OUTPUT)) &&
+            t->type == GGML_TYPE_F32 && t->ne[0] == 2048 && ggml_is_matrix(t) && ggml_is_contiguous(t))
+            inputs.emplace(t, 0);
+        if (t->view_src) inputs.erase(t->view_src);
+        for (int k = 0; k < GGML_MAX_SRC; ++k) {
+            auto *src = t->src[k];
+            if (!src) continue;
+            auto it = inputs.find(src);
+            if (it == inputs.end()) continue;
+            const auto *p = t->op_params;
+            if (k != 1 || !dense || p[10] || p[9] != src->ne[0] || p[7] != src->ne[1] ||
+                (p[8] != 12288 && p[8] != 64))
+                inputs.erase(it);
+            else
+                it->second |= p[8] == 12288 ? qkvz : rates;
+        }
+    }
+    for (const auto &[x, uses] : inputs) {
+        if (uses != (qkvz | rates)) continue;
+        x->type = GGML_TYPE_F16;
+        for (auto &stride : x->nb) stride /= 2;
+    }
+}
+
+// The output is an ordinary graph value. Its last consumer in this layer
+// releases it even if later layers use the same scratch for other operators.
+ggml_tensor *metal_ssd_unpack_planes(ggml_context *c, ggml_tensor *projection) {
+    GGML_ASSERT(slave_metal_handles(projection) && projection->op_params[6] == SM_DENSE_GEMM);
+    const auto *p = projection->op_params;
+    GGML_ASSERT(p[12] && p[13] == p[8] && !p[15]);
+    auto *unpacked = op(c, SM_SSD_UNPACK_PLANES, GGML_TYPE_F16, p[9], p[8], 1, {projection->src[0]});
+    unpacked->op_params[7] = p[12] - 1;
+    return unpacked;
+}
+
+// Before graph expansion only. The private input pack of a plane projection
+// uses BF16, while prefill's dense projection converts to saturated FP16.
+bool metal_fuse_ssd_gate(ggml_tensor *projection) {
+    if (!projection || !slave_metal_handles(projection)) return false;
+    const bool bf16 = projection->op_params[6] == SM_DENSE_PROJECT_PLANES;
+    auto *pack = projection->src[1];
+    if (bf16) {
+        if (!pack || !slave_metal_handles(pack) || pack->op_params[6] != SM_DFLASH_PACK_BF16 ||
+            pack->type != GGML_TYPE_BF16 || pack->src[1] || pack->ne[1] != 16 ||
+            !sm_device_has_ssd_gate_bf16()) return false;
+    } else if (projection->op_params[6] != SM_DENSE_GEMM || projection->op_params[10] ||
+               projection->src[3] || !sm_device_has_ssd_gate()) return false;
+    auto *mul = bf16 ? pack->src[0] : pack;
+    if (!mul || mul->op != GGML_OP_MUL || mul->type != GGML_TYPE_F32) return false;
+    auto *x = mul->src[0], *sigmoid = mul->src[1];
+    if (x->type != GGML_TYPE_F32 || !ggml_is_contiguous(x) || sigmoid->op != GGML_OP_UNARY ||
+        ggml_get_unary_op(sigmoid) != GGML_UNARY_OP_SIGMOID || !ggml_are_same_shape(x, sigmoid))
+        return false;
+    auto *copy = sigmoid->src[0];
+    if (!copy || copy->op != GGML_OP_CONT) return false;
+    auto *gate = copy->src[0];
+    if (!gate || gate->type != GGML_TYPE_F32 || gate->ne[0] != 256 || gate->ne[1] * 256 != x->ne[0] ||
+        gate->ne[2] != x->ne[1] || gate->ne[3] != 1 || gate->nb[0] != sizeof(float) ||
+        gate->nb[1] != 512 * sizeof(float) || gate->nb[2] % 16 || gate->view_offs % 16 ||
+        x->view_offs % 16 || !ggml_is_matrix(x)) return false;
+    if (bf16) {
+        if (x->ne[0] != pack->ne[0] || x->ne[1] > 8) return false;
+        pack->src[0] = x;
+        pack->src[1] = gate;
+        return true;
+    }
+    projection->src[1] = x;
+    projection->src[3] = gate;
+    projection->op_params[10] = 2;
+    return true;
 }
 
 ggml_tensor *metal_hc_expert_half(ggml_context *c,ggml_tensor *x){
@@ -924,6 +1108,7 @@ ggml_tensor *metal_moe_prefill(ggml_context *c, ggml_tensor *&scratch_slot,
     plan_hs->op_params[9]  = int(hidden);
     plan_hs->op_params[10] = int(inner);
     plan_hs->op_params[11] = loc_mode;
+    plan_hs->op_params[12] = 0; // Selected only for SSD Prefill graphs.
 
     const bool has_gate = shared_gate != nullptr;
     ggml_tensor *out = has_gate
@@ -936,6 +1121,7 @@ ggml_tensor *metal_moe_prefill(ggml_context *c, ggml_tensor *&scratch_slot,
     out->op_params[9]  = int(hidden);
     out->op_params[10] = int(inner);
     out->op_params[11] = has_gate ? 1 : 0;
+    out->op_params[12] = 0;
 
     return out;
 }

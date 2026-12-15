@@ -1,4 +1,9 @@
 #include "kv_ssd.hpp"
+#ifdef SLAVE_HAS_METAL
+#include "backend/metal/dispatch.h"
+#include "ggml-alloc.h"
+#include <numeric>
+#endif
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -376,20 +381,30 @@ struct SsdFile {
 };
 
 class IoPool {
+    IoPool() = default;
   public:
-    explicit IoPool(size_t count) {
+    // Delegation ensures a partially started pool joins its threads if
+    // allocating a later worker fails.
+    explicit IoPool(size_t count, bool direct_wake = false) : IoPool() {
+        direct_wake_ = direct_wake;
         for (size_t i = 1; i < count; ++i) {
             threads_.emplace_back([this] {
-                uint64_t prev = 0;
+                uint32_t prev = 0;
                 for (;;) {
-                    uint64_t cur = epoch_.load(std::memory_order_acquire);
+                    uint32_t cur = epoch_.load(std::memory_order_acquire);
                     if (cur == prev && spin_mode_.load(std::memory_order_relaxed)) {
                         for (int s = 0; s < 4096 && cur == prev && !stopping_.load(std::memory_order_relaxed); ++s) {
                             cpu_relax();
                             cur = epoch_.load(std::memory_order_acquire);
                         }
                     }
-                    if (cur == prev) {
+                    if (direct_wake_) {
+                        if (cur == prev) {
+                            epoch_.wait(prev, std::memory_order_acquire);
+                            cur = epoch_.load(std::memory_order_acquire);
+                        }
+                        if (stopping_.load(std::memory_order_relaxed)) return;
+                    } else if (cur == prev) {
                         std::unique_lock<std::mutex> lk(mu_);
                         cv_.wait(lk, [&] {
                             cur = epoch_.load(std::memory_order_acquire);
@@ -401,19 +416,27 @@ class IoPool {
                     prev = cur;
                     execute();
                     if (pending_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-                        std::lock_guard<std::mutex> lk(done_mu_);
-                        done_.notify_one();
+                        if (direct_wake_) {
+                            pending_.notify_one();
+                        } else {
+                            std::lock_guard<std::mutex> lk(done_mu_);
+                            done_.notify_one();
+                        }
                     }
                 }
             });
         }
     }
     ~IoPool() {
-        {
+        if (direct_wake_) {
+            stopping_.store(true, std::memory_order_relaxed);
+            epoch_.fetch_add(1, std::memory_order_release);
+            epoch_.notify_all();
+        } else {
             std::lock_guard<std::mutex> lk(mu_);
             stopping_.store(true, std::memory_order_release);
+            cv_.notify_all();
         }
-        cv_.notify_all();
         for (auto &t : threads_)
             t.join();
     }
@@ -428,23 +451,37 @@ class IoPool {
             fn(0, n);
             return;
         }
-        {
-            std::lock_guard<std::mutex> lk(mu_);
+        auto publish = [&] {
             chunk_task_ = &fn;
             count_ = n;
             step_ = step;
             next_.store(0, std::memory_order_relaxed);
             error_ = nullptr;
-            pending_.store(threads_.size(), std::memory_order_release);
+            pending_.store(uint32_t(threads_.size()), std::memory_order_release);
             epoch_.fetch_add(1, std::memory_order_release);
+        };
+        // For wide sparse reads, wake all workers without a shared lock.
+        // Every worker acknowledges the batch, including those finding no
+        // runs left. Thus no worker can miss an epoch or outlive fn.
+        if (direct_wake_) {
+            publish();
+            epoch_.notify_all();
+        } else {
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                publish();
+            }
+            cv_.notify_all();
         }
-        cv_.notify_all();
         execute();
         if (spin_mode_.load(std::memory_order_relaxed)) {
             for (int s = 0; s < 4096 && pending_.load(std::memory_order_acquire) != 0; ++s)
                 cpu_relax();
         }
-        if (pending_.load(std::memory_order_acquire) != 0) {
+        if (direct_wake_) {
+            while (const auto nleft = pending_.load(std::memory_order_acquire))
+                pending_.wait(nleft, std::memory_order_acquire);
+        } else if (pending_.load(std::memory_order_acquire) != 0) {
             std::unique_lock<std::mutex> lk(done_mu_);
             done_.wait(lk, [&] { return pending_.load(std::memory_order_acquire) == 0; });
         }
@@ -481,9 +518,11 @@ class IoPool {
     std::condition_variable cv_, done_;
     std::vector<std::thread> threads_;
     const std::function<void(size_t, size_t)> *chunk_task_ = nullptr;
-    std::atomic<size_t> next_{0}, pending_{0};
-    std::atomic<uint64_t> epoch_{0};
-    std::atomic<bool> stopping_{false}, spin_mode_{false};
+    bool direct_wake_ = false;
+    alignas(128) std::atomic<size_t> next_{0};
+    alignas(128) std::atomic<uint32_t> pending_{0};
+    alignas(128) std::atomic<uint32_t> epoch_{0};
+    alignas(128) std::atomic<bool> stopping_{false}, spin_mode_{false};
     size_t count_ = 0, step_ = 1;
     std::exception_ptr error_;
 };
@@ -800,6 +839,7 @@ struct QsaSsdStore::Impl {
 
         SsdFile file;
         AlignedBytes hot, tail;
+        uint8_t *hot_data = nullptr;
         int64_t tail_id = -1;
         bool tail_dirty = false;
 
@@ -857,6 +897,7 @@ struct QsaSsdStore::Impl {
             host_slots = std::min(per_layer_host / stride, total_pages);
             if (host_slots > 0) {
                 hot.reserve(host_slots * stride);
+                hot_data = hot.data;
                 tags.assign(host_slots, -1);
                 location.assign(total_pages, -1);
                 referenced.assign(host_slots, 0);
@@ -969,7 +1010,7 @@ struct QsaSsdStore::Impl {
                 return nullptr;
             if (demand)
                 referenced[slot] = 1;
-            return hot.data + size_t(slot) * stride;
+            return hot_data + size_t(slot) * stride;
         }
 
         void keep(uint32_t page, const uint8_t *ptr, bool demand = false) {
@@ -990,7 +1031,7 @@ struct QsaSsdStore::Impl {
             }
             if (demand)
                 referenced[slot] = 1;
-            std::memcpy(hot.data + size_t(slot) * stride, ptr, stride);
+            std::memcpy(hot_data + size_t(slot) * stride, ptr, stride);
         }
 
         void write_pages(uint32_t first, size_t count, uint8_t *ptr) {
@@ -2307,6 +2348,10 @@ void gather_custom_op(Tensor *dst, int ith, int, void *userdata) {
 }
 
 } // namespace
+
+#ifdef SLAVE_HAS_METAL
+#include "metal_kv_store.inc"
+#endif
 
 QsaSsdStore::QsaSsdStore(Devices &devices, const std::string &dir, int max_cells, int qsa_layers,
                          int total_layers, int gpu_mb, int host_mb, int max_batch_rows)

@@ -104,7 +104,11 @@ slave-cli generate --model MODEL.gguf --prompt "你好" --greedy 0 --temperature
 
 `generate` 与 `autotune` 默认 `--ubatch 2048`。GPU 主干默认使用 1 个 CPU 线程，纯 CPU 或显式 `--cpu-kv` 默认 8 个。CUDA 混合专家路径按 CPU 核心数量估算专家线程数，手动配置优先。CUDA DFlash2 解码图按需创建并缓存。
 
-普通 KV 按 `--ctx` 规划，目标和草稿共用预算。按层优先放到 GPU，放不下的整层转到主存。DFlash2 环形 KV 按实际环形容量计费。主存也不足时会报错。预算包括常驻 K/V 和量化比例因子，不包括索引、GDN 状态、计算图工作区或模型权重。只有 QSA 支持 `--kv-ssd-dir` 分页，此时先扣除常驻 KV，其余预算用于 GPU 槽和主存页缓存。树验证及 Q8 QSA 要求相应 KV 驻留 GPU。详见 [QSA KV 格式](docs/dflash2-qwen4.md#qsa-kv-format)。
+Metal 上的 Qwen4 FP16 QSA 可在常驻 KV 和 SSD KV 下共用分组 Prefill。使用 DFlash2 或单主模型时，`generate` 还支持 `--ubatch 4096`。首组按 2048 行切分，后续每组最多 4 × 4096 行。常驻模式直接读写各层 K、V，按预算测量图工作区和专家槽。
+
+普通 KV 按 `--ctx` 规划，目标和草稿共用预算。按层优先放到 GPU，放不下的整层转到主存。DFlash2 环形 KV 按实际环形容量计费。主存也不足时会报错。预算包括常驻 K/V 和量化比例因子，不包括索引、GDN 状态、计算图工作区或模型权重。
+
+`--kv-ssd-dir` 支持 QSA 分页和 Metal 上的 Qwen3.5 单主模型全注意力层。Metal FP16 路径将多个 Prefill 块放进同一张图，按层轮转历史 K/V，QSA 验证按需读取选中页。Metal QSA SSD 默认线性验证，可显式选择 DFlash2 树。Q8 QSA 仍要求 GPU 常驻。详见 [Metal SSD KV](docs/metal-ssd-kv.md) 和 [QSA KV 格式](docs/dflash2-qwen4.md#qsa-kv-format)。
 
 ## 接入其他模型
 

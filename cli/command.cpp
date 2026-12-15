@@ -194,12 +194,12 @@ int gguf_command(int argc, char **argv) {
                    "                         these four options imply sampling unless --greedy is set\n"
                    "  --seed N               unsigned 64-bit sampling seed (default random)\n"
                    "  --repeat-penalty R     R > 0, last 64 tokens including prompt (default 1)\n"
-                   "  --dflash-strategy S    Qwen4 DFlash2: tree (Metal default) or linear (CUDA/CPU default)\n"
+                   "  --dflash-strategy S    Qwen4 DFlash2: tree (resident Metal default) or linear (SSD/CUDA/CPU default)\n"
                    "                         tree uses 1..7 --draft-tokens on CUDA or Metal\n"
                    "  --memory-report        log Metal allocations at startup and during generation\n"
                    "  --kv-q8 0|1           QSA KV format: 0 FP16 (default), 1 INT8 with FP32 scales (CUDA/Metal)\n"
                    "  --tokens N --ctx N     generation limit and context capacity (defaults: 32, 512)\n"
-                   "  --ubatch N             prompt rows per physical batch (1..2048, default: 2048)\n"
+                   "  --ubatch N             prompt rows per physical batch (1..2048, Metal FP16 QSA also 4096)\n"
                    "  --thinking             enable reasoning in the chat template\n"
                    "  --reasoning-effort L   set chat reasoning effort: off, low, medium, high, xhigh\n"
                    "  --tools JSON           inline JSON tool schema array or function object\n"
@@ -216,7 +216,7 @@ int gguf_command(int argc, char **argv) {
                    "  --expert-prefetch N    maximum predicted expert loads per layer (default: 8)\n"
                    "  --cpu-expert-cap N     maximum CPU misses per decode layer when slots suffice (default: 8)\n"
                    "  --expert-threads N     CPU expert workers (auto for CUDA offload, else --threads)\n"
-                   "  --kv-ssd-dir DIR       archive QSA attention KV pages to SSD directory DIR\n"
+                   "  --kv-ssd-dir DIR       archive QSA KV or Metal target-only hybrid KV to SSD\n"
                    "  --kv-gpu-mb N          GPU KV budget in MiB (-1: auto, 0: host / SSD staging)\n"
                    "  --kv-host-mb N         host KV budget in MiB (-1: auto, 0: off)\n"
                    "  --tune-profile FILE    load hardware-aware autotune JSON profile (硬件感知调优配置)\n"
@@ -324,7 +324,7 @@ int gguf_command(int argc, char **argv) {
         else if (key == "--output-json")
             output_json_path = v;
         else if (key == "--ubatch")
-            o.prefill_rows = integer(v, 1, 2048);
+            o.prefill_rows = integer(v, 1, 4096);
         else if (key == "--mtp-vocab-tiles") {
             o.mtp_vocab_tiles = integer(v, 0, 2048);
             o.mtp_tiles_explicit = true;
@@ -378,6 +378,9 @@ int gguf_command(int argc, char **argv) {
             throw std::invalid_argument("Unknown option " + std::string(key));
     }
     o.sampling.greedy = o.sampling.temperature == 0 || greedy.value_or(!sampling_requested);
+    if (o.prefill_rows > 2048 && o.prefill_rows != 4096)
+        throw std::invalid_argument("--ubatch above 2048 requires 4096 with Metal FP16 QSA");
+    o.require_metal_batch = o.prefill_rows == 4096;
     if (o.available_memory && o.resident >= 0)
         throw std::invalid_argument("--available-memory-gib and --gpu-experts cannot be used together");
     if (o.model.empty() || o.prompt.empty())

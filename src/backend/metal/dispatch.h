@@ -71,7 +71,12 @@ enum slave_metal_op {
     SM_GDN_TREE_CONV_GATE,
     SM_DFLASH_FEATURE_PACK,
     SM_QSA_DENSE_CELLS,
-    SM_QSA_ATTN_Q8
+    SM_QSA_ATTN_Q8,
+    SM_KV_PUBLISH,
+    SM_KV_READY,
+    SM_SSD_QSA_SCORES,
+    SM_SSD_QSA_TILED,
+    SM_SSD_UNPACK_PLANES
 };
 #define SLAVE_METAL_TAG 0x534d544c
 #define SLAVE_EXPERT_PLANE_TAG 0x53504c31
@@ -84,9 +89,22 @@ extern "C" {
 #endif
 struct ggml_metal_encoder;
 struct ggml_metal_buffer_id;
+struct sm_kv_events;
+struct sm_kv_events *sm_kv_create(void);
+void sm_kv_free(struct sm_kv_events *);
+void sm_kv_begin(struct sm_kv_events *, uint32_t layers, bool sparse_verify);
+bool sm_kv_published(struct sm_kv_events *, uint32_t layer);
+void sm_kv_ready(struct sm_kv_events *, uint32_t layer);
 void slave_metal_encode(struct ggml_metal_encoder *, const struct ggml_tensor *,
                         const struct ggml_metal_buffer_id *);
 bool sm_device_has_mpp(void);
+bool sm_device_has_ssd_hc_half(void);
+bool sm_device_has_ssd_qsa(void);
+bool sm_device_has_ssd_gate(void);
+bool sm_device_has_ssd_gate_bf16(void);
+bool sm_device_has_ssd_verify(void);
+bool sm_device_has_ssd_linear(void);
+bool sm_device_has_ssd_flash(void);
 bool sm_device_has_qsa_group(void);
 bool sm_device_has_mpp_k4(void);
 bool sm_device_has_dflash_mpp(void);
@@ -143,6 +161,17 @@ struct SmDenseGemmOffsets {
         off_xh = 0;
         off_wh = align256(size_t(M) * K * sizeof(uint16_t));
         scratch_bytes = off_wh + align256(size_t(N) * K * sizeof(uint16_t));
+    }
+};
+
+struct SmSsdVerifyOffsets {
+    size_t probabilities, scales, bytes;
+    explicit SmSsdVerifyOffsets(const ggml_tensor *partial) {
+        const auto *q = partial->src[0], *ids = partial->src[3];
+        const size_t scores = size_t(q->ne[1]) * q->ne[2] * ids->ne[0];
+        probabilities = SmDenseGemmOffsets::align256(scores * sizeof(float));
+        scales = probabilities + SmDenseGemmOffsets::align256(scores * sizeof(uint16_t));
+        bytes = scales + SmDenseGemmOffsets::align256(scores / 32 * sizeof(float));
     }
 };
 

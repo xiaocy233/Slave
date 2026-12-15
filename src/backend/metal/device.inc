@@ -31,11 +31,16 @@ id<MTLCommandBuffer> sm_expert_scope_end(void) {
 }
 
 void sm_expert_event_wait(ggml_metal_encoder_t e, id<MTLSharedEvent> event, uint64_t value,
-                          id<MTLComputePipelineState> host_wait, id<MTLBuffer> counter, size_t offset) {
+                          id<MTLComputePipelineState> host_wait, id<MTLBuffer> counter, size_t offset,
+                          id<MTLSharedEvent> publication) {
     if (!sm_expert_scope.queue) { slave_metal_event(e,event,value,false); return; }
     [e->obj endEncoding];
     [e->obj release];
     if (host_wait && counter) {
+        // An independent keepalive can run ahead of the producer and
+        // consume its entire bound before the CPU even sees the request.
+        // Only gate the spin. QKV and resident experts can still overlap I/O.
+        if (publication) [e->slave_cb encodeWaitForEvent:publication value:value];
         id<MTLComputeCommandEncoder> spin=[e->slave_cb computeCommandEncoder];
         const uint32_t args[]={ (uint32_t)value, 1u<<16 };
         [spin setComputePipelineState:host_wait];

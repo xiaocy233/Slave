@@ -171,8 +171,14 @@ native::Vocab load_target(native::Devices &devices, native::Weights &model, cons
     // Tokenization tables read immutable GGUF metadata; uploads only bind tensor storage.
     auto policy = devices.gpu ? std::launch::async | std::launch::deferred : std::launch::deferred;
     auto tokenizer = std::async(policy, [&model] { return Vocab(model); });
+    bool compact_ple = devices.gpu && !o.kv_ssd_dir.empty();
+#ifdef SLAVE_HAS_METAL
+    compact_ple |= devices.gpu && model.architecture.graph == BlockGraph::HyperConnection &&
+                   !o.cpu_kv && !cb.host_kv && !cb.place;
+#endif
     model.place_tensors(devices, o.gpu_layers, mixed, false,
-                        o.draft.empty() && o.width != 0 ? EmbeddedMtp::Load : EmbeddedMtp::Skip);
+                        o.draft.empty() && o.width != 0 ? EmbeddedMtp::Load : EmbeddedMtp::Skip,
+                        compact_ple);
     bool warm_hc = false;
 #ifdef SLAVE_HAS_METAL
     warm_hc = model.architecture.graph == BlockGraph::HyperConnection && model.resident_backbone;
@@ -283,6 +289,18 @@ struct Session::State {
           vocab(load_target(devices, model, o, cb, mixed)), width(o.width < 0 ? 3 : o.width),
           default_effort(parse_reasoning_effort(o.reasoning_effort)),
           default_tools(native::parse_tools_json(o.tools_json)) {
+        const bool wide_ssd = o.prefill_rows > 2048 && !o.kv_ssd_dir.empty();
+        if ((wide_ssd || o.require_metal_batch) && (o.prefill_rows != 4096 ||
+            model.architecture.graph != BlockGraph::HyperConnection || !devices.gpu || o.cpu_kv || cb.place || cb.host_kv))
+            throw std::invalid_argument("--ubatch above 2048 requires 4096 with Metal FP16 QSA");
+#ifndef SLAVE_HAS_METAL
+        if (wide_ssd || o.require_metal_batch) throw std::invalid_argument("--ubatch above 2048 requires Metal QSA");
+#endif
+#ifdef SLAVE_HAS_METAL
+        if (!o.kv_ssd_dir.empty() && model.architecture.graph == BlockGraph::Hybrid &&
+            o.draft.empty() && o.width < 0)
+            width = 0;
+#endif
         if (!o.threads_explicit && !has_loaded_profile && devices.gpu && !o.cpu_kv) {
             o.threads = 1;
             ggml_backend_cpu_set_n_threads(devices.cpu.get(), o.threads);
@@ -328,7 +346,7 @@ struct Session::State {
                         model.architecture.graph != BlockGraph::HyperConnection ||
                         draft_weights->number("dflash2.vocab_size") != vocab.size() ||
                         shape.hidden != 2048 || shape.heads != 16 || shape.kv_heads != 2 || shape.head_dim != 128 ||
-                        shape.window != 2048 || !shape.draft_causal ||
+                        shape.window != native::dflash2_window || !shape.draft_causal ||
                         draft_weights->number("dflash2.selector_rank") != 256 ||
                         draft_weights->number("dflash2.selector_top_k") != 16)
                         throw std::runtime_error("Incompatible Qwen4 DFlash2 checkpoint");
@@ -356,7 +374,8 @@ struct Session::State {
                 }
                 bool use_tree = o.dflash_strategy == DFlashStrategy::Tree;
 #ifdef SLAVE_HAS_METAL
-                if (o.dflash_strategy == DFlashStrategy::Default) use_tree = devices.gpu != nullptr;
+                if (o.dflash_strategy == DFlashStrategy::Default)
+                    use_tree = devices.gpu != nullptr && o.kv_ssd_dir.empty();
 #endif
                 if (df2 && use_tree) {
 #if defined(SLAVE_HAS_METAL) || defined(SLAVE_HAS_CUDA)
@@ -366,9 +385,16 @@ struct Session::State {
                         throw std::invalid_argument("DFlash tree requires GPU KV and internal expert placement; use --dflash-strategy linear");
                     if (width < 1 || width > int(SLAVE_DFLASH_PROPOSAL_TOKENS))
                         throw std::invalid_argument("DFlash2 tree requires --draft-tokens in [1, 7]");
+                    if (cb.keep)
+                        throw std::invalid_argument("DFlash tree does not support a prefix-only draft callback");
+#ifdef SLAVE_HAS_METAL
+                    if (!o.kv_ssd_dir.empty() && (model.architecture.graph != BlockGraph::HyperConnection ||
+                                                 o.kv_format != QsaKvFormat::F16))
+#else
+                    if (!o.kv_ssd_dir.empty())
+#endif
+                        throw std::invalid_argument("DFlash tree with SSD KV requires Metal QSA FP16");
                     tree_dflash = true;
-                    if (!o.kv_ssd_dir.empty() || cb.keep)
-                        throw std::invalid_argument("DFlash tree does not support SSD KV or a prefix-only draft callback; use --dflash-strategy linear");
 #else
                     throw std::invalid_argument("DFlash tree requires CUDA or Metal; use --dflash-strategy linear");
 #endif
@@ -383,8 +409,15 @@ struct Session::State {
         if (!devices.gpu && o.resident > 0)
             throw std::runtime_error("--gpu-experts requires a visible GPU");
         const bool use_kv_ssd = !o.kv_ssd_dir.empty();
-        if (use_kv_ssd && model.architecture.graph != BlockGraph::HyperConnection)
+        if (use_kv_ssd && model.architecture.graph != BlockGraph::HyperConnection) {
+#ifdef SLAVE_HAS_METAL
+            if (model.architecture.graph != BlockGraph::Hybrid || !devices.gpu || o.cpu_kv ||
+                cb.host_kv || cb.place || draft_weights || width != 0)
+                throw std::invalid_argument("Hybrid SSD KV requires Metal target-only inference (--draft-tokens 0)");
+#else
             throw std::invalid_argument("--kv-ssd-dir requires a QSA model");
+#endif
+        }
         KvBudget kv_budget{o.kv_gpu_mb, o.kv_host_mb};
         target_host_kv = kv_budget.plan(model, o.context, bool(devices.gpu), o.cpu_kv, cb, false,
                                         tree_dflash, use_kv_ssd, o.kv_format);
@@ -447,7 +480,9 @@ struct Session::State {
                                        o.expert_threads ? o.expert_threads : o.threads, work_rows,
                                        cb.place != nullptr, o.prefetch,
                                        o.cpu_expert_cap < 0 ? 0 : o.cpu_expert_cap,
-                                       staging && o.prefill_rows >= metal_min_staged_rows, measure, expert_budget);
+                                       staging && o.prefill_rows >= metal_min_staged_rows, measure, expert_budget,
+                                       model.architecture.graph == BlockGraph::HyperConnection &&
+                                           (use_kv_ssd || (!o.cpu_kv && !cb.place && !cb.host_kv)));
 #else
             const int eff_expert_threads = o.expert_threads ? o.expert_threads : o.threads;
             const int eff_cpu_cap = o.cpu_expert_cap < 0 ? 8 : o.cpu_expert_cap;
@@ -555,7 +590,8 @@ struct Session::State {
             Shape target_shape(model);
             int qsa_count = 0;
             for (int i = 0; i < target_shape.layers; ++i)
-                if (!target_shape.recurrent[i] && !target_shape.ratios.empty() && target_shape.ratios[i] > 0)
+                if (!target_shape.recurrent[i] && (model.architecture.graph == BlockGraph::Hybrid ||
+                                                   (!target_shape.ratios.empty() && target_shape.ratios[i] > 0)))
                     ++qsa_count;
             if (mtp && draft_weights)
                 ++qsa_count;
@@ -605,6 +641,73 @@ struct Session::State {
         };
         const bool measure_growth = auto_slots && (capacity != o.context || allocated_prefill != o.prefill_rows);
         create_runners(auto_slots ? o.context : capacity, auto_slots ? o.prefill_rows : allocated_prefill, measure_growth);
+#ifdef SLAVE_HAS_METAL
+        const bool resident_qsa = !kv_ssd && model.architecture.graph == BlockGraph::HyperConnection &&
+                                  o.kv_format == QsaKvFormat::F16 && o.context > target->shape.index_budget &&
+                                  o.prefill_rows <= 4096 &&
+                                  std::none_of(target_host_kv.begin(), target_host_kv.end(), [](auto host) { return host; });
+        if ((resident_qsa || (kv_ssd && !measure_growth)) && devices.gpu && !target->memory.host_buffer &&
+            !mtp && !cb.place && !o.cpu_kv && !cb.host_kv && width < 8 && (!draft || drafter->architecture.dflash2())) {
+            const auto &s = target->shape;
+            bool supported = s.head_dim == 256 && s.heads == s.kv_heads * 8 && s.index_dim == 128 &&
+                             s.index_budget == 2048 && !s.ratios.empty() && s.swa.empty();
+            for (int i = 0; supported && i < s.layers; ++i)
+                if (!s.recurrent[i] && s.ratios[i + s.first_layer] != 4) supported = false;
+            if (model.architecture.graph == BlockGraph::Hybrid) {
+                if (s.head_dim != 256 || s.kv_heads % 2 || !s.swa.empty())
+                    throw std::invalid_argument(
+                        "Hybrid Metal SSD KV requires full attention with 256-wide heads and even KV head count");
+                supported = true;
+            }
+            if (supported) {
+                const int step = std::min(o.context, o.prefill_rows);
+                int chunks = 1;
+                if (step >= kDualPrefillThreshold && step <= 4096 && (!draft || step >= draft->shape.window - 1) &&
+                    (kv_ssd || step >= s.index_budget)) {
+                    size_t allowance = expert_budget.limit ? expert_budget.limit : o.available_memory.value_or(0);
+                    if (!allowance) {
+                        size_t physical = 0;
+                        ggml_backend_dev_memory(ggml_backend_get_device(devices.fast()), &allowance, &physical);
+                    }
+                    // A fixed resident context can already occupy several GB.
+                    // Size the group from the remaining allowance. The expert
+                    // planner will measure this exact graph before sizing slots.
+                    size_t workspace = allowance;
+                    if (resident_qsa) {
+                        const auto &mem = target->memory;
+                        const size_t state = mem.planned_fast_bytes ? mem.planned_fast_bytes :
+                                             ggml_backend_buffer_get_size(mem.fast_buffer.get());
+                        workspace -= std::min(workspace, state);
+                    }
+                    chunks = std::min(o.context / step, workspace >= 10'000'000'000ull ? 4
+                                                       : workspace >= 6'000'000'000ull ? 2
+                                                                                       : 1);
+                    if (step > 2048 && allowance < 14'000'000'000ull) chunks = std::min(chunks, 2);
+                }
+                target->memory.metal_batch = {step, step * chunks};
+                if (kv_ssd) kv_ssd->enable_metal(devices, width + 1);
+                // Shared hot buffers are already charged to Metal. Reserve
+                // writeback, host staging and the grouped graph's CPU metadata.
+                if (auto_slots && kv_ssd) {
+                    size_t reserve = size_t(256) << 20;
+                    // Leave the freed feature pages available to the filesystem.
+                    // Do not grow either expert pool at the expense of KV reads.
+                    if (wide_ssd && draft_weights && draft_weights->architecture.dflash2()) {
+                        const int rows = std::min(o.context, o.prefill_rows);
+                        for (int i : taps) {
+                            const auto *f = target->memory.layers.at(i).feature;
+                            reserve += size_t(feature_row_start(rows, int(f->ne[1]))) * f->nb[1];
+                        }
+                    }
+                    expert_budget.limit -= std::min(expert_budget.limit, reserve);
+                }
+            }
+        }
+        if (tree_dflash && kv_ssd && !kv_ssd->metal())
+            throw std::invalid_argument("DFlash tree requires the Metal QSA SSD graph");
+        if ((wide_ssd || o.require_metal_batch) && !target->memory.metal_batch)
+            throw std::invalid_argument("Wide prefill requires the Metal FP16 QSA graph with DFlash2 or no draft");
+#endif
 #if defined(SLAVE_HAS_METAL) || defined(SLAVE_HAS_CUDA)
         if (auto_slots || (plan_codebooks && mixed && model.dimensions.used)) {
             const size_t available = o.available_memory.value_or(expert_budget.initial_free);
@@ -614,9 +717,15 @@ struct Session::State {
             std::map<std::pair<Pass, int>, size_t> draft_sizes;
             make_split([&](Experts &ex) { return measure_expert_graphs(&ex, draft_sizes); });
             if (measure_growth) {
+#ifdef SLAVE_HAS_METAL
+                const auto batch = target->memory.metal_batch;
+#endif
                 draft.reset();
                 target.reset();
                 create_runners(capacity, allocated_prefill);
+#ifdef SLAVE_HAS_METAL
+                target->memory.metal_batch = batch;
+#endif
             } else {
                 target->set_experts(split.get());
             }
@@ -770,6 +879,15 @@ struct Session::State {
             return add_bytes(target_bytes, seed_bytes);
         };
         bytes.prefill = prefill_graph(rows);
+#ifdef SLAVE_HAS_METAL
+        const auto &batch = target->memory.metal_batch;
+        if (batch.group_rows > rows) {
+            size_t grouped = target->measure_graph(Pass::Prefill, batch.group_rows, ex);
+            if (draft && !serial_prefill_rows(ex != nullptr, modes.q4_graph, false))
+                grouped = add_bytes(grouped, draft_bytes(Pass::Inject, rows));
+            bytes.prefill = std::max(bytes.prefill, grouped);
+        }
+#endif
         // Runner caches one plan per pass and physical row count within a KV window.
         const int verify_rows = std::min(width + 1, o.context);
         size_t cached_seed = 0;
@@ -867,12 +985,18 @@ struct Session::State {
             ggml_backend_synchronize(devices.fast());
             split->shrink_for_prefill();
         }
+#ifdef SLAVE_HAS_METAL
+        const auto batch = target->memory.metal_batch;
+#endif
         if (history.empty()) {
             draft.reset();
             target.reset();
         }
         auto replacement = std::make_unique<Runner>(devices, model, model, cap, width, false, cb,
                     std::span<const int>{}, nullptr, split.get(), mtp, next_rows, true, nullptr, false, false, o.kv_format, false, target_host_kv);
+#ifdef SLAVE_HAS_METAL
+        replacement->memory.metal_batch = batch;
+#endif
         std::unique_ptr<Runner> proposal;
         if (has_draft)
             proposal = std::make_unique<Runner>(devices, model, model, cap, 0, false, cb,
@@ -921,6 +1045,10 @@ struct Session::State {
         history.clear();
         sampler.reset();
         tree_lookup.reset();
+        // Both online estimators influence which DFlash nodes are verified.
+        // Start a new conversation with the same priors as a new session.
+        tree_acceptance = {};
+        tree_lookup_acceptance = {};
         position = 0;
         rollback = 0;
         deferred_rows = 0;
@@ -1104,16 +1232,60 @@ slave_result Session::State::append(const std::string &text, int limit, std::str
         dual_guard.dev = devices.fast();
     }
 #endif
+    bool dense_start = bool(kv_ssd);
+#ifdef SLAVE_HAS_METAL
+    const auto &batch = target->memory.metal_batch;
+    dense_start |= bool(batch);
+#endif
+    auto chunk_rows = [&](int pos) {
+        // Keep the original dense 2048-token prefix and draft seed
+        // boundaries. Larger batches start after the first group.
+        return pos == 0 && dense_start ? std::min(o.prefill_rows, 2048) : o.prefill_rows;
+    };
+#ifdef SLAVE_HAS_METAL
+    // Fetch less PLE data before the first GPU submission. A full-width
+    // group is more efficient afterwards, but an extra group would have
+    // to stage all the cold experts again. Shorten the prefix only when
+    // the remaining rows still fit in the same number of later groups.
+    const bool short_prefix = position == 0 && batch &&
+        target->shape.ple_layer >= 0 && target->shape.index_budget == 2048 &&
+        o.prefill_rows == 4096 && batch.group_rows == 4 * o.prefill_rows &&
+        prompt > batch.group_rows && prompt % batch.group_rows != 0 &&
+        prompt % batch.group_rows <= o.prefill_rows;
+#endif
+    auto group_size = [&](int pos) {
+        const int remaining = prompt - pos;
+        const int step = chunk_rows(pos);
+#ifdef SLAVE_HAS_METAL
+        if (batch && remaining > step) {
+            // The first group always has at most four 2048-row chunks.
+            // Later groups can amortize one SSD/expert load across 4 x 4096.
+            const int chunks = pos == 0 && short_prefix ? 2 : 4;
+            const int size = std::min({remaining, batch.group_rows, chunks * step});
+            const int tail = size % step;
+            // A short tail must seed the draft from the previous block too.
+            // Keep it separate so all grouped blocks use staged experts.
+            const int min_tail = std::max(kDualPrefillThreshold, draft ? draft->shape.window - 1 : 0);
+            return tail && tail < min_tail ? size - tail : size;
+        }
+#endif
+        return std::min(step, remaining);
+    };
     if (position < prompt) {
-        const int first_len = std::min(o.prefill_rows, prompt - position);
-        target->advise_ple(position, std::span<const int>(history).subspan(position, first_len));
+        const int first_len = group_size(position);
+        target->prefetch_inputs(position, std::span<const int>(history).subspan(position, first_len));
     }
     auto seed_chunk = [&](int pos, std::span<const int> chunk, bool discard_stage) {
         constexpr int slice_rows = 256;
         if (drafter && drafter->architecture.dflash2()) {
             const int off = std::clamp(prompt - (draft->shape.window - 1) - pos, 0, int(chunk.size()));
-            if (off < int(chunk.size()))
-                draft->run(Pass::Inject, pos + off, 0, chunk.subspan(off), nullptr, nullptr, off);
+            if (off < int(chunk.size())) {
+                const auto *feature = target->memory.layers.at(draft->shape.taps.at(0)).feature;
+                if (!feature) throw std::runtime_error("DFlash2 prompt features missing");
+                const int first = feature_row_start(int(chunk.size()), int(feature->ne[1]));
+                if (off < first) throw std::runtime_error("DFlash2 prompt features outside captured window");
+                draft->run(Pass::Inject, pos + off, 0, chunk.subspan(off), nullptr, nullptr, off - first);
+            }
         } else if (mtp && int(chunk.size()) > slice_rows) {
             for (int off = 0; off < int(chunk.size());) {
                 const int rem = int(chunk.size()) - off;
@@ -1132,19 +1304,24 @@ slave_result Session::State::append(const std::string &text, int limit, std::str
         }
     };
     while (position < prompt) {
-        const int chunk_len = std::min(o.prefill_rows, prompt - position);
+        const int chunk_len = group_size(position);
+        const int step = chunk_rows(position);
         auto chunk = std::span<const int>(history).subspan(position, chunk_len);
 #if defined(SLAVE_HAS_CUDA) || defined(SLAVE_HAS_METAL)
         if (dual_guard.ex) {
             const int rem_after = prompt - (position + chunk_len);
             const bool seed_decode_cache =
                 chunk_len >= kDualPrefillThreshold && rem_after < kDualPrefillThreshold;
-            dual_guard.ex->begin_prefill_chunk(chunk_len, seed_decode_cache);
+            if (chunk_len > step)
+                dual_guard.ex->begin_prefill_group(step, (chunk_len - 1) / step + 1,
+                                                   seed_decode_cache);
+            else
+                dual_guard.ex->begin_prefill_chunk(chunk_len, seed_decode_cache);
         }
 #endif
         const int next_pos = position + chunk_len;
         if (next_pos < prompt) {
-            const int next_len = std::min(o.prefill_rows, prompt - next_pos);
+            const int next_len = group_size(next_pos);
             target->queue_ple_prefetch(next_pos, std::span<const int>(history).subspan(next_pos, next_len));
         }
         const bool last_chunk = position + int(chunk.size()) == prompt;
@@ -1162,7 +1339,10 @@ slave_result Session::State::append(const std::string &text, int limit, std::str
         // The target conditioning states live in Memory. Once the target's
         // first-token result has returned, its activation arena can be reused.
         if (discard_stage) target->release_prefill_plans();
-        if (draft) seed_chunk(position, chunk, discard_stage);
+        if (draft) {
+            const int last_len = chunk_len > step ? (chunk_len - 1) % step + 1 : chunk_len;
+            seed_chunk(next_pos - last_len, chunk.last(last_len), discard_stage);
+        }
         report_memory("prefill");
         position += int(chunk.size());
         rollback = 0;
@@ -1242,6 +1422,10 @@ slave_result Session::State::append(const std::string &text, int limit, std::str
                     extra_state_bytes = (cur_state * size_t(next_cap - target->memory.capacity)) /
                                         size_t(std::max(1, target->memory.capacity));
                 }
+            }
+            if (kv_ssd && kv_ssd->metal() && expert_budget.limit) {
+                const size_t io_headroom = std::min(kv_ssd->decode_io_headroom(), expert_budget.limit / 10);
+                extra_state_bytes = native::add_bytes(extra_state_bytes, io_headroom);
             }
             if (split->expand_for_decode(extra_state_bytes)) {
                 target->release_plans();
@@ -1374,6 +1558,9 @@ slave_result Session::State::append(const std::string &text, int limit, std::str
             }
 
             target->commit_tree(position, path, tree_commit_draft());
+#ifdef SLAVE_HAS_METAL
+            if (kv_ssd) kv_ssd->commit_verified(position, int(path.size()), path);
+#endif
 
             const auto done = Clock::now();
             const double ms = std::chrono::duration<double, std::milli>(done - round_start).count();
@@ -1548,6 +1735,10 @@ slave_result Session::State::append(const std::string &text, int limit, std::str
         // Only the emitted, materialized prefix survives. A bonus token stays
         // pending until the next verify or the next user turn's prefill.
         rollback = physical - keep;
+#ifdef SLAVE_HAS_METAL
+        if (kv_ssd && kv_ssd->metal() && model.architecture.graph == BlockGraph::HyperConnection)
+            kv_ssd->commit_verified(position, keep);
+#endif
         const double round_us = std::chrono::duration<double, std::micro>(verify_end - round_start).count();
         autotune.finish_round(rounds - 1, physical, keep, round_us);
         if (dflash_suffix) suffix_policy.observe(reuse, keep, round_us, rounds - 1);
@@ -1559,6 +1750,11 @@ slave_result Session::State::append(const std::string &text, int limit, std::str
         rollbacks += live > keep;
         active = emit(picks.at(keep - 1));
     }
+#ifdef SLAVE_HAS_METAL
+    // Complete the final partial pages and surface asynchronous write errors
+    // while the caller can still handle a failed request.
+    if (kv_ssd && kv_ssd->metal()) kv_ssd->drain();
+#endif
     auto end = Clock::now();
     autotune.end_request();
     if (split) {

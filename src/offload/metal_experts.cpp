@@ -5,6 +5,7 @@
 #include "backend/cpu/packed_q8_k.hpp"
 #include "backend/metal/dispatch.h"
 #include "backend/metal/expert_jobs.h"
+#include "backend/metal/expert_miss_grid.hpp"
 #include "backend/metal/operators.hpp"
 #include "ggml-cpu.h"
 #include <algorithm>
@@ -753,7 +754,7 @@ class MetalExperts final : public Experts {
     int workspace_rows = 0;
     int base_cap = 0;
     bool manual_slots = false, seed_decode_chunk = false;
-    bool plane_layout = false;
+    bool plane_layout = false, host_miss_grid = false;
     size_t prefill_graph_bytes = size_t{640} << 20;
     size_t decode_graph_bytes = size_t{640} << 20;
     size_t startup_proven_limit = 0;
@@ -837,6 +838,7 @@ class MetalExperts final : public Experts {
     bool dual_allocated = false;
     bool dual_chunk_active = false;
     uint64_t dual_chunk_gen = 0;
+    int last_stage_ord = -1, stage_repeat = 0, group_chunks = 1;
     std::thread stage_thread;
     mutable std::mutex stage_mtx;
     std::condition_variable stage_cv;
@@ -847,6 +849,61 @@ class MetalExperts final : public Experts {
     int bank_ready_ord[kStagingBanks]{-1, -1};
     uint64_t bank_ready_gen[kStagingBanks]{0, 0};
     std::exception_ptr stage_failure;
+
+    // In grouped SSD prefill the final chunk still reads both banks of
+    // weights (resident and staged). Record the suffix here and promote
+    // only when the *next* layer allows reuse of this staging bank.
+    static constexpr int kSeedExperts = 256, kSeedRows = 256;
+    struct PendingSeed {
+        Layer *layer = nullptr;
+        std::array<uint32_t, kSeedExperts> hits{};
+    };
+    PendingSeed pending_seed[kStagingBanks];
+
+    void finish_seed(int bank) {
+        auto &pending = pending_seed[bank];
+        if (!pending.layer) return;
+        auto &l = *pending.layer;
+        const auto &hits = pending.hits;
+        int hot[kSeedExperts], cold[kSeedExperts], nh = 0, nc = 0;
+        for (int e = 0; e < kSeedExperts; ++e) {
+            if (l.lookup[e] >= 0) hot[nh++] = e;
+            else if (hits[e] && l.cold_rank[e] >= 0) cold[nc++] = e;
+        }
+        auto higher = [&](int a, int b) {
+            return hits[a] != hits[b] ? hits[a] > hits[b] : a < b;
+        };
+        std::sort(hot, hot + nh, [&](int a, int b) { return higher(b, a); });
+        std::sort(cold, cold + nc, higher);
+        int count = 0;
+        while (count < std::min(nc, nh) && hits[cold[count]] > hits[hot[count]]) ++count;
+        if (count) {
+            // The pool is shared across layers. Replace only this layer's
+            // own slots. Leave the lookup unchanged until all three matrices
+            // of every selected expert are ready.
+            struct Batch {
+                Layer &layer;
+                const int *hot, *cold;
+                Tensor *dst[3], *src[3];
+            } batch{l, hot, cold, {l.gate.resident, l.up.resident, l.down.resident},
+                    {l.staging_gate, l.staging_up, l.staging_down}};
+            pool.run(size_t(count) * 3, [](void *raw, size_t task) {
+                const auto &b = *static_cast<Batch *>(raw);
+                const int dest = b.layer.lookup[b.hot[task / 3]];
+                const int source = b.layer.cold_rank[b.cold[task / 3]];
+                auto *dst = b.dst[task % 3], *src = b.src[task % 3];
+                std::memcpy(static_cast<char *>(dst->data) + dst->nb[2] * dest,
+                            static_cast<const char *>(src->data) + src->nb[2] * source, dst->nb[2]);
+            }, &batch);
+            for (int i = 0; i < count; ++i) {
+                const int slot = l.lookup[hot[i]];
+                l.lookup[hot[i]] = -1;
+                l.lookup[cold[i]] = slot;
+                l.pool_ref->owners[slot] = {int16_t(l.index), int16_t(cold[i])};
+            }
+        }
+        pending.layer = nullptr;
+    }
 
     struct ColdSpanLoadCtx {
         MetalExperts &self;
@@ -880,6 +937,10 @@ class MetalExperts final : public Experts {
     void wait_stage_idle() {
         std::unique_lock lk(stage_mtx);
         stage_done_cv.wait(lk, [this] { return stage_queue.empty() && !stage_busy; });
+        lk.unlock();
+        // The last banks have no subsequent load. The completed graph has
+        // released them by now. Drain before freeing storage or a short tail.
+        for (int b = 0; b < kStagingBanks; ++b) finish_seed(b);
     }
     void stage_loop() {
         pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
@@ -895,6 +956,7 @@ class MetalExperts final : public Experts {
 
             try {
                 Layer &l = *layers[dual_dyn_layers[req.dyn_ord]];
+                finish_seed(req.dyn_ord % kStagingBanks);
                 if (!l.cold_spans.empty()) {
                     ColdSpanLoadCtx cctx{*this, l};
                     pool.run(l.cold_spans.size() * 3, load_cold_span_task, &cctx);
@@ -1451,7 +1513,11 @@ class MetalExperts final : public Experts {
                     }
                 }
             }
-            flush_dedup_jobs(dj.routed_out + 3 * expert_job_storage_rows(rows) * 8, max_deferred_misses, num_miss, miss_slots, miss_masks);
+            int *out = dj.routed_out + 3 * expert_job_storage_rows(rows) * 8;
+            if (dj.flags & MetalMissGrid::flag)
+                MetalMissGrid::pack(out, rows, hidden, inner, num_miss, miss_slots, miss_masks);
+            else
+                flush_dedup_jobs(out, max_deferred_misses, num_miss, miss_slots, miss_masks);
             gpu_jobs += size_t(live) * top;
             if (dstats.count > 0)
                 apply_deferred_stats(l, dstats);
@@ -1499,7 +1565,14 @@ class MetalExperts final : public Experts {
         const bool gpu_cold = (dj.flags & 32) != 0 && l.dyn_ord >= 0 && l.staging_gate != nullptr;
         if (gpu_cold) {
             const int next_ord = l.dyn_ord + kStagingBanks - 1;
-            if (l.dyn_ord >= 1 && next_ord < int(dual_dyn_layers.size()))
+            bool first = true, last = true;
+            if (group_chunks > 1) {
+                first = l.dyn_ord != last_stage_ord;
+                last_stage_ord = l.dyn_ord;
+                stage_repeat = first ? 1 : stage_repeat + 1;
+                last = stage_repeat == group_chunks;
+            }
+            if (first && l.dyn_ord >= 1 && next_ord < int(dual_dyn_layers.size()))
                 enqueue_stage_load(next_ord, dual_chunk_gen);
 
             const int bank = l.dyn_ord % kStagingBanks;
@@ -1513,7 +1586,11 @@ class MetalExperts final : public Experts {
                     std::rethrow_exception(stage_failure);
             };
 
-            if (seed_decode_chunk && l.dynamic_cache && l.pool_ref && l.slots_count > 0 && rows >= kDualMinChunkRows) {
+            const bool seed = seed_decode_chunk && last && l.dynamic_cache && l.pool_ref &&
+                              l.slots_count > 0 && rows >= kDualMinChunkRows;
+            const bool recent_seed = seed && group_chunks > 1 && total == kSeedExperts &&
+                                     top == 8 && cpu_cap == 0 && live >= kSeedRows;
+            if (seed && !recent_seed) {
                 bool used_in_chunk[1024]{};
                 for (int r = 0; r < active_map_rows; ++r) {
                     for (int k = 0; k < top; ++k) {
@@ -1671,8 +1748,21 @@ class MetalExperts final : public Experts {
             cpu_flag[0] = 0;
             gpu_jobs += size_t(live) * top;
 
-            sm_storage_signal_ready(storage.get(), dj.seq);
-            wait_bank_ready();
+            if (recent_seed) {
+                // The worker has finished the previous seed for this bank.
+                // All live IDs were checked above. Consume the work buffer
+                // before releasing it back to the GPU.
+                wait_bank_ready();
+                auto &pending = pending_seed[bank];
+                if (pending.layer) throw std::runtime_error("Metal expert seed bank still in use");
+                pending.hits.fill(0);
+                for (int j = (live - kSeedRows) * top; j < live * top; ++j) ++pending.hits[ids[j]];
+                pending.layer = &l;
+                sm_storage_signal_ready(storage.get(), dj.seq);
+            } else {
+                sm_storage_signal_ready(storage.get(), dj.seq);
+                wait_bank_ready();
+            }
             sm_storage_signal_done(storage.get(), dj.seq);
             return;
         }
@@ -1838,6 +1928,12 @@ class MetalExperts final : public Experts {
                     handle_job(dj);
                 } catch (...) {
                     if (!failure) failure = std::current_exception();
+                    if (dj.flags & MetalMissGrid::flag) {
+                        // The submitted command still has to drain. No
+                        // indirect dispatch may use an uninitialized grid.
+                        auto *out = dj.routed_out + 3 * expert_job_storage_rows(dj.rows) * 8;
+                        MetalMissGrid::pack(out, dj.rows, hidden, inner, 0, nullptr, nullptr);
+                    }
                     wait_async_ple();
                     sm_storage_disarm_ple(storage.get());
                     sm_storage_signal_ready(storage.get(), dj.seq);
@@ -1899,7 +1995,7 @@ class MetalExperts final : public Experts {
 
     MetalExperts(const Weights &m, ggml_backend_t gpu, int slots, int threads, int max_rows,
                  bool movable, int prefetch, int cpu_max, bool staging, const MeasureExpertGraphs &measure,
-                 const ExpertBudget &budget)
+                 const ExpertBudget &budget, bool build_miss_grid)
         : hidden(m.dimensions.hidden),
           inner(int(m.get(m.layer_name(0, m.architecture.routed->gate))->ne[1])),
           top(m.dimensions.used), total(m.dimensions.experts), cap(slots),
@@ -1908,6 +2004,7 @@ class MetalExperts final : public Experts {
           pool(std::max(12, threads), threads >= 4 ? 65536 : 0) {
         const int n_layers = m.dimensions.target_blocks();
         manual_slots = slots >= 0;
+        host_miss_grid = build_miss_grid;
         saved_budget = budget;
         if (cap < -1 || cap > total)
             throw std::invalid_argument("Invalid Metal resident expert configuration");
@@ -2282,8 +2379,16 @@ class MetalExperts final : public Experts {
     }
 
     void begin_prefill_chunk(int chunk_rows, bool seed_decode_cache) override {
+        const bool after_seed = seed_decode_chunk && group_chunks > 1;
+        last_stage_ord = -1;
+        group_chunks = 1;
         seed_decode_chunk = seed_decode_cache;
         wait_stage_idle();
+        if (after_seed) {
+            // A final tail shorter than the staging threshold can use the
+            // direct GPU lookup before end_prefill() publishes it.
+            for (auto &l : layers) if (l->dynamic_cache) l->sync_gpu_lookup();
+        }
         {
             std::lock_guard slk(stage_mtx);
             stage_failure = {};
@@ -2300,6 +2405,23 @@ class MetalExperts final : public Experts {
             enqueue_stage_load(b, dual_chunk_gen);
     }
 
+    void begin_prefill_group(int rows, int chunks, bool seed) override {
+        begin_prefill_chunk(rows, seed);
+        group_chunks = chunks;
+    }
+    bool can_skip_prefix_routes(int i) const override {
+        // No other layer will reuse this bank during the group. Keep all
+        // routes when the last chunk is responsible for Decode seeding.
+        return !seed_decode_chunk && group_chunks > 1 && stable_group_slots(i) &&
+               layers.at(i)->dyn_ord + 1 == int(dual_dyn_layers.size());
+    }
+    bool stable_group_slots(int i) const override {
+        // For this layout the last chunk records a pending seed instead of
+        // swapping the weights out from under the earlier chunks.
+        const auto &l = *layers.at(i);
+        return plane_layout && total == kSeedExperts && top == 8 && !cpu_cap &&
+               dual_chunk_active && l.dynamic_cache && l.dyn_ord >= 0 && l.staging_gate;
+    }
     void end_prefill() override {
         seed_decode_chunk = false;
         wait_stage_idle();
@@ -2963,8 +3085,12 @@ class MetalExperts final : public Experts {
         const bool pack_dedup = gpu_stage1 && dedup_gpu;
         const bool gpu_cold = dual_chunk_active && rows >= kDualMinChunkRows &&
                               l.dyn_ord >= 0 && l.staging_gate != nullptr;
+        // Sizing plans have resident descriptors but no source weights.
+        const bool host_grid = host_miss_grid && two_stage && plane_layout &&
+                               l.gate.resident && l.down.resident &&
+                               l.gate.resident->ne[1] == inner && l.down.resident->ne[1] == hidden;
         const int flags = (direct ? 1 : 0) | (two_stage ? 4 : 0) | (gpu_stage1 ? 8 : 0) |
-                          (pack_dedup ? 16 : 0) | (gpu_cold ? 32 : 0);
+                          (pack_dedup ? 16 : 0) | (gpu_cold ? 32 : 0) | (host_grid ? MetalMissGrid::flag : 0);
         if (prediction && !(prediction->type == GGML_TYPE_F32 && prediction->nb[0] == sizeof(float) &&
                             prediction->nb[1] % sizeof(float) == 0) &&
             !ggml_is_contiguous(prediction)) {
@@ -2972,7 +3098,8 @@ class MetalExperts final : public Experts {
         }
         Tensor *inputs[]{x, ids, weights, prediction};
         const int nargs = prediction ? 4 : 3;
-        const int out_rows = two_stage ? (5 * expert_job_storage_rows(rows)) : (dedup_gpu ? (3 * rows) : (gpu_cold ? (2 * rows) : rows));
+        const int out_rows = host_grid ? 3 * expert_job_storage_rows(rows) + (MetalMissGrid::words(rows) + 7) / 8 :
+            two_stage ? 5 * expert_job_storage_rows(rows) : (dedup_gpu ? (3 * rows) : (gpu_cold ? (2 * rows) : rows));
         return dispatch(c, l, SM_EXPERT_BEGIN, GGML_TYPE_I32, top, out_rows,
                         inputs, nargs, hidden, top, flags);
     }
@@ -3007,7 +3134,10 @@ class MetalExperts final : public Experts {
         if (dedup_rows(rows) && (routed->op_params[9] & 4)) {
             const int jobs = rows * top;
             auto *hit_jobs_2d = ggml_view_2d(c, routed, 2, jobs, 2 * sizeof(int), jobs * sizeof(int));
-            auto *miss_jobs_2d = ggml_view_2d(c, routed, 2, jobs, 2 * sizeof(int), 3 * expert_job_storage_rows(rows) * top * sizeof(int));
+            const auto offset = 3 * expert_job_storage_rows(rows) * top * sizeof(int);
+            auto *miss_jobs_2d = (routed->op_params[9] & MetalMissGrid::flag)
+                ? ggml_view_2d(c, routed, 4, jobs + MetalMissGrid::grids, 4 * sizeof(int), offset)
+                : ggml_view_2d(c, routed, 2, jobs, 2 * sizeof(int), offset);
             auto *mid1 = metal_gate_up(c, l.gate.resident, l.up.resident, x, slots_2d, nullptr, hit_jobs_2d);
             if (!mid1) return nullptr;
             ggml_backend_sched_set_tensor_backend(sched, mid1, gpu);
@@ -3022,7 +3152,11 @@ class MetalExperts final : public Experts {
                 if (shared_down) done_inputs[n_done++] = shared_down;
                 if (shared_gate) done_inputs[n_done++] = shared_gate;
             }
-            auto *done_wait = dispatch(c, l, SM_EXPERT_DONE, GGML_TYPE_I32, 1, 1, done_inputs, n_done, hidden, top);
+            // A GPU-published SSD route and its completion share one sequence.
+            // The keepalive may start once the host can see that route.
+            const bool ordered = gpu_stage1 && (routed->op_params[9] & MetalMissGrid::flag);
+            auto *done_wait = dispatch(c, l, SM_EXPERT_DONE, GGML_TYPE_I32, 1, 1, done_inputs, n_done,
+                                       hidden, top, int(ordered));
             ggml_backend_sched_set_tensor_backend(sched, done_wait, gpu);
             ggml_build_forward_expand(graph, done_wait);
 
@@ -3341,8 +3475,9 @@ class MetalExperts final : public Experts {
 
 std::unique_ptr<Experts> make_metal_experts(const Weights &m, ggml_backend_t gpu, int cap, int threads,
                                             int rows, bool movable, int prefetch, int cpu_cap,
-                                            bool staging, const MeasureExpertGraphs &measure, const ExpertBudget &budget) {
-    return std::make_unique<MetalExperts>(m, gpu, cap, threads, rows, movable, prefetch, cpu_cap, staging, measure, budget);
+                                            bool staging, const MeasureExpertGraphs &measure, const ExpertBudget &budget,
+                                            bool build_miss_grid) {
+    return std::make_unique<MetalExperts>(m, gpu, cap, threads, rows, movable, prefetch, cpu_cap, staging, measure, budget, build_miss_grid);
 }
 
 } // namespace slave::native

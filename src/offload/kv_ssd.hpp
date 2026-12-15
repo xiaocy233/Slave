@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <string>
 
 namespace slave::native {
@@ -32,6 +33,21 @@ class QsaSsdStore {
     void init_layer(int global_layer, int head_dim, int kv_heads, int index_budget);
     void drain();
     void clear();
+#ifdef SLAVE_HAS_METAL
+    struct MetalLayer {
+        int ordinal, direct_rows;
+        Tensor *hot, *selected, *mapped, *rows;
+    };
+    void enable_metal(Devices &, int verify_rows);
+    bool metal() const { return bool(metal_); }
+    size_t decode_io_headroom() const;
+    void *events() const;
+    const MetalLayer &metal_layer(int layer) const;
+    void start_metal(int pos, int rows, Tensor *bank0, Tensor *bank1, int selection_width,
+                     bool verify = false, bool grouped = false);
+    void finish_metal(bool cancel);
+    void commit_verified(int pos, int count, std::span<const int> path = {});
+#endif
 
     // Activate / quiesce persistent CPU mailbox worker around non-prefill graph runs.
     void prepare_mailbox();
@@ -72,6 +88,10 @@ class QsaSsdStore {
 
   private:
     std::unique_ptr<Impl> impl_;
+#ifdef SLAVE_HAS_METAL
+    struct Metal;
+    std::unique_ptr<Metal> metal_;
+#endif
 };
 
 std::shared_ptr<QsaSsdStore> make_qsa_ssd_store(Devices &devices, const std::string &dir, int max_cells,

@@ -20,6 +20,21 @@ kernel void sm_dflash_gather_kv(device half *out [[buffer(0)]], device const hal
     out[row*h+col]=row<old ? past[((start+row)%a[2])*h+col]
         : row<old+a[3] ? half(cur[(row-old)*h+col]) : half(0);
 }
+#ifdef SM_SSD_DRAFT
+// The encoder checks alignment and a 2048-row ring. The old and
+// tentative rows occupy the same positions as in sm_dflash_gather_kv.
+kernel void sm_df_gather4(device half4 *out [[buffer(0)]], device const half4 *past [[buffer(1)]],
+    device const float4 *cur [[buffer(2)]], device const int *pos [[buffer(3)]],
+    constant uint *a [[buffer(4)]], uint2 p [[thread_position_in_grid]]) {
+    const uint width = a[0] / 4, old = min(uint(pos[0]), a[4] - 1), start = uint(pos[0]) - old;
+    if (p.x >= width || p.y >= a[1]) return;
+    const uint row = (start + p.y) & (a[2] - 1);
+    half4 v = 0;
+    if (p.y < old) v = past[row * width + p.x];
+    else if (p.y - old < a[3]) v = half4(cur[(p.y - old) * width + p.x]);
+    out[p.y * width + p.x] = v;
+}
+#endif
 kernel void sm_dflash_mask(device half *out [[buffer(0)]], device const int *pos [[buffer(1)]],
     constant uint *a [[buffer(2)]], uint2 p [[thread_position_in_grid]]) {
     if(p.x>=a[0] || p.y>=a[1]) return;
@@ -32,9 +47,24 @@ kernel void sm_dflash_mask(device half *out [[buffer(0)]], device const int *pos
 inline bool sm_df_better(float v, int id, float w, int other) { return v>w || (v==w && id<other); }
 inline void sm_df_insert(thread float *v, thread int *ids, float score, int id) {
     if(!isfinite(score) || !sm_df_better(score,id,v[15],ids[15])) return;
+#ifdef SM_SSD_DRAFT
+    // Same stable insertion as the tree selector. Avoid indexing a
+    // private array with a different loop bound in every lane.
+#pragma clang loop unroll(full)
+    for (uint j = 15; j > 0; --j) {
+        bool here = sm_df_better(score, id, v[j], ids[j]);
+        bool above = sm_df_better(score, id, v[j-1], ids[j-1]);
+        v[j] = here ? (above ? v[j-1] : score) : v[j];
+        ids[j] = here ? (above ? ids[j-1] : id) : ids[j];
+    }
+    bool top = sm_df_better(score, id, v[0], ids[0]);
+    v[0] = top ? score : v[0];
+    ids[0] = top ? id : ids[0];
+#else
     int k=15;
     while(k>0 && sm_df_better(score,id,v[k-1],ids[k-1])) { v[k]=v[k-1]; ids[k]=ids[k-1]; --k; }
     v[k]=score; ids[k]=id;
+#endif
 }
 kernel void sm_dflash_candidates(device float *out [[buffer(0)]], device const float *logits [[buffer(1)]],
     constant uint *a [[buffer(2)]], uint2 job [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
@@ -54,12 +84,27 @@ inline float sm_df_bf16(ushort x) { return as_type<float>(uint(x)<<16); }
 kernel void sm_dflash_select(device int *out [[buffer(0)]], device const float *parts [[buffer(1)]],
     device const float *hidden [[buffer(2)]], device const ushort *pred [[buffer(3)]],
     device const ushort *succ [[buffer(4)]], device const int *anchor [[buffer(5)]],
+#ifdef SM_SSD_DRAFT
+    constant uint *a [[buffer(6)]], uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+    // The per-position top lists are independent. Only edge scoring
+    // depends on the previously chosen token.
+    threadgroup float values[7][16], scores[16];
+    threadgroup int tokens[7][16], previous;
+    if (!sg && !lane) previous = anchor[0];
+    float cap = as_type<float>(a[3]);
+    if (sg < a[0]) {
+        uint row = sg;
+        threadgroup float *unary = values[row];
+        threadgroup int *choices = tokens[row];
+#else
     constant uint *a [[buffer(6)]], uint lane [[thread_index_in_simdgroup]]) {
     threadgroup float unary[16], scores[16]; threadgroup int choices[16], previous;
+    constexpr uint sg = 0;
     if(lane==0) previous=anchor[0];
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float cap=as_type<float>(a[3]);
     for(uint row=0;row<a[0];++row) {
+#endif
         float v[16]; int ids[16];
         for(uint k=0;k<16;++k) {v[k]=-INFINITY;ids[k]=0x7fffffff;}
         for(uint j=lane;j<a[2]*16;j+=32) {
@@ -72,8 +117,20 @@ kernel void sm_dflash_select(device int *out [[buffer(0)]], device const float *
             if(lane==0) {unary[k]=best;choices[k]=id;}
             if(ids[0]==id) {for(uint j=0;j<15;++j) {v[j]=v[j+1];ids[j]=ids[j+1];} v[15]=-INFINITY;ids[15]=0x7fffffff;}
         }
+#ifdef SM_SSD_DRAFT
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint row = 0; row < a[0]; ++row) {
+        threadgroup float *unary = values[row];
+        threadgroup int *choices = tokens[row];
+        // One SIMD group per edge. The eight terms per lane, SIMD sum
+        // and ordered confidence calculation are unchanged.
+        {
+            uint k = sg;
+#else
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for(uint k=0;k<16;++k) {
+#endif
             float edge=0;
             bool valid=previous>=0 && previous<int(a[1]) && choices[k]>=0 && choices[k]<int(a[1]);
             if(valid) for(uint d=lane;d<256;d+=32) edge+=sm_df_bf16(pred[previous*256+d])*hidden[row*256+d]*sm_df_bf16(succ[choices[k]*256+d]);
@@ -81,7 +138,7 @@ kernel void sm_dflash_select(device int *out [[buffer(0)]], device const float *
             if(lane==0) scores[k]=isfinite(score) ? (cap>0 ? cap*tanh(score/cap) : score) : -INFINITY;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if(lane==0) {
+        if(!sg && lane==0) {
             uint best=0;
             for(uint k=1;k<16;++k) if(sm_df_better(scores[k],choices[k],scores[best],choices[best])) best=k;
             float sum=0;for(uint k=0;k<16;++k) sum+=exp(scores[k]-scores[best]);

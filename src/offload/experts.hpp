@@ -53,6 +53,12 @@ class Experts {
     virtual void reserve_rows(int, bool = false) {}
     virtual void begin_prefill(int) {}
     virtual void begin_prefill_chunk(int, bool) {}
+    virtual void begin_prefill_group(int rows, int, bool seed) { begin_prefill_chunk(rows, seed); }
+    // True only when the same resident and staged slots stay valid until
+    // all four chunks in a layer have finished reading the expert weights.
+    virtual bool stable_group_slots(int) const { return false; }
+    // Only a non-seeding group may omit unused final-layer routes.
+    virtual bool can_skip_prefix_routes(int) const { return false; }
     virtual void end_prefill() {}
     virtual bool shrink_for_prefill() { return false; }
     virtual bool expand_for_decode(size_t /*extra_state_bytes*/ = 0) { return false; }
@@ -94,7 +100,7 @@ size_t metal_host_reclaimable_bytes(size_t page);
 inline constexpr int metal_min_staged_rows = 64;
 std::unique_ptr<Experts> make_metal_experts(const Weights &, ggml_backend_t, int capacity, int threads, int rows,
                                             bool movable, int prefetch, int cpu_cap, bool staging,
-                                            const MeasureExpertGraphs &, const ExpertBudget &);
+                                            const MeasureExpertGraphs &, const ExpertBudget &, bool build_miss_grid = false);
 #endif
 #ifdef SLAVE_HAS_CUDA
 ExpertBudget cuda_expert_budget(std::optional<size_t> requested);

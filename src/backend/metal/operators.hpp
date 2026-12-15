@@ -31,11 +31,19 @@ ggml_tensor *metal_qsa_update_index_keys(ggml_context *, ggml_tensor *k_raw, ggm
                                          ggml_tensor *pooled, ggml_tensor *k_norm, ggml_tensor *positions,
                                          int ratio, int rot_dims, float eps, float rope_base);
 ggml_tensor *metal_qsa_relu_sum(ggml_context *, ggml_tensor *scores, int groups, int heads, int rows);
+ggml_tensor *metal_ssd_qsa_scores(ggml_context *, ggml_tensor *pool, ggml_tensor *queries,
+                                  ggml_tensor *positions, ggml_tensor *dependency = nullptr);
+ggml_tensor *metal_ssd_qsa_tiled(ggml_context *, ggml_tensor *pool, ggml_tensor *queries,
+                                 ggml_tensor *positions, ggml_tensor *dependency, ggml_tensor *&scratch);
 ggml_tensor *metal_qsa_select_cells(ggml_context *, ggml_tensor *scores, ggml_tensor *positions,
-                                    int n_sel, int pool, int top, ggml_tensor *dependency = nullptr);
+                                    int n_sel, int pool, int top, ggml_tensor *dependency = nullptr,
+                                    bool ssd_index = false);
+ggml_tensor *metal_ssd_publish_selection(ggml_context *, ggml_tensor *selection, ggml_tensor *table);
+ggml_tensor *metal_kv_event(ggml_context *, void *, int, bool, ggml_tensor *, ggml_tensor *, ggml_tensor *);
 ggml_tensor *metal_qsa_sparse_attn(ggml_context *, ggml_tensor *q, ggml_tensor *k_cache, ggml_tensor *v_cache,
-                                   ggml_tensor *sel_ids, float scale, ggml_tensor *&scratch,ggml_tensor *kv_scales=nullptr,ggml_tensor *cache_dependency=nullptr);
+                                   ggml_tensor *sel_ids, float scale, ggml_tensor *&scratch,ggml_tensor *kv_scales=nullptr,ggml_tensor *cache_dependency=nullptr, int logical_window=0);
 ggml_tensor *metal_qsa_dense_cells(ggml_context *, ggml_tensor *positions, ggml_tensor *tree, int window);
+bool metal_ssd_stage_verify(ggml_context *, ggml_tensor *partial, ggml_tensor *&scratch);
 ggml_tensor *metal_qsa_cache_q8(ggml_context *c,ggml_tensor *k,ggml_tensor *v,ggml_tensor *positions,ggml_tensor *qk,ggml_tensor *qv,ggml_tensor *scales);
 ggml_tensor *metal_qsa_selected_mask(ggml_context *, ggml_tensor *sel_ids, int window);
 ggml_tensor *metal_gdn128(ggml_context *c, ggml_tensor *q, ggml_tensor *k, ggml_tensor *v,
@@ -68,10 +76,13 @@ ggml_tensor *metal_expert_sum(ggml_context *, ggml_tensor *down, ggml_tensor *we
 ggml_tensor *metal_live_ids(ggml_context *, ggml_tensor *ids, ggml_tensor *live);
 ggml_tensor *metal_conv4(ggml_context *, ggml_tensor *qkv, ggml_tensor *kernel, ggml_tensor *bank,
                          ggml_tensor *back, int slots = -1, int norm_columns = 0, float eps = 0,
-                         ggml_tensor *tree = nullptr);
+                         ggml_tensor *tree = nullptr, bool reserved_root = false);
 ggml_tensor *metal_gate_norm(ggml_context *, ggml_tensor *attention, ggml_tensor *gate, ggml_tensor *scale,
                              float eps, bool sigmoid, bool packed_half = false);
 ggml_tensor *metal_dense_gemm(ggml_context *, ggml_tensor *w, ggml_tensor *x, ggml_tensor *&scratch_slot);
+ggml_tensor *metal_ssd_unpack_planes(ggml_context *, ggml_tensor *projection);
+bool metal_fuse_ssd_gate(ggml_tensor *projection);
+void metal_pack_ssd_gdn_inputs(ggml_cgraph *graph);
 // BF16 weights, BF16-rounded/padded input, FP32 output. DFlash proposals only.
 ggml_tensor *metal_dense_project_planes(ggml_context *, ggml_tensor *packed, ggml_tensor *x,
     ggml_type type, int full_columns, int column_offset, int columns, ggml_tensor *&scratch);

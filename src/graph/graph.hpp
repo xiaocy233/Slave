@@ -49,6 +49,22 @@ struct Memory {
     std::shared_ptr<QsaSsdStore> kv_ssd;
     std::vector<LayerState> layers;
     std::vector<int> token_history;
+#ifdef SLAVE_HAS_METAL
+    // Fixed for the lifetime of the target runner. Storage and synchronization
+    // live in kv_ssd only when the target actually has an archive.
+    struct MetalBatch {
+        int chunk_rows = 0, group_rows = 0;
+        explicit operator bool() const { return chunk_rows > 0; }
+    } metal_batch;
+    // One host embedding batch for the next Metal prefill group.
+    std::vector<int> embedding_tokens;
+    std::future<std::vector<char>> pending_embeddings;
+    struct PackedPle {
+        const Tensor *table = nullptr;
+        std::vector<int> rows;
+        std::vector<uint8_t> data;
+    } prefetched_ple;
+#endif
     // Only the target runner exports logits. Draft heads still return proposals.
     bool sample_target = false;
     std::vector<float> logits;
@@ -82,6 +98,12 @@ struct DraftContext {
     const Shape &shape;
     Memory &memory;
 };
+struct PrefillShape {
+    bool dense_first = false, long_prompt = false;
+    int bank_rows = 0;
+    bool final_layer_kv_only_prefix = false;
+    bool operator==(const PrefillShape &) const = default;
+};
 class Plan {
     Devices &devices;
     const Weights &model, &target;
@@ -90,6 +112,7 @@ class Plan {
     const Memory *source;
     Experts *split;
     Pass pass;
+    PrefillShape prefill_shape;
     bool capture_decode = false;
     bool dflash_subset = false;
     bool tree_proposal = false, tree_verification = false;
@@ -104,6 +127,16 @@ class Plan {
     Buffer transfer_buffer;
 #ifdef SLAVE_HAS_METAL
     std::shared_ptr<void> indirect;
+    Tensor *kv_banks[2]{}, *kv_event = nullptr, *continuation = nullptr;
+    int kv_selection_width = 0, chunk_index = 0, chunk_count = 1;
+    bool kv_direct = false, kv_grouped = false;
+    std::map<Tensor *, Tensor *> layer_planes;
+    void reuse_layer_planes(Tensor *);
+    Tensor *grouped_prefill(Tensor *, Tensor *);
+    Tensor *dense_ssd_attention(Tensor *, Tensor *, Tensor *, float);
+    Tensor *metal_ssd_attention(int, Tensor *, Tensor *, Tensor *, Tensor *);
+    Tensor *metal_qsa_attention(Tensor *q, Tensor *keys, Tensor *values, Tensor *selection);
+    void kv_fence(int layer, bool publish, Tensor *storage, Tensor *dep);
 #endif
     Schedule owned_schedule;
     ggml_backend_sched_t sched;
@@ -160,10 +193,12 @@ class Plan {
     Tensor *mtp_tokens(const DraftContext &draft, int steps);
     void mtp_verify(const DraftContext &draft);
     void qwen4();
+    Tensor *qwen4_layer(int i, Tensor *x, Tensor *ple_emb, Tensor *ple_pending, Tensor *&next_norm, bool capture);
     Tensor *qsa(int, Tensor *);
     Tensor *qsa_head_scores(Tensor *raw, int groups, int heads, int rows);
     Tensor *qsa_select(int, Tensor *, Tensor *);
-    Tensor *attention_qsa_ssd(int, Tensor *);
+    Tensor *attention_qsa(int, Tensor *);
+    std::pair<Tensor *, Tensor *> project_qsa_kv(int, Tensor *);
     Tensor *store_index_keys(int, Tensor *);
     Tensor *mix(Tensor *&, int, std::string, Tensor **, Tensor *pre_normalized = nullptr);
     Tensor *combine(Tensor *, Tensor *, Tensor *);
@@ -175,7 +210,9 @@ class Plan {
     ~Plan();
     Plan(Devices &, const Weights &, const Weights &target, const Shape &, Memory &,
          const Memory *source, Experts *, Pass, int, int, const DraftContext *draft = nullptr,
-         size_t *measure_bytes = nullptr, Schedule reused_sched = nullptr, bool capture_decode = false);
+         size_t *measure_bytes = nullptr, Schedule reused_sched = nullptr, bool capture_decode = false,
+         PrefillShape prefill_shape = {});
+    bool matches(PrefillShape shape) const { return prefill_shape == shape; }
     Schedule detach_schedule(int &out_max_nodes) {
         out_max_nodes = max_nodes;
         return std::move(owned_schedule);
@@ -220,6 +257,7 @@ class Runner {
     void recycle_prefill_plans();
     void reset();
     void advise_ple(int pos, std::span<const int> tokens);
+    void prefetch_inputs(int pos, std::span<const int> tokens);
     void queue_ple_prefetch(int pos, std::span<const int> tokens);
     void wait_ple_prefetch();
     void set_prefill_window_hint(int hint) { prefill_window_hint = hint; }

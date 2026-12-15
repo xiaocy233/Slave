@@ -21,7 +21,7 @@ python3 tools/convert_dflash2.py /path/to/DFlash2 /path/to/dflash2-bf16.gguf \
 
 CUDA 可在转换时指定 `--quant af4`，把原始 BF16 投影按每 64 个权重一组打包为 32 字节的 4 位编码和 4 字节的 BF16 缩放、偏置。该文件使用 Slave 转换版本 2，要求 CUDA 和 GPU 上的草稿投影。Metal 的运行时 AF4 转换仍使用 BF16 文件。AF4 会改变数值和草稿序列，建议用单独的文件名保留原版。
 
-`--dflash-strategy tree|linear` 选择投机策略。CLI 在 Metal GPU 上默认使用 `tree`，在 CUDA 和 CPU 上默认使用 `linear`。线性验证可用 `--draft-tokens` 选择 1—7 个提案，用 `--draft-min-p` 设置累计置信度截断阈值，设为 0 时关闭截断。MTP 不受此策略参数影响。
+`--dflash-strategy tree|linear` 选择投机策略。CLI 在 Metal GPU 上常驻 KV 时默认使用 `tree`，启用 [SSD KV](metal-ssd-kv.md) 时使用 `linear`。CUDA 和 CPU 默认使用 `linear`。线性验证可用 `--draft-tokens` 选择 1—7 个提案，用 `--draft-min-p` 设置累计置信度截断阈值，设为 0 时关闭截断。MTP 不受此策略参数影响。
 
 树模式使用 `--draft-tokens N` 同时设置草稿位置数和候选节点上限，N 取 1 到 7。每轮并行计算 N 个位置，按得分扩展至多 N 个节点，再将整棵树和根节点一起交给目标模型。候选可能位于不同分支，实际接受长度取决于命中的路径。`--draft-min-p` 只在线性模式下生效。
 
@@ -40,7 +40,7 @@ C++ Session 的 `GenerationOptions::dflash_strategy` 默认为 `DFlashStrategy::
 - Metal 在支持相应 kernel 且草稿全层放在 GPU 时，将兼容的 BF16 草稿及上下文投影转换为 AF4G64 planes。MPP 矩阵内核在多行之间复用权重读取，原始 GGUF 保持不变。
 - CUDA 树模式在设备上求候选和转移分数，再由主机进行单请求贪心扩树。目标按树深度使用位置编码，注意力只允许查看历史和祖先。卷积和 GDN 按父节点读取状态。提交时沿接受路径整理 KV、循环状态、特征及动态词表分块。开启动态词表时，只有已提交行的分数参与下一轮分块选择。
 - selector 计算逐位置 top-16、前驱和后继码本评分并构建 best-first 树，可合并 lookup 提案。历史接受情况只用于候选排序，整棵树按前序排列后验证。
-- 同一 C++ Session 的树路径跨轮复用历史匹配索引。首次进入树验证时创建，此后只补入新提示和已提交的输出。被拒的候选不会写入索引。索引占用的主机内存随历史增长，调用 `Session::reset()` 或销毁会话时释放。
+- 同一 C++ Session 内连续调用 `append()` 会沿用历史匹配索引和两组候选接受率统计。首次进入树验证时创建索引，此后只补入新提示和已提交的输出。被拒的候选不会写入索引。`Session::reset()` 释放索引，将草稿候选和历史匹配候选的接受率都恢复到新会话的初始值，防止上次对话影响新对话的选树。
 - 目标 attention 使用分支掩码和深度位置；GDN 默认使用 TAPE，自动应用兼容的门控/归一化、状态流水和卷积融合；进入 chunked Prefill 前恢复待提交记录。commit 选择接受路径，更新 KV、循环状态和草稿特征。小批量树提交默认按同一 GPU 队列异步排队；共享 GPU 状态缓冲区内的独立字段默认批量提交，其他存储保留逐字段路径。
 - Metal 和 CPU 的草稿 head 可根据最近 64 个 token 使用静态词表子集。都在子集内时，只计算 `[0,148288)` 和 `[248000,248320)`，否则使用完整 248320 列。候选映射回原始 token ID，目标验证始终使用完整词表。
 
@@ -48,7 +48,7 @@ C++ Session 的 `GenerationOptions::dflash_strategy` 默认为 `DFlashStrategy::
 
 `--memory-report` 在加载、Prefill 和 Decode 阶段输出 `SLAVE_MEMORY`，包含 Metal 已分配字节数、观察到的峰值及跳过的内置 MTP 字节数。Metal 分配包含映射权重，不等于精确物理驻留量。预算监控应同时记录 Metal 分配、进程 footprint、系统内存压力和 swap。
 
-树模式需要 CUDA 或 Metal、GPU KV 和内部专家放置。CUDA 还要求 Qwen4 的紧凑 GDN 状态和受支持的 PLE 卷积形状。使用 CPU、SSD KV 存储、`host_kv`、`place` 或仅处理前缀的 `keep` 回调时应选择 `--dflash-strategy linear`。专家和 NGram 卸载与 SSD KV 是不同功能。分支布局、验证宽度、专家分流和量化精度可能影响浮点结果，输出不保证与线性策略逐 token 一致。
+树模式需要 CUDA 或 Metal 和内部专家放置。仅 Metal FP16 QSA 快速路径支持显式启用 SSD 树验证，其他树模式要求 GPU 常驻 KV。CUDA 还要求 Qwen4 的紧凑 GDN 状态和受支持的 PLE 卷积形状。使用 CPU、`host_kv`、`place` 或仅处理前缀的 `keep` 回调时应选择 `--dflash-strategy linear`。专家和 NGram 卸载与 SSD KV 是不同功能。分支布局、验证宽度、专家分流和量化精度可能影响浮点结果，输出不保证与线性策略逐 token 一致。
 
 ### QSA KV format
 
