@@ -5,7 +5,7 @@
 #include <utility>
 #include <vector>
 
-namespace slave::native {
+namespace qwenedge::native {
 inline bool compact_vocab_policy(int rows, int columns) {
     return rows == 1 && columns >= 65536;
 }
@@ -60,4 +60,4 @@ class SuffixPolicy {
         }
     }
 };
-} // namespace slave::native
+} // namespace qwenedge::native

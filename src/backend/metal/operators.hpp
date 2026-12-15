@@ -1,6 +1,6 @@
 #pragma once
 #include "ggml.h"
-namespace slave::native {
+namespace qwenedge::native {
 ggml_tensor *metal_tree_commit_batch(ggml_context *, ggml_tensor *storage, ggml_tensor *control, ggml_tensor *descriptors);
 ggml_tensor *metal_router_bf16_f32(ggml_context *, ggml_tensor *w, ggml_tensor *x);
 ggml_tensor *metal_tree_mask(ggml_context *, ggml_tensor *positions, ggml_tensor *tree,
@@ -102,4 +102,4 @@ ggml_tensor *metal_moe_prefill(ggml_context *, ggml_tensor *&scratch_slot,
                                ggml_tensor *done_routed = nullptr,
                                ggml_tensor *stg_gate = nullptr, ggml_tensor *stg_up = nullptr,
                                ggml_tensor *stg_down = nullptr, int loc_mode = 0);
-} // namespace slave::native
+} // namespace qwenedge::native

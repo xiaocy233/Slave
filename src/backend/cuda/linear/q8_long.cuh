@@ -1,7 +1,7 @@
 #pragma once
 #include "ggml-cuda/vecdotq.cuh"
 
-namespace slave::native {
+namespace qwenedge::native {
 // The HC down projection has 260 output rows and 8192 input features.
 // Divide one output row among several warps so even the narrow matrix
 // can keep all SMs busy. Every token reuses the same original GGUF tile.
@@ -34,4 +34,4 @@ __global__ void hc_down_rows(const block_q8_0 *weights, const block_q8_1 *input,
         if (!lane) output[token * rows + row] = sum;
     }
 }
-} // namespace slave::native
+} // namespace qwenedge::native

@@ -172,9 +172,9 @@ __global__ void initialize_gate_inputs(block_q8_1 *q, int *slots, int rows, bool
     }
     if (i < rows * 8) slots[i] = (shared ? i % 8 : i) % resident;
 }
-slave::native::KernelChoice calibrate_gate(IqGateFormat format, int rows, bool async_stage,
+qwenedge::native::KernelChoice calibrate_gate(IqGateFormat format, int rows, bool async_stage,
                                           const void *gate, const void *up, int resident) {
-    using namespace slave::native;
+    using namespace qwenedge::native;
     try {
         KernelProbe probe;
         const int qblocks = rows * 64, outblocks = rows * 8 * 16;
@@ -212,7 +212,7 @@ slave::native::KernelChoice calibrate_gate(IqGateFormat format, int rows, bool a
 }
 int choose_cached_gate_rows(IqGateFormat format, int rows, bool async_stage,
                             const void *gate, const void *up, int slots) {
-    using namespace slave::native;
+    using namespace qwenedge::native;
     if (rows < 5 || rows > 8 || slots < 1 || !gate || !up) return 4;
     slots = std::min(slots, rows * IqExpertKernel::top);
     int device = 0; probe_check(cudaGetDevice(&device));

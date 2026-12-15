@@ -3,7 +3,7 @@
 #include <cstddef>
 #include <span>
 
-namespace slave::native {
+namespace qwenedge::native {
 struct DFlashVocabulary {
     static constexpr int vocabulary = 248320;
     static constexpr int leading = 148288;
@@ -18,4 +18,4 @@ struct DFlashVocabulary {
         return !recent.empty() && std::all_of(recent.begin(), recent.end(), contains);
     }
 };
-} // namespace slave::native
+} // namespace qwenedge::native

@@ -3,7 +3,7 @@
 // Chunked preparation originates in Infernix (Ian Ranson and contributors);
 // the recurrence pipeline and stripe planner originate in ninfer (Neroued
 // and contributors), Apache-2.0. See cmake/LICENSE.gdn-dependencies.txt.
-// Adaptations: strided FP32 projections, graph-owned scratch, native Slave
+// Adaptations: strided FP32 projections, graph-owned scratch, native QwenEdge
 // state layout, separate input/output state and snapshot-aware conv history.
 #include "gdn_prefill_kernel.hpp"
 #include <cuda_bf16.h>
@@ -13,7 +13,7 @@
 #include <stdexcept>
 #include <algorithm>
 
-namespace slave::native {
+namespace qwenedge::native {
 namespace {
 constexpr int S = 128, HK = 16;
 // the value-head counts this file runs, and the qkv channels they give
@@ -85,7 +85,7 @@ __device__ __forceinline__ void mma_tf32(float (&c)[4], unsigned a0, unsigned a1
 __device__ __forceinline__ void cp16(void* dst, const void* src, int bytes) {
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(smem_addr(dst)), "l"(src), "r"(bytes));
 }
-// Slave projections retain FP32 activations; MMA fragments below use BF16.
+// QwenEdge projections retain FP32 activations; MMA fragments below use BF16.
 __device__ __forceinline__ float ld1(const float* p) { return *p; }
 
 // The 4-tap causal conv + SiLU of one channel at token t from its inputs t-3 .. t (the history before the call's first
@@ -640,4 +640,4 @@ void gdn_prefill_finish_cuda(const GdnPrefillInput &in, const float *initial, co
     else throw std::runtime_error("Unsupported GDN head geometry");
     check(cudaGetLastError());
 }
-} // namespace slave::native
+} // namespace qwenedge::native

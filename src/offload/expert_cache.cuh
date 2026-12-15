@@ -3,7 +3,7 @@
 #include <cuda_runtime.h>
 #include <cstdint>
 
-namespace slave::native {
+namespace qwenedge::native {
 __device__ __forceinline__ TuneLayerRecord *active_tune_record(const TuneControl *ctrl,
                                                                TuneLayerRecord *ring, int layer) {
     if (!ctrl || !ring || layer < 0 || layer >= ctrl->n_layers) return nullptr;
@@ -426,4 +426,4 @@ __global__ void load_expert_copies(CacheState cache, CacheMatrix gate, CacheMatr
         }
     }
 }
-} // namespace slave::native
+} // namespace qwenedge::native

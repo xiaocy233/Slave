@@ -2,11 +2,11 @@
 
 #ifdef __METAL_VERSION__
 #include <metal_stdlib>
-#define SLAVE_PLANE_CONST constant constexpr
+#define QWENEDGE_PLANE_CONST constant constexpr
 #else
 #include <stdint.h>
-namespace slave::native::expert_planes {
-#define SLAVE_PLANE_CONST inline constexpr
+namespace qwenedge::native::expert_planes {
+#define QWENEDGE_PLANE_CONST inline constexpr
 #endif
 
 enum : uint32_t { kExpertTileRows = 64, kExpertMetaGroups = 8, kExpertBlockSize = 32 * kExpertMetaGroups };
@@ -17,13 +17,13 @@ struct ExpertPlaneLayout {
     uint32_t meta_bytes;
 };
 
-SLAVE_PLANE_CONST ExpertPlaneLayout kExpertIQ3XXS = {8, 4, 2};
-SLAVE_PLANE_CONST ExpertPlaneLayout kExpertIQ3S   = {12, 1, 6};
-SLAVE_PLANE_CONST ExpertPlaneLayout kExpertIQ2S   = {8, 2, 2};
-SLAVE_PLANE_CONST ExpertPlaneLayout kExpertIQ4XS  = {16, 0, 8};
-SLAVE_PLANE_CONST ExpertPlaneLayout kExpertQ4K    = {16, 0, 16};
-SLAVE_PLANE_CONST ExpertPlaneLayout kExpertQ5K    = {16, 4, 16};
-#undef SLAVE_PLANE_CONST
+QWENEDGE_PLANE_CONST ExpertPlaneLayout kExpertIQ3XXS = {8, 4, 2};
+QWENEDGE_PLANE_CONST ExpertPlaneLayout kExpertIQ3S   = {12, 1, 6};
+QWENEDGE_PLANE_CONST ExpertPlaneLayout kExpertIQ2S   = {8, 2, 2};
+QWENEDGE_PLANE_CONST ExpertPlaneLayout kExpertIQ4XS  = {16, 0, 8};
+QWENEDGE_PLANE_CONST ExpertPlaneLayout kExpertQ4K    = {16, 0, 16};
+QWENEDGE_PLANE_CONST ExpertPlaneLayout kExpertQ5K    = {16, 4, 16};
+#undef QWENEDGE_PLANE_CONST
 
 #ifndef __METAL_VERSION__
 inline constexpr uint32_t block_bytes(ExpertPlaneLayout layout) {

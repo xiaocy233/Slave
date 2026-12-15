@@ -4,24 +4,24 @@
 #include "dispatch.h"
 #include "ggml-backend.h"
 #include "replay.h"
-#include "slave-metal-shader.h"
-#include "slave-dflash-shader.h"
-#include "slave-dflash-tree-shader.h"
+#include "qwenedge-metal-shader.h"
+#include "qwenedge-dflash-shader.h"
+#include "qwenedge-dflash-tree-shader.h"
 #include "../../graph/dflash_tree.hpp"
-#include "slave-metal-mpp-shader.h"
-#include "slave-ssd-qsa.h"
-#include "slave-ssd-moe.h"
-#include "slave-ssd-verify.h"
-#include "slave-ssd-linear.h"
-#include "slave-ssd-flash.h"
-#include "slave-tree-forward.h"
+#include "qwenedge-metal-mpp-shader.h"
+#include "qwenedge-ssd-qsa.h"
+#include "qwenedge-ssd-moe.h"
+#include "qwenedge-ssd-verify.h"
+#include "qwenedge-ssd-linear.h"
+#include "qwenedge-ssd-flash.h"
+#include "qwenedge-tree-forward.h"
 #include <mutex>
 #include <unordered_map>
 #include <vector>
 #include <string>
 #include <cmath>
 
-extern "C" void *slave_metal_native_encoder(ggml_metal_encoder_t);
+extern "C" void *qwenedge_metal_native_encoder(ggml_metal_encoder_t);
 
 static id<MTLComputePipelineState> g_conv4_prefill_pso = nil;
 static id<MTLComputePipelineState> g_qsa_dense_cells_pso = nil, g_qsa_attn_q8_pso = nil;
@@ -39,7 +39,7 @@ static id<MTLComputePipelineState> tree_pipeline(id<MTLDevice> device, int stage
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         NSError *error = nil;
-        id<MTLLibrary> library = [device newLibraryWithSource:@(slave_dflash_tree_shader) options:nil error:&error];
+        id<MTLLibrary> library = [device newLibraryWithSource:@(qwenedge_dflash_tree_shader) options:nil error:&error];
         if (!library) GGML_ABORT("%s", error.localizedDescription.UTF8String);
         NSArray *names = @[@"draft_select_top16_sharded", @"draft_select_edges", @"draft_select_tree", @"sm_tree_mask", @"sm_tree_commit", @"sm_tree_index_scores", @"sm_tree_cells", @"sm_tree_commit_batch"];
         for (NSUInteger i = 0; i < names.count; ++i) {
@@ -59,7 +59,7 @@ static id<MTLComputePipelineState> pipeline(id<MTLDevice> device, int op) {
       static dispatch_once_t dflash_once;
       dispatch_once(&dflash_once, ^{
         NSError *error = nil;
-        id<MTLLibrary> library = [device newLibraryWithSource:@(slave_dflash_shader) options:nil error:&error];
+        id<MTLLibrary> library = [device newLibraryWithSource:@(qwenedge_dflash_shader) options:nil error:&error];
         if (!library) GGML_ABORT("%s", error.localizedDescription.UTF8String);
       NSArray *dflash_names = @[@"sm_dflash_conv", @"sm_dflash_positions", @"sm_dflash_gather_kv",
           @"sm_dflash_mask", @"sm_dflash_candidates", @"sm_dflash_select"];
@@ -76,7 +76,7 @@ static id<MTLComputePipelineState> pipeline(id<MTLDevice> device, int op) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
       NSError *error = nil;
-      id<MTLLibrary> library = [device newLibraryWithSource:@(slave_shader) options:nil error:&error];
+      id<MTLLibrary> library = [device newLibraryWithSource:@(qwenedge_shader) options:nil error:&error];
       if (!library)
           GGML_ABORT("%s", error.localizedDescription.UTF8String);
       NSArray *names = @[
@@ -219,7 +219,7 @@ static const MppPipelines &mpp_state(id<MTLDevice> dev_hint = nil) {
               @"GGML_METAL_EMBED_LIBRARY" : @"1",
           };
           NSError *err = nil;
-          id<MTLLibrary> lib = [device newLibraryWithSource:@(slave_mpp_shader) options:opts error:&err];
+          id<MTLLibrary> lib = [device newLibraryWithSource:@(qwenedge_mpp_shader) options:opts error:&err];
           [opts release];
           if (!lib) {
               fprintf(stderr, "Metal MPP shader compilation failed: %s\n", err.localizedDescription.UTF8String);
@@ -411,7 +411,7 @@ extern "C" bool sm_device_has_ssd_linear(void) {
         @autoreleasepool {
             id<MTLDevice> device = MTLCreateSystemDefaultDevice();
             NSError *error = nil;
-            id<MTLLibrary> lib = [device newLibraryWithSource:@(slave_ssd_linear) options:nil error:&error];
+            id<MTLLibrary> lib = [device newLibraryWithSource:@(qwenedge_ssd_linear) options:nil error:&error];
             auto make = [&](NSString *name, NSUInteger threads) -> id<MTLComputePipelineState> {
                 id<MTLFunction> fn = [lib newFunctionWithName:name];
                 NSError *err = nil;
@@ -438,7 +438,7 @@ static id<MTLComputePipelineState> ssd_forward_pipeline(id<MTLDevice> device) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         NSError *err = nil;
-        id<MTLLibrary> lib = [device newLibraryWithSource:@(slave_tree_forward) options:nil error:&err];
+        id<MTLLibrary> lib = [device newLibraryWithSource:@(qwenedge_tree_forward) options:nil error:&err];
         id<MTLFunction> fn = [lib newFunctionWithName:@"sm_gdn128"];
         if (fn) result = sm_make_pipeline(device, fn, &err);
         [fn release];
@@ -452,7 +452,7 @@ static id<MTLComputePipelineState> ssd_draft_pipeline(id<MTLDevice> device, int 
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         NSError *err = nil;
-        auto src = [@"#define SM_SSD_DRAFT\n" stringByAppendingString:@(slave_dflash_shader)];
+        auto src = [@"#define SM_SSD_DRAFT\n" stringByAppendingString:@(qwenedge_dflash_shader)];
         auto lib = [device newLibraryWithSource:src options:nil error:&err];
         auto make = [&](NSString *name) -> id<MTLComputePipelineState> {
             auto fn = [lib newFunctionWithName:name];
@@ -477,7 +477,7 @@ static bool ssd_moe_transfer(id<MTLDevice> device) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         NSError *err = nil;
-        auto lib = [device newLibraryWithSource:@(slave_ssd_moe) options:nil error:&err];
+        auto lib = [device newLibraryWithSource:@(qwenedge_ssd_moe) options:nil error:&err];
         auto make = [&](NSString *name) -> id<MTLComputePipelineState> {
             auto fn = [lib newFunctionWithName:name];
             NSError *error = nil;
@@ -501,7 +501,7 @@ extern "C" bool sm_device_has_ssd_qsa(void) {
             MTLCompileOptions *opts = [[MTLCompileOptions alloc] init];
             opts.languageVersion = (MTLLanguageVersion)(4 << 16);
             NSError *err = nil;
-            id<MTLLibrary> lib = [device newLibraryWithSource:@(slave_ssd_qsa) options:opts error:&err];
+            id<MTLLibrary> lib = [device newLibraryWithSource:@(qwenedge_ssd_qsa) options:opts error:&err];
             id<MTLFunction> fn = [lib newFunctionWithName:@"sm_ssd_qsa_scores"];
             if (fn) ssd_scores = [device newComputePipelineStateWithFunction:fn error:&err];
             id<MTLFunction> select = [lib newFunctionWithName:@"sm_ssd_qsa_select"];
@@ -588,7 +588,7 @@ extern "C" bool sm_device_has_ssd_flash(void) {
             MTLCompileOptions *opts = [[MTLCompileOptions alloc] init];
             opts.languageVersion = (MTLLanguageVersion)(4 << 16);
             NSError *err = nil;
-            id<MTLLibrary> lib = [device newLibraryWithSource:@(slave_ssd_flash) options:opts error:&err];
+            id<MTLLibrary> lib = [device newLibraryWithSource:@(qwenedge_ssd_flash) options:opts error:&err];
             if (lib) {
                 id<MTLFunction> hc = [lib newFunctionWithName:@"sm_ssd_hc_half"];
                 if (hc) ssd_hc_half = [device newComputePipelineStateWithFunction:hc error:&err];
@@ -618,7 +618,7 @@ extern "C" bool sm_device_has_ssd_verify(void) {
         @autoreleasepool {
             id<MTLDevice> device = MTLCreateSystemDefaultDevice();
             NSError *err = nil;
-            id<MTLLibrary> lib = [device newLibraryWithSource:@(slave_ssd_verify) options:nil error:&err];
+            id<MTLLibrary> lib = [device newLibraryWithSource:@(qwenedge_ssd_verify) options:nil error:&err];
             auto make = [&](NSString *name) {
                 id<MTLFunction> fn = [lib newFunctionWithName:name];
                 id<MTLComputePipelineState> pso = fn ? [device newComputePipelineStateWithFunction:fn error:&err] : nil;
@@ -694,7 +694,7 @@ extern "C" unsigned sm_dflash_selector_shards(void) {
             if (entry) { read(entry); IOObjectRelease(entry); }
         }
         [device release];
-        return slave::native::dflash_selector_shards(cores);
+        return qwenedge::native::dflash_selector_shards(cores);
     }();
     return shards;
 }
@@ -760,7 +760,7 @@ extern "C" void sm_kv_ready(sm_kv_events *e, uint32_t layer) {
 }
 static void encode_expert(ggml_metal_encoder_t, const ggml_tensor *, const ggml_metal_buffer_id *);
 static void maybe_encode_ple_wait(ggml_metal_encoder_t, const void *);
-extern "C" void slave_metal_encode(ggml_metal_encoder_t encoder, const ggml_tensor *t,
+extern "C" void qwenedge_metal_encode(ggml_metal_encoder_t encoder, const ggml_tensor *t,
                                    const ggml_metal_buffer_id *b) {
     if (t->op_params[6] == SM_KV_PUBLISH || t->op_params[6] == SM_KV_READY) {
         sm_kv_events *e;
@@ -773,7 +773,7 @@ extern "C" void slave_metal_encode(ggml_metal_encoder_t encoder, const ggml_tens
                                  e->wait_pipeline, e->released, 0, e->published);
             return;
         }
-        slave_metal_event(encoder, publish ? e->published : e->ready,
+        qwenedge_metal_event(encoder, publish ? e->published : e->ready,
                           e->base + uint32_t(t->op_params[7]) + 1, publish);
         return;
     }
@@ -786,7 +786,7 @@ extern "C" void slave_metal_encode(ggml_metal_encoder_t encoder, const ggml_tens
     int op = t->op_params[6];
     if (op == SM_PLE_IQ4 && !sm_plan_record_only())
         maybe_encode_ple_wait(encoder, t->src[0]->data);
-    id<MTLComputeCommandEncoder> enc = (id<MTLComputeCommandEncoder>)slave_metal_native_encoder(encoder);
+    id<MTLComputeCommandEncoder> enc = (id<MTLComputeCommandEncoder>)qwenedge_metal_native_encoder(encoder);
 
     if (op == SM_SSD_QSA_TILED) {
         // The same kernels and score tile as the expanded graph. Selection
@@ -1141,7 +1141,7 @@ extern "C" void slave_metal_encode(ggml_metal_encoder_t encoder, const ggml_tens
         return;
     }
     if (op == SM_DFLASH_TREE) {
-        using namespace slave::native;
+        using namespace qwenedge::native;
         const DFlashTreeWorkspace w;
         const auto bind = [&](int index, int source, size_t offset = 0) {
             [enc setBuffer:(id<MTLBuffer>)b[source].metal offset:b[source].offs + offset atIndex:index];
@@ -2004,7 +2004,7 @@ extern "C" void slave_metal_encode(ggml_metal_encoder_t encoder, const ggml_tens
 #include <atomic>
 #include <cstring>
 #include <thread>
-extern "C" void slave_metal_event(ggml_metal_encoder_t, id<MTLSharedEvent>, uint64_t, bool);
+extern "C" void qwenedge_metal_event(ggml_metal_encoder_t, id<MTLSharedEvent>, uint64_t, bool);
 struct ExpertStorage {
     static constexpr size_t ring_cap = 256;
     static constexpr size_t max_layers = 128;
@@ -2085,7 +2085,7 @@ static void maybe_encode_ple_wait(ggml_metal_encoder_t encoder, const void *inpu
     auto it = pending_ple.find(input);
     if (it == pending_ple.end()) return;
     auto *s = it->second;
-    slave_metal_event(encoder, s->ple_event, s->ple_armed_seq.load(std::memory_order_acquire), false);
+    qwenedge_metal_event(encoder, s->ple_event, s->ple_armed_seq.load(std::memory_order_acquire), false);
     pending_ple.erase(it);
     s->ple_destination = nullptr;
 }
@@ -2187,14 +2187,14 @@ static void encode_expert(ggml_metal_encoder_t encoder, const ggml_tensor *t, co
 
     if (op == SM_EXPERT_READY) {
         if (s->layer_rows[idx]<=8) sm_expert_event_wait(encoder,s->ready_event,s->layer_seq[idx],s->host_wait_pipeline,s->release_counters,0,nil);
-        else slave_metal_event(encoder, s->ready_event, s->layer_seq[idx], false);
+        else qwenedge_metal_event(encoder, s->ready_event, s->layer_seq[idx], false);
         return;
     }
     if (op == SM_EXPERT_DONE) {
         if (s->layer_rows[idx]<=8)
             sm_expert_event_wait(encoder, s->done_event, s->layer_seq[idx], s->host_wait_pipeline,
                                  s->release_counters, 128, t->op_params[9] ? s->pub_event : nil);
-        else slave_metal_event(encoder, s->done_event, s->layer_seq[idx], false);
+        else qwenedge_metal_event(encoder, s->done_event, s->layer_seq[idx], false);
         return;
     }
 
@@ -2215,7 +2215,7 @@ static void encode_expert(ggml_metal_encoder_t encoder, const ggml_tensor *t, co
             pstride = uint32_t(t->src[3]->nb[1] / 4);
         }
 
-        id<MTLComputeCommandEncoder> enc = (id<MTLComputeCommandEncoder>)slave_metal_native_encoder(encoder);
+        id<MTLComputeCommandEncoder> enc = (id<MTLComputeCommandEncoder>)qwenedge_metal_native_encoder(encoder);
         [enc setComputePipelineState:pipeline(enc.device, SM_EXPERT_BEGIN)];
         [enc setBuffer:s->buffer offset:work_offs atIndex:0];
         [enc setBuffer:(id<MTLBuffer>)b[1].metal offset:b[1].offs atIndex:1];
@@ -2250,7 +2250,7 @@ static void encode_expert(ggml_metal_encoder_t encoder, const ggml_tensor *t, co
                                                         pred_mode, t->op_params[9], seq};
         s->enqueued_seq.store(seq, std::memory_order_release);
 
-        slave_metal_event(encoder, s->pub_event, seq, true);
+        qwenedge_metal_event(encoder, s->pub_event, seq, true);
         return;
     }
 
@@ -2269,9 +2269,9 @@ static void encode_expert(ggml_metal_encoder_t encoder, const ggml_tensor *t, co
 
     if (wait_done) {
         if (rows<=8) sm_expert_event_wait(encoder,s->done_event,seq,s->host_wait_pipeline,s->release_counters,128,nil);
-        else slave_metal_event(encoder, s->done_event, seq, false);
+        else qwenedge_metal_event(encoder, s->done_event, seq, false);
     }
-    id<MTLComputeCommandEncoder> enc = (id<MTLComputeCommandEncoder>)slave_metal_native_encoder(encoder);
+    id<MTLComputeCommandEncoder> enc = (id<MTLComputeCommandEncoder>)qwenedge_metal_native_encoder(encoder);
     [enc setComputePipelineState:pipeline(enc.device, SM_EXPERT_END)];
     auto rbuf = b[has_res ? 3 : 1];
     auto dbuf = has_res ? b[2] : b[0];

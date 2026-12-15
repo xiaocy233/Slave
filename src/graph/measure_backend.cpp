@@ -3,7 +3,7 @@
 #include "measure_backend.hpp"
 #include "ggml-backend.cpp"
 
-extern "C" void slave_measure_placed_graph(ggml_backend_sched_t sched, ggml_cgraph *graph, size_t *sizes) {
+extern "C" void qwenedge_measure_placed_graph(ggml_backend_sched_t sched, ggml_cgraph *graph, size_t *sizes) {
     ggml_backend_sched_split_graph(sched, graph);
     ggml_gallocr_reserve_n_size(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids, sizes);
 }

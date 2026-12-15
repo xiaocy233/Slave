@@ -5,7 +5,7 @@
 #include "offload/kv_ssd.hpp"
 #include "execution_limits.hpp"
 #include "dflash_tree.hpp"
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
 #include "backend/cuda/sampling.hpp"
 #endif
 #include <array>
@@ -14,18 +14,18 @@
 #include <future>
 #include <span>
 
-namespace slave::native {
+namespace qwenedge::native {
 struct LayerState {
     Tensor *k = nullptr, *v = nullptr, *conv = nullptr, *recurrent = nullptr, *feature = nullptr;
     Tensor *ple = nullptr, *index_keys = nullptr, *pooled_index_keys = nullptr;
     Tensor *tree_index_keys = nullptr;
     Tensor *qsa_scales = nullptr;
-#if defined(SLAVE_HAS_METAL) || defined(SLAVE_HAS_CUDA)
+#if defined(QWENEDGE_HAS_METAL) || defined(QWENEDGE_HAS_CUDA)
     Tensor *updates = nullptr;
 #endif
 };
 struct PleGraphLookup;
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
 bool ple_needs_async_service(const PleGraphLookup &);
 void service_ple_lookup(PleGraphLookup &);
 void check_ple_lookup(const PleGraphLookup &);
@@ -40,7 +40,7 @@ struct KvBudget {
         return limit < 0 ? -1 : int(((size_t(limit) << 20) - used) >> 20);
     }
     std::vector<uint8_t> plan(const Weights &, int context, bool gpu, bool force_host,
-                              const slave_callbacks &, bool draft, bool tree, bool ssd, QsaKvFormat);
+                              const qwenedge_callbacks &, bool draft, bool tree, bool ssd, QsaKvFormat);
 };
 struct Memory {
     Arena fast_arena, host_arena;
@@ -49,7 +49,7 @@ struct Memory {
     std::shared_ptr<QsaSsdStore> kv_ssd;
     std::vector<LayerState> layers;
     std::vector<int> token_history;
-#ifdef SLAVE_HAS_METAL
+#ifdef QWENEDGE_HAS_METAL
     // Fixed for the lifetime of the target runner. Storage and synchronization
     // live in kv_ssd only when the target actually has an archive.
     struct MetalBatch {
@@ -70,7 +70,7 @@ struct Memory {
     std::vector<float> logits;
     Tensor *final_hidden = nullptr, *pending = nullptr, *chain = nullptr;
     Tensor *proposal_tiles = nullptr;
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
     Tensor *tree_tile_peaks = nullptr;
     DeviceSampler *sampler = nullptr;
 #endif
@@ -79,12 +79,12 @@ struct Memory {
     bool tree_tape;
     DFlashTreeRequest tree_request{};
     DFlashTreeLayout tree_result{};
-#if defined(SLAVE_HAS_METAL) || defined(SLAVE_HAS_CUDA)
+#if defined(QWENEDGE_HAS_METAL) || defined(QWENEDGE_HAS_CUDA)
     Tensor *update_control = nullptr;
     int update_rows = 0, read_half = 0;
 #endif
     Memory(Devices &, const Weights &, const Shape &, int capacity, int snapshots, bool host_kv,
-           std::span<const int> capture, bool capture_final, const slave_callbacks &, bool is_draft,
+           std::span<const int> capture, bool capture_final, const qwenedge_callbacks &, bool is_draft,
            int prefill_rows = prefill_chunk, bool growing = false,
            std::shared_ptr<QsaSsdStore> ssd = nullptr, bool measure_only = false,
            bool tree_verification = false, QsaKvFormat kv_format = QsaKvFormat::F16,
@@ -125,7 +125,7 @@ class Plan {
     ggml_context *c;
     ggml_cgraph *graph;
     Buffer transfer_buffer;
-#ifdef SLAVE_HAS_METAL
+#ifdef QWENEDGE_HAS_METAL
     std::shared_ptr<void> indirect;
     Tensor *kv_banks[2]{}, *kv_event = nullptr, *continuation = nullptr;
     int kv_selection_width = 0, chunk_index = 0, chunk_count = 1;
@@ -159,7 +159,7 @@ class Plan {
     const Tensor *embedding_source = nullptr;
     std::vector<char> embedding_values;
     std::vector<int32_t> position_values;
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
     std::unordered_map<Tensor *, Tensor *> routed_q8;
     Tensor *pending_router_words = nullptr, *pending_router_weights = nullptr;
 #endif
@@ -171,7 +171,7 @@ class Plan {
     Tensor *norm(Tensor *, Tensor *);
     Tensor *mm(Tensor *, Tensor *);
     Tensor *qwen4_pick(Tensor *);
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
     Tensor *sampling_control = nullptr;
     Tensor *sampling_input();
     void select_proposal_tiles(Tensor *, int groups_per_tile = 0);
@@ -217,7 +217,7 @@ class Plan {
         out_max_nodes = max_nodes;
         return std::move(owned_schedule);
     }
-#ifdef SLAVE_HAS_METAL
+#ifdef QWENEDGE_HAS_METAL
     bool prepare_replay();
 #endif
     bool has_round_record_control() const { return record_control != nullptr; }
@@ -267,7 +267,7 @@ class Runner {
     size_t measure_graph(Pass, int rows, Experts *ex = nullptr, Runner *proposal = nullptr);
     void commit_mtp(Runner &draft, int accepted_rows);
     void commit_tree(int pos, std::span<const int> path, Runner *draft = nullptr);
-    Runner(Devices &, Weights &, Weights &, int cap, int width, bool cpu_kv, const slave_callbacks &,
+    Runner(Devices &, Weights &, Weights &, int cap, int width, bool cpu_kv, const qwenedge_callbacks &,
            std::span<const int> taps, const Memory *source = nullptr, Experts *split = nullptr,
            bool capture_final = false, int prefill_rows = prefill_chunk, bool growing = false,
            std::shared_ptr<QsaSsdStore> kv_ssd = nullptr, bool measure_only = false,
@@ -277,4 +277,4 @@ class Runner {
                          std::vector<float> *confidence = nullptr, Runner *draft = nullptr,
                          int seed_offset = 0);
 };
-} // namespace slave::native
+} // namespace qwenedge::native

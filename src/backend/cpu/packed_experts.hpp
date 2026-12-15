@@ -4,7 +4,7 @@
 #include "cpu_pool.hpp"
 #include <memory>
 
-namespace slave::native {
+namespace qwenedge::native {
 // The CPU dot product consumes the same Q8_K activations as the reference.
 class PackedExperts {
   public:
@@ -25,4 +25,4 @@ struct RawExpertOps {
 };
 RawExpertOps raw_expert_ops(ggml_type gate, ggml_type up, ggml_type down, int width, int inner);
 ggml_from_float_t expert_quantizer(ggml_type);
-} // namespace slave::native
+} // namespace qwenedge::native

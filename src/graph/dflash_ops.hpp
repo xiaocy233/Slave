@@ -1,7 +1,7 @@
 #pragma once
 #include "ggml.h"
 
-namespace slave::native {
+namespace qwenedge::native {
 class MappedDflashCodebooks;
 ggml_tensor *dflash_tree(ggml_context *, ggml_tensor *logits, ggml_tensor *hidden,
                         ggml_tensor *predecessor, ggml_tensor *successor, ggml_tensor *request);
@@ -17,4 +17,4 @@ ggml_tensor *dflash_select(ggml_context *, ggml_tensor *candidates, ggml_tensor 
                            ggml_tensor *predecessor, ggml_tensor *successor, ggml_tensor *anchor,
                            int vocabulary, float softcap, ggml_tensor *&picks, ggml_tensor *&confidence,
                            MappedDflashCodebooks *mapped = nullptr);
-} // namespace slave::native
+} // namespace qwenedge::native

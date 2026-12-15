@@ -3,7 +3,7 @@
 #include "iq_moe.h"
 #include <cuda_runtime.h>
 
-namespace slave::native {
+namespace qwenedge::native {
 namespace {
 constexpr int experts = 256, used = 8;
 
@@ -144,7 +144,7 @@ void invalid(ggml_tensor *, int, int, void *) { GGML_ABORT("route256x8 requires 
 ggml_tensor *router_projection_four(ggml_context *c, ggml_tensor *weight, ggml_tensor *x) {
     ggml_tensor *inputs[]{weight, x};
     auto *out = ggml_custom_4d(c, GGML_TYPE_F32, weight->ne[1], 4, 1, 1, inputs, 2, invalid, 1, nullptr);
-    slave_cuda_attach(out, [](ggml_tensor *t, cudaStream_t stream, void *) {
+    qwenedge_cuda_attach(out, [](ggml_tensor *t, cudaStream_t stream, void *) {
         project_router_four<<<unsigned(t->ne[0]), 256, 0, stream>>>(static_cast<const float2 *>(t->src[0]->data),
             static_cast<const float2 *>(t->src[1]->data), static_cast<float *>(t->data),
             int(t->ne[0]), int(t->src[1]->nb[1] / sizeof(float2)));
@@ -159,7 +159,7 @@ ggml_tensor *route256x8(ggml_context *c, ggml_tensor *logits, ggml_tensor *&ids,
     GGML_ASSERT(supports_fused_route(logits, used));
     ggml_tensor *inputs[]{logits};
     auto *out = ggml_custom_4d(c, GGML_TYPE_F32, used, logits->ne[1], 2, 1, inputs, 1, invalid, 1, nullptr);
-    slave_cuda_attach(out, launch, nullptr);
+    qwenedge_cuda_attach(out, launch, nullptr);
     ggml_set_name(out, "route256x8");
     ids = ggml_view_2d(c, out, used, logits->ne[1], out->nb[1], 0);
     static_assert(sizeof(int32_t) == sizeof(float));
@@ -172,14 +172,14 @@ ggml_tensor *draft_q4_experts(ggml_context *c, ggml_tensor *gate, ggml_tensor *u
     ggml_tensor *gate_inputs[]{gate, up, x, ids};
     const int64_t block_bytes = x->ne[0] / (2048 / 32);
     auto *mid = ggml_custom_4d(c, GGML_TYPE_I8, 16 * block_bytes, 8, 1, 1, gate_inputs, 4, invalid, 1, nullptr);
-    slave_cuda_attach(mid, [](ggml_tensor *t, cudaStream_t stream, void *) {
+    qwenedge_cuda_attach(mid, [](ggml_tensor *t, cudaStream_t stream, void *) {
         if (run_draft_q4_gate(t->src[0]->data, t->src[1]->data, t->src[2]->data,
                               static_cast<const int *>(t->src[3]->data), t->data, stream) != cudaSuccess)
             GGML_ABORT("Q4 draft gate/up failed");
     }, nullptr);
     ggml_tensor *down_inputs[]{mid, down, ids, weights, shared};
     auto *out = ggml_custom_4d(c, GGML_TYPE_F32, 2048, 1, 1, 1, down_inputs, 5, invalid, 1, nullptr);
-    slave_cuda_attach(out, [](ggml_tensor *t, cudaStream_t stream, void *) {
+    qwenedge_cuda_attach(out, [](ggml_tensor *t, cudaStream_t stream, void *) {
         if (run_draft_q4_down(t->src[1]->data, t->src[0]->data, static_cast<const int *>(t->src[2]->data),
                               static_cast<const float *>(t->src[3]->data), static_cast<const float *>(t->src[4]->data),
                               static_cast<float *>(t->data), stream) != cudaSuccess)
@@ -241,7 +241,7 @@ __global__ void router_words_mv(const unsigned short *words, const float *x, flo
 ggml_tensor *router_word_product(ggml_context *c, ggml_tensor *words, ggml_tensor *x) {
     if (x->ne[1] > 4 || x->nb[0] != sizeof(float)) {
         auto *raw = ggml_custom_4d(c, GGML_TYPE_F32, words->ne[0], words->ne[1], 1, 1, &words, 1, invalid, 1, nullptr);
-        slave_cuda_attach(raw, [](ggml_tensor *t, cudaStream_t stream, void *) {
+        qwenedge_cuda_attach(raw, [](ggml_tensor *t, cudaStream_t stream, void *) {
             const int count = int(ggml_nelements(t));
             restore_routers<<<(count+255)/256,256,0,stream>>>(static_cast<const unsigned short *>(t->src[0]->data),
                                                              static_cast<float *>(t->data),count);
@@ -250,7 +250,7 @@ ggml_tensor *router_word_product(ggml_context *c, ggml_tensor *words, ggml_tenso
     }
     ggml_tensor *ins[]{words,x};
     auto *out = ggml_custom_4d(c,GGML_TYPE_F32,words->ne[1],x->ne[1],1,1,ins,2,invalid,1,nullptr);
-    slave_cuda_attach(out, [](ggml_tensor *t, cudaStream_t stream, void *) {
+    qwenedge_cuda_attach(out, [](ggml_tensor *t, cudaStream_t stream, void *) {
         const auto *w = static_cast<const unsigned short *>(t->src[0]->data);
         const auto *x = static_cast<const float *>(t->src[1]->data);
         auto *y = static_cast<float *>(t->data);
@@ -270,4 +270,4 @@ ggml_tensor *router_word_product(ggml_context *c, ggml_tensor *words, ggml_tenso
     }, nullptr);
     return out;
 }
-} // namespace slave::native
+} // namespace qwenedge::native

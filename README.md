@@ -1,14 +1,14 @@
-# Slave
+# QwenEdge
 
-Slave 是面向单用户、单序列的 Qwen GGUF 推理框架。C++20 执行器支持 DFlash 和 MTP 投机解码、CPU 专家计算、分层 KV 放置，以及 CUDA Graph 和 Metal 间接命令缓冲区重放。提供命令行和可复用的 C 会话接口，运行时无需 Python 或 PyTorch。
+QwenEdge 是面向单用户、单序列的 Qwen GGUF 推理框架。C++20 执行器支持 DFlash 和 MTP 投机解码、CPU 专家计算、分层 KV 放置，以及 CUDA Graph 和 Metal 间接命令缓冲区重放。提供命令行和可复用的 C 会话接口，运行时无需 Python 或 PyTorch。
 
 ## 源码目录
 
 | 目录 | 职责 |
 |---|---|
 | [cli/](cli/) | 命令行入口、参数解析、GGUF 检查和流式输出 |
-| [tools/](tools/) | `slave-autotune`（`硬件感知调优`）独立工具入口与启动脚本 |
-| [include/slave/](include/slave/) | 面向调用方的 C 接口、配置与回调 |
+| [tools/](tools/) | `qwenedge-autotune`（`硬件感知调优`）独立工具入口与启动脚本 |
+| [include/qwenedge/](include/qwenedge/) | 面向调用方的 C 接口、配置与回调 |
 | [src/runtime/](src/runtime/) | C 接口实现、单用户会话、预填与生成循环、投机接受和回滚决策 |
 | [src/model/](src/model/) | GGUF 权重映射、架构与形状解析、分词和聊天模板 |
 | [src/graph/](src/graph/) | 目标与草稿计算图、KV 与递归状态、计划缓存与 GPU 命令重放 |
@@ -27,12 +27,12 @@ Linux 使用 GCC 和 NVCC。Windows x64 在 Visual Studio 的 x64 Native Tools �
 
 ```sh
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
-cmake --build build --target slave-cli
+cmake --build build --target qwenedge-cli
 ```
 
-Linux 产物是 `build/slave-cli`，Windows 产物是 `build/slave-cli.exe`。在 Linux 或 Windows 上构建纯 CPU 版本时，加 `-DSLAVE_ENABLE_CUDA=OFF`。在 macOS 上使用 `-DSLAVE_ENABLE_METAL=OFF`。其他 NVIDIA 架构可通过标准 CMake 变量 `CMAKE_CUDA_ARCHITECTURES` 指定。
+Linux 产物是 `build/qwenedge-cli`，Windows 产物是 `build/qwenedge-cli.exe`。在 Linux 或 Windows 上构建纯 CPU 版本时，加 `-DQWENEDGE_ENABLE_CUDA=OFF`。在 macOS 上使用 `-DQWENEDGE_ENABLE_METAL=OFF`。其他 NVIDIA 架构可通过标准 CMake 变量 `CMAKE_CUDA_ARCHITECTURES` 指定。
 
-首次配置会下载并校验固定版本的源码包，编译其中的 GGML 和 Unicode 表。离线构建可以传入 `-DFETCHCONTENT_SOURCE_DIR_SLAVE_KERNELS=/path/to/llama.cpp`，对应提交为 `d81235049384534c167caea52b85a694f6103d14`。GGML 静态链接到程序中，CUDA 构建运行时需要 NVIDIA 驱动及对应的 CUDA 和 cuBLAS 库。
+首次配置会下载并校验固定版本的源码包，编译其中的 GGML 和 Unicode 表。离线构建可以传入 `-DFETCHCONTENT_SOURCE_DIR_QWENEDGE_KERNELS=/path/to/llama.cpp`，对应提交为 `d81235049384534c167caea52b85a694f6103d14`。GGML 静态链接到程序中，CUDA 构建运行时需要 NVIDIA 驱动及对应的 CUDA 和 cuBLAS 库。
 
 ### macOS · M5 与 M6
 
@@ -40,8 +40,8 @@ Linux 产物是 `build/slave-cli`，Windows 产物是 `build/slave-cli.exe`。�
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build --target slave-cli -j
-./build/slave-cli generate --model "$HOME/Models/Qwen3.6-35B-A3B-UD-IQ3_S.gguf" \
+cmake --build build --target qwenedge-cli -j
+./build/qwenedge-cli generate --model "$HOME/Models/Qwen3.6-35B-A3B-UD-IQ3_S.gguf" \
   --draft "$HOME/Models/Qwen3.6-35B-A3B-DFlash-q8_0.gguf" \
   --chat --prompt "为什么我们总能看到月球的同一面？" --tokens 64
 ```
@@ -49,7 +49,7 @@ cmake --build build --target slave-cli -j
 Qwen4-35B-A3B 的两片 GGUF 放在同一目录，传入第一片即可使用内置 MTP。下面的命令已在 24 GB M5 Pro 上验证，512-token 上下文的全部路由专家由 Metal 按 GGUF 原始量化格式计算。第二片的 PLE 查找表映射到主存，每个 token 只取用对应的行。省略 `--gpu-layers 99` 可改用自动专家放置。
 
 ```sh
-./build/slave-cli generate \
+./build/qwenedge-cli generate \
   --model "$HOME/Models/gguf/Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf" \
   --gpu-layers 99 --ctx 512 --chat --prompt "法国的首都是哪里？只回答城市名。" --tokens 16
 ```
@@ -69,7 +69,7 @@ MoE 默认按 Metal 工作集选择放置。在 16 GB M6 上运行上述 35B 组
 下面的命令打开 Qwen3.6 的 IQ3_S 目标模型和配套 BF16 DFlash 草稿。路径可换成自己的 GGUF 文件。
 
 ```sh
-build/slave-cli generate --model Qwen3.6-35B-A3B-UD-IQ3_S.gguf --draft Qwen3.6-35B-A3B-DFlash-bf16.gguf --chat --prompt "为什么总能看到月球的同一面？" --tokens 96
+build/qwenedge-cli generate --model Qwen3.6-35B-A3B-UD-IQ3_S.gguf --draft Qwen3.6-35B-A3B-DFlash-bf16.gguf --chat --prompt "为什么总能看到月球的同一面？" --tokens 96
 ```
 
 | 用途 | 参数 |
@@ -82,14 +82,14 @@ build/slave-cli generate --model Qwen3.6-35B-A3B-UD-IQ3_S.gguf --draft Qwen3.6-3
 | 使用 MTP | 有内置 MTP 头时省略 `--draft`，独立 MTP 头通过 `--draft FILE` 指定。缺少草稿权重和内置头时使用历史文本提议。 |
 | 控制投机宽度 | `--draft-tokens N` 设置每轮草稿上限。支持的驻 GPU 或混合专家路径上，DFlash 默认在 Metal 提议 2 个、在 CUDA 提议 5 个，[Qwen4 DFlash2](docs/dflash2-qwen4.md) 默认提议 7 个。 |
 
-`slave-cli inspect MODEL.gguf` 查看架构、张量与量化类型。分片模型传入首个分片。`slave-cli generate --help` 列出生成参数。
+`qwenedge-cli inspect MODEL.gguf` 查看架构、张量与量化类型。分片模型传入首个分片。`qwenedge-cli generate --help` 列出生成参数。
 
 ### 采样和投机验证
 
-`slave-cli generate` 默认为 `--greedy 1`。要从目标模型的概率分布抽样，可使用以下命令。
+`qwenedge-cli generate` 默认为 `--greedy 1`。要从目标模型的概率分布抽样，可使用以下命令。
 
 ```bash
-slave-cli generate --model MODEL.gguf --prompt "你好" --greedy 0 --temperature 0.8 --top-k 40 --min-p 0.05 --top-p 0.95 --repeat-penalty 1.1 --seed 42
+qwenedge-cli generate --model MODEL.gguf --prompt "你好" --greedy 0 --temperature 0.8 --top-k 40 --min-p 0.05 --top-p 0.95 --repeat-penalty 1.1 --seed 42
 ```
 
 - 省略 `--greedy` 时，设置温度、top-k、min-p、top-p 中任意一项会启用采样。显式 `--greedy 1` 或温度为 0 时执行贪心。单独传入种子或重复惩罚不切换模式。
@@ -124,7 +124,7 @@ Metal 上的 Qwen4 FP16 QSA 可在常驻 KV 和 SSD KV 下共用分组 Prefill�
 下面的 PowerShell 命令为 Qwen3.6 配置专家缓存和 MTP。CLI 在标准错误中分别报告 Prefill 和 Decode 耗时。
 
 ```powershell
-& .\build\release\slave-cli.exe generate `
+& .\build\release\qwenedge-cli.exe generate `
   --model 'D:\models\Qwen3.6-35B-A3B-MTP-UD-IQ3_S.gguf' `
   --prompt 'Explain why the square root of two is irrational.' --chat --thinking `
   --ctx 10240 --ubatch 2048 --tokens 512 --draft-tokens 3 `
@@ -139,7 +139,7 @@ GPU MTP 草稿头词表 Tile 裁剪默认自动开启（CUDA 默认选取 256 �
 Qwen4-35B-A3B 的 `qwen4exp` 路径支持四路超连接、Gated DeltaNet、稀疏注意力、PLE 和内置 MTP，并将草稿与验证合并为单张 CUDA Graph 重放。将两片 GGUF 放在同一目录，只传入第一片。下面是在 8 GiB RTX 5060 Laptop 上运行内置 MTP 与动态专家缓存的示例。
 
 ```powershell
-& .\build\release\slave-cli.exe generate `
+& .\build\release\qwenedge-cli.exe generate `
   --model 'D:\models\Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf' `
   --prompt 'Explain why the square root of two is irrational.' --chat --thinking `
   --ctx 10240 --ubatch 2048 --tokens 512 --draft-tokens 3 `
@@ -151,17 +151,17 @@ Qwen4-35B-A3B 的 `qwen4exp` 路径支持四路超连接、Gated DeltaNet、稀�
 
 草稿置信度截断默认关闭。使用 DFlash2 时可通过 `--draft-min-p P` 指定累计置信度阈值，详见[自动性能策略](docs/automatic-performance-policy.md)。动态专家缓存的离线和在线调优共同选择显存槽位布局与 $(p, c) = (\text{跨层预取数}, \text{CPU 冷未命中分流上限})$。
 
-1. **离线硬件感知调优（`slave-autotune` / `slave-cli autotune` / `tools/硬件感知调优.ps1`）**：加载一次模型后自动探测可用显存与 CPU 核心数，扣除指定 `--ctx` 的 KV/递归状态与计算图安全余量自动测算 `--pin-expert-layers` 和 `--gpu-experts`；随后通过单次轨迹与硬件微探针采样标定设备耗时模型，在毫秒级有状态 C++ 缓存模拟器上穷举二维 $(p, c)$ 网格，并自动展示预测排名前 10 项。调优器选取最多 3 个候选，加上 `(0, 0)` 和初始策略，去重后在同一进程中分别生成最多 160 个 token 复验，导出调优配置 JSON。
+1. **离线硬件感知调优（`qwenedge-autotune` / `qwenedge-cli autotune` / `tools/硬件感知调优.ps1`）**：加载一次模型后自动探测可用显存与 CPU 核心数，扣除指定 `--ctx` 的 KV/递归状态与计算图安全余量自动测算 `--pin-expert-layers` 和 `--gpu-experts`；随后通过单次轨迹与硬件微探针采样标定设备耗时模型，在毫秒级有状态 C++ 缓存模拟器上穷举二维 $(p, c)$ 网格，并自动展示预测排名前 10 项。调优器选取最多 3 个候选，加上 `(0, 0)` 和初始策略，去重后在同一进程中分别生成最多 160 个 token 复验，导出调优配置 JSON。
 2. **两级在线参数搜索**。CUDA 动态专家缓存默认开启在线搜索。使用 `--no-online-tune` 可以固定当前参数。运行时在 CUDA Graph 内采样跨流硬件时钟，更新成本模型。当 $c = 0$ 时，程序定期检查 CPU 争用是否缓解。请求间或请求内吞吐下降 $\ge 30\%$ 时，程序会触发有状态重放，并更新设备端的 $(p, c)$。
 
 ```powershell
-cmake --build build\release --target slave-autotune slave-cli
+cmake --build build\release --target qwenedge-autotune qwenedge-cli
 
 & .\tools\硬件感知调优.ps1 `
   --model 'D:\models\Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf' `
   --ctx 10240 --output 'build\release\hardware-tune.json'
 
-& .\build\release\slave-cli.exe generate `
+& .\build\release\qwenedge-cli.exe generate `
   --model 'D:\models\Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf' `
   --tune-profile 'build\release\hardware-tune.json' --ctx 10240 `
   --prompt 'Explain why the square root of two is irrational.' --chat --tokens 256
@@ -169,13 +169,13 @@ cmake --build build\release --target slave-autotune slave-cli
 
 ## C 接口
 
-公开入口在 [inference.h](include/slave/inference.h)。用 `slave_default_options()` 初始化参数，通过 `slave_session_open` 打开模型，连续调用 `slave_session_append` 可以复用已提交的 KV、递归状态和计算图，最后调用 `slave_session_close`。token 回调同时提供 ID 和 UTF-8 字节，放置和草稿截断策略通过回调接入。只生成一次可调用 `slave_generate`。CMake 链接目标为 `slave_inference`。
+公开入口在 [inference.h](include/qwenedge/inference.h)。用 `qwenedge_default_options()` 初始化参数，通过 `qwenedge_session_open` 打开模型，连续调用 `qwenedge_session_append` 可以复用已提交的 KV、递归状态和计算图，最后调用 `qwenedge_session_close`。token 回调同时提供 ID 和 UTF-8 字节，放置和草稿截断策略通过回调接入。只生成一次可调用 `qwenedge_generate`。CMake 链接目标为 `qwenedge_inference`。
 
 从开发版迁移时，CLI 的 `--cpu-experts` 和 C 配置的 `cpu_experts` 分别改为 `--gpu-experts 0` 和 `gpu_experts = 0`。
 
 ## 第三方代码与许可
 
-Slave 参考和修改了 [Splash](https://github.com/incoai/splash/tree/fff7d4e0e6ad34ffb47ed743f824c5727e7915dd) 的部分实现，适用 [Apache License 2.0](cmake/LICENSE.Apache-2.0.txt)。下表列出来源和 Slave 的主要改动。
+QwenEdge 参考和修改了 [Splash](https://github.com/incoai/splash/tree/fff7d4e0e6ad34ffb47ed743f824c5727e7915dd) 的部分实现，适用 [Apache License 2.0](cmake/LICENSE.Apache-2.0.txt)。下表列出来源和 QwenEdge 的主要改动。
 
 | 模块 | 参考实现与本地改动 |
 |---|---|
@@ -186,7 +186,7 @@ Slave 参考和修改了 [Splash](https://github.com/incoai/splash/tree/fff7d4e0
 | [权重打包](src/model/dflash_affine.hpp)与[投影](src/backend/metal/dflash_mpp.metal) | 参考 AF4G64、`gguf_repack.metal`、`gguf_matrix_tile.h`、`gguf_float.metal` 和 `sgmatrix.h`。适配 BF16 草稿投影、Q8_0 和 Q6_K 无损重排、少行矩阵乘及 FP32 路由。 |
 | [专家权重](src/model/expert_quant_layout.h)与[Metal 解码](src/backend/metal/expert_planes.metal) | 参考量化表、分块反量化和分组专家输出。保留六种专家格式，IQ3_S 每 256 个权重仍占 110 字节，计算采用 FP16 操作数和 FP32 输出。 |
 | [专家槽位](src/offload/slot_recycler.cpp) | 将 `SlotRecycler` 的自适应替换策略接入固定容量的物理缓存池，保护当前路由和预取中的槽位，沿用预填阶段的容量下限。 |
-| [预填](src/backend/metal/prefill_mpp.metal)、[稀疏注意力](src/backend/metal/qsa_grouped.metal)与 [GDN](src/backend/metal/round.metal) | 参考权重分块、`sparse_attention_tile.h`、GDN 行分区与延迟状态合并。使用 Slave 的 GGUF 布局、FP32 状态和接受路径记录。 |
+| [预填](src/backend/metal/prefill_mpp.metal)、[稀疏注意力](src/backend/metal/qsa_grouped.metal)与 [GDN](src/backend/metal/round.metal) | 参考权重分块、`sparse_attention_tile.h`、GDN 行分区与延迟状态合并。使用 QwenEdge 的 GGUF 布局、FP32 状态和接受路径记录。 |
 | [Metal 命令重放](src/backend/metal/replay.mm) | 参考 `host_step_wait`、`HostSteps::stepReturned` 和 `HostStepRunner` 的同步顺序，在提交消费命令后释放等待。 |
 
 专家解码表还使用了 llama.cpp 的量化数据。[构建脚本](cmake/gguf.cmake)将其 MIT 许可复制到构建目录的 `LICENSE.ggml.txt`。

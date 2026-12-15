@@ -26,7 +26,7 @@ struct ggml_tensor;
 struct ggml_metal_buffer_id;
 bool sm_record_expert(const struct ggml_tensor *, const struct ggml_metal_buffer_id *);
 bool sm_plan_submit(id<MTLCommandBuffer>);
-void slave_metal_event(struct ggml_metal_encoder *, id<MTLSharedEvent>, uint64_t, bool);
+void qwenedge_metal_event(struct ggml_metal_encoder *, id<MTLSharedEvent>, uint64_t, bool);
 void sm_expert_scope_begin(id<MTLCommandQueue>, NSMutableArray *, id<MTLCommandBuffer>);
 id<MTLCommandBuffer> sm_expert_scope_end(void);
 void sm_expert_scope_submit(id<MTLCommandBuffer>);
@@ -36,7 +36,7 @@ void sm_hoststep_wait_submitted(id<MTLCommandBuffer>);
 id<MTLComputePipelineState> sm_hoststep_wait_pipeline(id<MTLDevice>);
 void sm_expert_event_wait(struct ggml_metal_encoder *, id<MTLSharedEvent>, uint64_t,
                           id<MTLComputePipelineState>, id<MTLBuffer>, size_t, id<MTLSharedEvent> publication);
-void *slave_metal_native_encoder(struct ggml_metal_encoder *);
+void *qwenedge_metal_native_encoder(struct ggml_metal_encoder *);
 #endif
 #ifdef __cplusplus
 }

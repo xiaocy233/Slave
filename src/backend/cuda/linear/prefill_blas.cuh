@@ -2,15 +2,15 @@
 // Included at the end of the pinned GGML CUDA backend so preparation and inference
 // use the same device, stream, cuBLAS handle and math mode.
 extern "C" {
-GGML_BACKEND_API void slave_cuda_prepare_prefill_blas(ggml_backend_t backend, int hidden, int heads, int experts);
+GGML_BACKEND_API void qwenedge_cuda_prepare_prefill_blas(ggml_backend_t backend, int hidden, int heads, int experts);
 }
 
-extern "C" void slave_cuda_prepare_prefill_blas(ggml_backend_t backend, int hidden, int heads, int experts) {
+extern "C" void qwenedge_cuda_prepare_prefill_blas(ggml_backend_t backend, int hidden, int heads, int experts) {
     auto *ctx = static_cast<ggml_backend_cuda_context *>(backend->context);
     ggml_cuda_set_device(ctx->device);
     const auto handle = ctx->cublas_handle();
     const auto stream = ctx->stream();
-    constexpr int tokens = slave::native::warmup_rows;
+    constexpr int tokens = qwenedge::native::warmup_rows;
     // Only a bounded temporary allocation is useful for optional preparation.
     constexpr size_t max_elements = (32u << 20) / sizeof(float);
     const size_t rows = std::max(heads, experts);

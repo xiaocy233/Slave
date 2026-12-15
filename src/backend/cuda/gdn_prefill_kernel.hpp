@@ -2,7 +2,7 @@
 #include <cstddef>
 #include <cuda_runtime_api.h>
 
-namespace slave::native {
+namespace qwenedge::native {
 struct GdnPrefillInput {
     const float *qkv, *conv, *history;
     const int *back;
@@ -15,4 +15,4 @@ void gdn_prefill_prepare_cuda(const GdnPrefillInput &, void *scratch, cudaStream
 void gdn_prefill_finish_cuda(const GdnPrefillInput &, const float *initial, const float *gate, int gate_stride,
                              const float *norm, void *scratch, float *out, float *next_state, float *next_history,
                              bool sigmoid, cudaStream_t);
-} // namespace slave::native
+} // namespace qwenedge::native

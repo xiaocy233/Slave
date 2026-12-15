@@ -15,7 +15,7 @@
 #include <intrin.h>
 #endif
 
-namespace slave::native {
+namespace qwenedge::native {
 namespace {
 // Keep the reference kernel's eight integer accumulators, fused operations and
 // horizontal sum. Speculative widths then see the same scores even at a tie.
@@ -50,7 +50,7 @@ const CodeTables &tables() {
     return value;
 }
 #if defined(_MSC_VER)
-#define SLAVE_WIDE
+#define QWENEDGE_WIDE
 bool has_expert_vnni() {
     int regs[4];
     __cpuid(regs, 1);
@@ -60,13 +60,13 @@ bool has_expert_vnni() {
     return (unsigned(regs[1]) & needed) == needed && (regs[2] & (1 << 11));
 }
 #elif defined(__GNUC__)
-#define SLAVE_WIDE __attribute__((target("f16c,bmi2,avx512f,avx512bw,avx512dq,avx512vnni")))
+#define QWENEDGE_WIDE __attribute__((target("f16c,bmi2,avx512f,avx512bw,avx512dq,avx512vnni")))
 bool has_expert_vnni() {
     return __builtin_cpu_supports("f16c") && __builtin_cpu_supports("avx512bw") && __builtin_cpu_supports("avx512dq") &&
            __builtin_cpu_supports("avx512vnni") && __builtin_cpu_supports("bmi2");
 }
 #endif
-#ifdef SLAVE_WIDE
+#ifdef QWENEDGE_WIDE
 #include "raw_expert_vnni.hpp"
 #endif
 
@@ -85,16 +85,16 @@ template <bool Iq2> class Packed final : public PackedExperts {
     std::unique_ptr<RowBlock[]> data;
     std::unique_ptr<Codes[]> codes;
     static constexpr int ahead = 8;
-#ifdef SLAVE_WIDE
+#ifdef QWENEDGE_WIDE
     const bool wide = has_expert_vnni();
 #endif
-#ifdef SLAVE_WIDE
+#ifdef QWENEDGE_WIDE
     struct alignas(64) WideInput {
         int8_t q[4][64];
         int16_t correction[4][32];
     };
     template <int N, bool Fused = false>
-    SLAVE_WIDE void dot_wide(int expert, const block_q8_K *const *x, float *const *out,
+    QWENEDGE_WIDE void dot_wide(int expert, const block_q8_K *const *x, float *const *out,
                              int begin, int end, const Packed *up = nullptr) const {
         static thread_local std::vector<WideInput> inputs;
         inputs.resize(N * blocks);
@@ -270,7 +270,7 @@ template <bool Iq2> class Packed final : public PackedExperts {
         }
     }
     template <int N> void run(int expert, const block_q8_K *const *x, float *const *out, int begin, int end) const {
-#ifdef SLAVE_WIDE
+#ifdef QWENEDGE_WIDE
         if (wide)
             return dot_wide<N>(expert, x, out, begin, end);
 #endif
@@ -293,7 +293,7 @@ template <bool Iq2> class Packed final : public PackedExperts {
     }
     bool gate_up(const PackedExperts &other, int expert, int count, const void *const *activations,
                  float *const *out, int begin, int end) const override {
-#ifdef SLAVE_WIDE
+#ifdef QWENEDGE_WIDE
         if (wide) {
             const auto *up = static_cast<const Packed *>(&other);
             const block_q8_K *x[4];
@@ -322,7 +322,7 @@ template <bool Iq2> class Packed final : public PackedExperts {
 } // namespace
 RawExpertOps raw_expert_ops(ggml_type gate, ggml_type up, ggml_type down, int width, int inner) {
     RawExpertOps ops;
-#ifdef SLAVE_WIDE
+#ifdef QWENEDGE_WIDE
     if (width == 2048 && inner == 512 && has_expert_vnni()) {
         if (gate == GGML_TYPE_IQ2_S && up == GGML_TYPE_IQ2_S) {
             ops.gate = raw_gate_up_rows;
@@ -360,11 +360,11 @@ std::unique_ptr<PackedExperts> pack_experts(const ggml_tensor &t, CpuPool &pool,
 ggml_from_float_t expert_quantizer(ggml_type t) {
     return t == GGML_TYPE_Q8_K ? quantize_q8_k_exact : ggml_get_type_traits_cpu(t)->from_float;
 }
-} // namespace slave::native
+} // namespace qwenedge::native
 #else
-namespace slave::native {
+namespace qwenedge::native {
 RawExpertOps raw_expert_ops(ggml_type, ggml_type, ggml_type, int, int) { return {}; }
 std::unique_ptr<PackedExperts> pack_experts(const ggml_tensor &, CpuPool &, size_t &) { return {}; }
 ggml_from_float_t expert_quantizer(ggml_type t) { return ggml_get_type_traits_cpu(t)->from_float; }
-} // namespace slave::native
+} // namespace qwenedge::native
 #endif

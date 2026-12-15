@@ -5,7 +5,7 @@
 #include "vecdotq.cuh"
 #include "expert_cache.cuh"
 
-namespace slave::native {
+namespace qwenedge::native {
 
 struct MatrixView {
     const char *bytes;
@@ -879,4 +879,4 @@ __global__ void reduce_all_routed(const float *part, int top, int width, float *
     y[size_t(token) * width + col] = sum;
 }
 
-} // namespace slave::native
+} // namespace qwenedge::native

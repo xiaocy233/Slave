@@ -1,7 +1,7 @@
 #pragma once
 #include "ggml.h"
 
-namespace slave::native {
+namespace qwenedge::native {
 constexpr int sample_rows = 16;
 constexpr int proposal_support = 16;
 
@@ -34,4 +34,4 @@ ggml_tensor *cuda_sample_dflash(ggml_context *, ggml_tensor *lattice, ggml_tenso
                                 ggml_tensor *probabilities, int rows);
 ggml_tensor *cuda_sample_mtp(ggml_context *, ggml_tensor *logits, ggml_tensor *config,
                              ggml_tensor *probabilities, ggml_tensor *tiles, int tile_width);
-} // namespace slave::native
+} // namespace qwenedge::native

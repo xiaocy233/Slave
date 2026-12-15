@@ -3,16 +3,16 @@ if(CMAKE_HOST_APPLE AND (NOT CMAKE_SYSTEM_NAME OR CMAKE_SYSTEM_NAME STREQUAL "Da
     set(CMAKE_OSX_SYSROOT macosx CACHE STRING "Apple SDK")
     set(CMAKE_OSX_DEPLOYMENT_TARGET 26.0 CACHE STRING "Minimum macOS version")
 endif()
-project(slave VERSION 0.1.0 LANGUAGES CXX)
+project(QwenEdge VERSION 0.1.0 LANGUAGES CXX)
 
 if(APPLE)
     set(cuda_default OFF)
 else()
     set(cuda_default ON)
 endif()
-option(SLAVE_ENABLE_CUDA "Build the NVIDIA inference backend" ${cuda_default})
-option(SLAVE_ENABLE_METAL "Build the Apple silicon Metal inference backend" ${APPLE})
-if(SLAVE_ENABLE_METAL AND (NOT CMAKE_SYSTEM_NAME STREQUAL "Darwin" OR SLAVE_ENABLE_CUDA))
+option(QWENEDGE_ENABLE_CUDA "Build the NVIDIA inference backend" ${cuda_default})
+option(QWENEDGE_ENABLE_METAL "Build the Apple silicon Metal inference backend" ${APPLE})
+if(QWENEDGE_ENABLE_METAL AND (NOT CMAKE_SYSTEM_NAME STREQUAL "Darwin" OR QWENEDGE_ENABLE_CUDA))
     message(FATAL_ERROR "The Metal backend requires macOS and a build without CUDA")
 endif()
 set(CMAKE_CXX_STANDARD 20)
@@ -23,7 +23,7 @@ if(MSVC)
 endif()
 find_package(Threads REQUIRED)
 
-if(SLAVE_ENABLE_CUDA)
+if(QWENEDGE_ENABLE_CUDA)
     if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
         set(CMAKE_CUDA_ARCHITECTURES 120-real)
     endif()
@@ -31,7 +31,7 @@ if(SLAVE_ENABLE_CUDA)
     find_package(CUDAToolkit REQUIRED)
 endif()
 
-add_library(slave_inference STATIC
+add_library(qwenedge_inference STATIC
     src/runtime/api.cpp
     src/runtime/generate.cpp
     src/model/model.cpp
@@ -46,15 +46,16 @@ add_library(slave_inference STATIC
     src/graph/dflash_lookup.cpp
     src/model/chat_tools.cpp
     src/model/vocab.cpp)
-target_include_directories(slave_inference PUBLIC include PRIVATE src)
-target_link_libraries(slave_inference PRIVATE Threads::Threads)
+target_include_directories(qwenedge_inference PUBLIC include PRIVATE src)
+target_link_libraries(qwenedge_inference PRIVATE Threads::Threads)
 
-add_executable(slave-cli cli/main.cpp cli/command.cpp)
-target_include_directories(slave-cli PRIVATE src)
-add_executable(slave-autotune tools/autotune_main.cpp cli/command.cpp)
-target_include_directories(slave-autotune PRIVATE src cli)
+add_executable(qwenedge-cli cli/main.cpp cli/command.cpp)
+target_include_directories(qwenedge-cli PRIVATE src)
+target_compile_definitions(qwenedge-cli PRIVATE QWENEDGE_VERSION="${PROJECT_VERSION}")
+add_executable(qwenedge-autotune tools/autotune_main.cpp cli/command.cpp)
+target_include_directories(qwenedge-autotune PRIVATE src cli)
 if(MINGW)
-    target_link_options(slave-cli PRIVATE -municode)
-    target_link_options(slave-autotune PRIVATE -municode)
+    target_link_options(qwenedge-cli PRIVATE -municode)
+    target_link_options(qwenedge-autotune PRIVATE -municode)
 endif()
 include(cmake/gguf.cmake)

@@ -8,7 +8,7 @@
 #include <immintrin.h>
 #endif
 
-namespace slave {
+namespace qwenedge {
 namespace {
 template<class T>
 void wait_ticket(const std::atomic<T> &ticket, T seen, int spins, std::atomic<bool> *sleeping = nullptr) {
@@ -115,4 +115,4 @@ void CpuPool::worker(std::size_t index) {
             remaining_.notify_one();
     }
 }
-}  // namespace slave
+}  // namespace qwenedge

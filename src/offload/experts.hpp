@@ -3,9 +3,9 @@
 #include "offload/tune_types.hpp"
 #include "expert_budget.hpp"
 #include "codebook_placement.hpp"
-#include "slave/inference.h"
+#include "qwenedge/inference.h"
 #include <vector>
-namespace slave::native {
+namespace qwenedge::native {
 struct LayerCacheSnapshot {
     int layer = 0;
     int total_experts = 0;
@@ -65,8 +65,8 @@ class Experts {
     virtual int pause_for_prefill(int) { return 0; }
     virtual void resume_after_prefill(int, ggml_backend_t) {}
     virtual void check() const = 0;
-    virtual void stats(slave_result &) const = 0;
-    virtual void place(const slave_callbacks &, int round) = 0;
+    virtual void stats(qwenedge_result &) const = 0;
+    virtual void place(const qwenedge_callbacks &, int round) = 0;
     virtual void live_rows(int count) = 0;
     virtual void decode_io(bool) {}
     virtual bool supports_autotune() const { return false; }
@@ -95,14 +95,14 @@ class Experts {
     virtual void capture_cache_snapshot(std::vector<LayerCacheSnapshot> &out) const { out.clear(); }
     virtual void reset_dynamic_cache() {}
 };
-#ifdef SLAVE_HAS_METAL
+#ifdef QWENEDGE_HAS_METAL
 size_t metal_host_reclaimable_bytes(size_t page);
 inline constexpr int metal_min_staged_rows = 64;
 std::unique_ptr<Experts> make_metal_experts(const Weights &, ggml_backend_t, int capacity, int threads, int rows,
                                             bool movable, int prefetch, int cpu_cap, bool staging,
                                             const MeasureExpertGraphs &, const ExpertBudget &, bool build_miss_grid = false);
 #endif
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
 ExpertBudget cuda_expert_budget(std::optional<size_t> requested);
 std::unique_ptr<Experts> make_experts(const Weights &, int layers, int used, int resident, int threads,
                                       int max_rows, bool movable, int prefetch, int cpu_cap,
@@ -110,4 +110,4 @@ std::unique_ptr<Experts> make_experts(const Weights &, int layers, int used, int
                                       const ExpertBudget &, int requested_pin_layers = -1,
                                       CodebookPlacement *codebooks = nullptr);
 #endif
-} // namespace slave::native
+} // namespace qwenedge::native

@@ -3,7 +3,7 @@
 #include <algorithm>
 #include <stdexcept>
 
-namespace slave::native {
+namespace qwenedge::native {
 namespace {
 constexpr RoutedWeights qwen_experts{"ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"};
 constexpr ChatFormat qwen_chat{"<|im_start|>", "<|im_end|>", "<|endoftext|>",
@@ -120,4 +120,4 @@ int Shape::warmup_layers() const {
         ++count;
     return count == limit ? 1 : count + 1;
 }
-} // namespace slave::native
+} // namespace qwenedge::native

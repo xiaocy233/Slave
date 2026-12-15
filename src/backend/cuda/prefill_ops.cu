@@ -3,7 +3,7 @@
 #include "prefill_ops.hpp"
 #include <cstring>
 
-namespace slave::native {
+namespace qwenedge::native {
 namespace {
 void require_cuda(ggml_tensor *, int, int, void *) { GGML_ABORT("Prefill operation requires CUDA"); }
 
@@ -74,8 +74,8 @@ ggml_tensor *hc_prefill_norm(ggml_context *c, ggml_tensor *x, ggml_tensor *scale
         *combined = ggml_view_3d(c, t, width, branches, rows, width * 4, width * branches * 4, 0);
     normalized = ggml_view_3d(c, t, width, branches, rows, width * 4, width * branches * 4, combined ? plane : 0);
     std::memcpy(t->op_params + 6, &eps, sizeof eps);
-    slave_cuda_attach(t, launch_norm, nullptr);
+    qwenedge_cuda_attach(t, launch_norm, nullptr);
     ggml_set_name(t, "hc_prefill_norm");
     return t;
 }
-} // namespace slave::native
+} // namespace qwenedge::native

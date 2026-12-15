@@ -7,7 +7,7 @@
 #include <sstream>
 #include <stdexcept>
 
-namespace slave {
+namespace qwenedge {
 namespace {
 
 using ordered_json = nlohmann::ordered_json;
@@ -641,7 +641,7 @@ std::string format_parsed_output_json(const ParsedOutput &parsed, int32_t prompt
     const double decode_s = decode_ms / 1000.0;
     tim["prompt_per_second"] = (prompt_tokens > 0 && prompt_s > 0.0) ? ordered_json(prompt_tokens / prompt_s)
                                                                      : ordered_json(nullptr);
-    // In Slave, token #1 is produced by prefill (at `first`), and the remaining (generated - 1) tokens are produced
+    // In QwenEdge, token #1 is produced by prefill (at `first`), and the remaining (generated - 1) tokens are produced
     // during `decode_ms` (`end - first`). Also expose both exact decode_tokens (generated - 1) and total completion count.
     const int32_t decode_tokens = std::max<int32_t>(0, generated_tokens - 1);
     tim["decode_tokens"] = decode_tokens;
@@ -652,4 +652,4 @@ std::string format_parsed_output_json(const ParsedOutput &parsed, int32_t prompt
 }
 
 } // namespace native
-} // namespace slave
+} // namespace qwenedge

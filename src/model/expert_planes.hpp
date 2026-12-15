@@ -7,7 +7,7 @@
 #include <stdexcept>
 #include <vector>
 #include <sys/stat.h>
-namespace slave::native::expert_planes {
+namespace qwenedge::native::expert_planes {
 inline constexpr int tensor_tag=0x53504c31;
 inline constexpr const ExpertPlaneLayout *layout(ggml_type type) {
     switch (type) {
@@ -63,11 +63,27 @@ inline std::vector<uint8_t>pack(const void*source,ggml_type type,uint32_t K,uint
  }
  return out;
 }
-struct CacheHeader {char magic[16];uint64_t source_bytes,mtime_sec,mtime_nsec;uint64_t reserved[3];};
-inline CacheHeader header(const struct stat&s){CacheHeader h{};std::memcpy(h.magic,"SLAVE-EXPERT-P1",15);h.source_bytes=s.st_size;h.mtime_sec=s.st_mtimespec.tv_sec;h.mtime_nsec=s.st_mtimespec.tv_nsec;return h;}
+struct CacheHeader {
+    char magic[16];
+    uint64_t source_bytes, mtime_sec, mtime_nsec;
+    uint64_t reserved[3];
+};
+static_assert(sizeof(CacheHeader) == 64);
+
+inline CacheHeader header(const struct stat &s) {
+    constexpr char magic[] = "QWENEDGE-EXP-P1";
+    CacheHeader h{};
+    static_assert(sizeof(magic) <= sizeof(h.magic));
+    std::memcpy(h.magic, magic, sizeof(magic));
+    h.source_bytes = s.st_size;
+    h.mtime_sec = s.st_mtimespec.tv_sec;
+    h.mtime_nsec = s.st_mtimespec.tv_nsec;
+    return h;
+}
+
 inline std::filesystem::path cache_path(const std::string &source) {
     const auto p = std::filesystem::path(source);
-    return p.parent_path() / ".slave-expert-planes-v1" / p.filename();
+    return p.parent_path() / ".qwenedge-expert-planes-v1" / p.filename();
 }
 // Prepare once per shard; readers only see atomically published complete files.
 void prepare_cache(const std::string &source);

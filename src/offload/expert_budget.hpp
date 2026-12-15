@@ -7,7 +7,7 @@
 #include <optional>
 #include <stdexcept>
 
-namespace slave::native {
+namespace qwenedge::native {
 class Experts;
 
 // Both readings use the same device API. The override is a startup allowance,
@@ -17,7 +17,7 @@ struct ExpertBudget {
     bool user_specified = false;
     static ExpertBudget from_device(size_t free, size_t total, std::optional<size_t> requested) {
         if (!total) throw std::runtime_error("Could not query device memory for expert placement");
-#ifdef SLAVE_HAS_METAL
+#ifdef QWENEDGE_HAS_METAL
         constexpr size_t reserve = size_t{256} << 20;
 #else
         constexpr size_t reserve = size_t{200} << 20;
@@ -76,4 +76,4 @@ inline void log_expert_budget(const char *backend, int slots, size_t limit, Expe
                  backend, slots, limit, w.committed, w.weights, w.state, a.resident, a.staging, w.mtp_released,
                  w.prefill, w.short_prefill, w.decode, p.prefill, p.decode, p.growth);
 }
-} // namespace slave::native
+} // namespace qwenedge::native

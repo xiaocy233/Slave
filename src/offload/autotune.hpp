@@ -8,7 +8,7 @@
 #include <string>
 #include <vector>
 
-namespace slave::native {
+namespace qwenedge::native {
 
 struct PolicyPair {
     int prefetch = 0;
@@ -257,4 +257,4 @@ class AutotuneController {
     int steady_rounds_ = 0;
 };
 
-} // namespace slave::native
+} // namespace qwenedge::native

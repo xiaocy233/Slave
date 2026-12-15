@@ -3,7 +3,7 @@
 #include "iq_moe.h"
 #include <string>
 
-namespace slave::native {
+namespace qwenedge::native {
 namespace {
 void check(cudaError_t status) {
     if (status != cudaSuccess)
@@ -43,7 +43,7 @@ struct ResidentExperts final : GpuMoe {
                            3 + int(active_rows != nullptr) + int(q8 != nullptr), misplaced, 1, nullptr);
         node->op_params[6] = active_rows != nullptr;
         node->op_params[7] = q8 != nullptr;
-        slave_cuda_attach(node, launch, const_cast<IqExpertWeights *>(&layers[i]));
+        qwenedge_cuda_attach(node, launch, const_cast<IqExpertWeights *>(&layers[i]));
         ggml_set_name(node, "routed_iq_experts");
         ggml_backend_sched_set_tensor_backend(sched, node, dev);
         return ggml_view_2d(c, node, k, n, k * sizeof(float), 0);
@@ -79,4 +79,4 @@ std::unique_ptr<GpuMoe> prepare_gpu_moe(const Weights &w, int layers) {
         return {};
     return out;
 }
-} // namespace slave::native
+} // namespace qwenedge::native

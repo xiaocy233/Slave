@@ -1,8 +1,8 @@
 #pragma once
 #include "model/model.hpp"
 
-namespace slave::native {
-#ifdef SLAVE_HAS_CUDA
+namespace qwenedge::native {
+#ifdef QWENEDGE_HAS_CUDA
 bool supports_dense_q6();
 bool dense_q6_weight(const Tensor *weight);
 Tensor *dense_indexed_vocabulary(ggml_context *, Tensor *weight, Tensor *q8, Tensor *ids, int tile_width);
@@ -24,4 +24,4 @@ Tensor *vocabulary_tile_ids(ggml_context *, Tensor *tiles, int width);
 Tensor *vocabulary_subset(ggml_context *, Tensor *weight, Tensor *q8, Tensor *tiles, int width);
 Tensor *vocabulary_token(ggml_context *, Tensor *local, Tensor *tiles, int width);
 #endif
-} // namespace slave::native
+} // namespace qwenedge::native

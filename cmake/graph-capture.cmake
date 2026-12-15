@@ -1,5 +1,5 @@
 # Adapt only this build's copy of the pinned CUDA backend.
-function(slave_graph_replace before after)
+function(qwenedge_graph_replace before after)
     string(FIND "${code}" "${before}" found)
     if(found EQUAL -1)
         message(FATAL_ERROR "The pinned CUDA Graph implementation has changed")
@@ -8,23 +8,23 @@ function(slave_graph_replace before after)
     set(code "${result}" PARENT_SCOPE)
 endfunction()
 
-slave_graph_replace([=[static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {]=]
+qwenedge_graph_replace([=[static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {]=]
 [=[static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
     for (int i = 0; i < cgraph->n_nodes; ++i)
-        if (!slave_cuda_capture_supported(cgraph->nodes[i])) return false;]=])
+        if (!qwenedge_cuda_capture_supported(cgraph->nodes[i])) return false;]=])
 
 set(before [=[        const bool graph_compatible = ggml_cuda_graph_check_compability(cgraph);]=])
 set(after [=[        const char * tail = cgraph->n_nodes ? cgraph->nodes[cgraph->n_nodes - 1]->name : "";
-        const bool capture_first = std::strcmp(tail, "slave.capture.decode") == 0;
-        const bool stable_decode = cgraph->uid && (capture_first || std::strcmp(tail, "slave.uid.decode") == 0);
+        const bool capture_first = std::strcmp(tail, "qwenedge.capture.decode") == 0;
+        const bool stable_decode = cgraph->uid && (capture_first || std::strcmp(tail, "qwenedge.uid.decode") == 0);
         if (stable_decode && graph->uid == cgraph->uid && graph->warmup_complete && graph->instance) {
             CUDA_CHECK(cudaGraphLaunch(graph->instance, cuda_ctx->stream()));
             return GGML_STATUS_SUCCESS;
         }
         const bool first_decode = capture_first && stable_decode && graph->uid == 0 && !graph->graph && !graph->instance;
         const bool graph_compatible = ggml_cuda_graph_check_compability(cgraph);]=])
-slave_graph_replace("${before}" "${after}")
-slave_graph_replace([=[            const bool properties_changed = ggml_cuda_graph_update_required(cuda_ctx, cgraph);]=]
+qwenedge_graph_replace("${before}" "${after}")
+qwenedge_graph_replace([=[            const bool properties_changed = ggml_cuda_graph_update_required(cuda_ctx, cgraph);]=]
 [=[            bool properties_changed;
             if (stable_decode) {
                 // The scheduler publishes a fresh unique UID after it finishes splitting the graph.
@@ -36,11 +36,11 @@ slave_graph_replace([=[            const bool properties_changed = ggml_cuda_gra
             } else {
                 properties_changed = ggml_cuda_graph_update_required(cuda_ctx, cgraph);
             }]=])
-slave_graph_replace([=[    if (cgraph->uid != 0 &&
+qwenedge_graph_replace([=[    if (cgraph->uid != 0 &&
         cgraph->uid == graph->uid)]=] [=[    if (!graph->node_props.empty() && cgraph->uid != 0 &&
         cgraph->uid == graph->uid)]=])
-slave_graph_replace([=[                if (!properties_changed) {
+qwenedge_graph_replace([=[                if (!properties_changed) {
                     graph->warmup_complete = true;]=] [=[                if (first_decode || !properties_changed) {
                     graph->warmup_complete = true;]=])
-slave_graph_replace([=[        }
+qwenedge_graph_replace([=[        }
         if (cuda_graph_update_required) { // Update graph executable]=] [=[        } else if (cuda_graph_update_required) { // Update a previously instantiated graph executable]=])

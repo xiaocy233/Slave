@@ -5,7 +5,7 @@
 #include <cmath>
 #include <cstring>
 
-namespace slave::native {
+namespace qwenedge::native {
 namespace {
 using Tensor = ggml_tensor;
 void require_cuda(Tensor *, int, int, void *) { GGML_ABORT("CUDA tree node scheduled on CPU"); }
@@ -113,7 +113,7 @@ __global__ void branch_scores(const float *scores, const float *query, const flo
 Tensor *cuda_tree_path_peaks(ggml_context *c, Tensor *peaks, Tensor *path) {
     Tensor *args[]{peaks, path};
     auto *t = ggml_custom_4d(c, GGML_TYPE_F32, peaks->ne[0], 1, 1, 1, args, 2, require_cuda, 1, nullptr);
-    slave_cuda_attach(t, [](Tensor *y, cudaStream_t stream, void *) {
+    qwenedge_cuda_attach(t, [](Tensor *y, cudaStream_t stream, void *) {
         path_peaks<<<(y->ne[0] + 127) / 128, 128, 0, stream>>>(
             static_cast<const float *>(y->src[0]->data), static_cast<const int *>(y->src[1]->data),
             static_cast<float *>(y->data), int(y->ne[0]), int(y->src[1]->ne[0]));
@@ -123,7 +123,7 @@ Tensor *cuda_tree_path_peaks(ggml_context *c, Tensor *peaks, Tensor *path) {
 Tensor *cuda_tree_commit(ggml_context *c, Tensor *storage, Tensor *control, Tensor *table) {
     Tensor *args[]{storage,control,table};
     auto *t = ggml_custom_4d(c,GGML_TYPE_I32,1,1,1,1,args,3,require_cuda,1,nullptr);
-    slave_cuda_attach(t, [](Tensor *y, cudaStream_t stream, void *) {
+    qwenedge_cuda_attach(t, [](Tensor *y, cudaStream_t stream, void *) {
         commit_rows<<<y->src[2]->ne[1],256,0,stream>>>(static_cast<char *>(y->src[0]->data),
             static_cast<const int *>(y->src[1]->data), static_cast<const uint32_t *>(y->src[2]->data),
             static_cast<int *>(y->data));
@@ -134,7 +134,7 @@ Tensor *cuda_tree_mask(ggml_context *c, Tensor *pos, Tensor *tree, int window, i
     Tensor *args[]{pos,tree,selected};
     auto *t = ggml_custom_4d(c,GGML_TYPE_F16,window,ggml_nelements(pos),1,1,args,selected ? 3 : 2,require_cuda,1,nullptr);
     t->op_params[6] = sliding;
-    slave_cuda_attach(t, [](Tensor *y, cudaStream_t stream, void *) {
+    qwenedge_cuda_attach(t, [](Tensor *y, cudaStream_t stream, void *) {
         mask_rows<<<dim3((y->ne[0]+255)/256,y->ne[1]),256,0,stream>>>(
             static_cast<const int *>(y->src[0]->data), static_cast<const DFlashTreeRow *>(y->src[1]->data),
             y->src[2] ? static_cast<const uint16_t *>(y->src[2]->data) : nullptr,
@@ -152,7 +152,7 @@ Tensor *cuda_tree_index_scores(ggml_context *c, Tensor *scores, Tensor *q, Tenso
     const float theta = std::pow(base,-2.f/float(rot));
     std::memcpy(t->op_params+7,&eps,4);
     std::memcpy(t->op_params+14,&theta,4);
-    slave_cuda_attach(t, [](Tensor *y, cudaStream_t stream, void *) {
+    qwenedge_cuda_attach(t, [](Tensor *y, cudaStream_t stream, void *) {
         auto fp = [&](int i) { return static_cast<const float *>(y->src[i]->data); };
         float eps, theta;
         std::memcpy(&eps,y->op_params+7,4);
@@ -165,4 +165,4 @@ Tensor *cuda_tree_index_scores(ggml_context *c, Tensor *scores, Tensor *q, Tenso
     },nullptr);
     return t;
 }
-} // namespace slave::native
+} // namespace qwenedge::native

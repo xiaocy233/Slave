@@ -30,7 +30,7 @@
 #include <thread>
 #include <unistd.h>
 
-namespace slave::native {
+namespace qwenedge::native {
 size_t metal_host_reclaimable_bytes(size_t page) {
     vm_statistics64_data_t vm{};
     mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
@@ -536,7 +536,7 @@ struct Layer {
 
 void require_gpu(Tensor *, int, int, void *) { GGML_ABORT("Expert dispatch requires Metal"); }
 
-Tensor *dispatch(ggml_context *c, Layer &layer, slave_metal_op op, ggml_type type, int width, int rows,
+Tensor *dispatch(ggml_context *c, Layer &layer, qwenedge_metal_op op, ggml_type type, int width, int rows,
                  Tensor **sources, int count, int hidden, int top, int flag = 0) {
     auto *t = ggml_custom_4d(c, type, width, rows, 1, 1, sources, count, require_gpu, 1, nullptr);
     t->op_params[6] = op;
@@ -545,7 +545,7 @@ Tensor *dispatch(ggml_context *c, Layer &layer, slave_metal_op op, ggml_type typ
     t->op_params[9] = flag;
     auto *job = &layer.job;
     std::memcpy(t->op_params + 10, &job, sizeof(job));
-    t->op_params[14] = SLAVE_METAL_TAG;
+    t->op_params[14] = QWENEDGE_METAL_TAG;
     return t;
 }
 
@@ -2214,7 +2214,7 @@ class MetalExperts final : public Experts {
 
         dispatch_queue_attr_t qattr = dispatch_queue_attr_make_with_qos_class(
             DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
-        ple_queue = dispatch_queue_create("slave.metal.ple", qattr);
+        ple_queue = dispatch_queue_create("qwenedge.metal.ple", qattr);
         ple_group = dispatch_group_create();
 
         reserve_rows(max_rows);
@@ -3214,7 +3214,7 @@ class MetalExperts final : public Experts {
             done_routed->op_params[8] = top;
             auto *job_ptr = &l.job;
             std::memcpy(done_routed->op_params + 10, &job_ptr, sizeof(job_ptr));
-            done_routed->op_params[14] = SLAVE_METAL_TAG;
+            done_routed->op_params[14] = QWENEDGE_METAL_TAG;
 
             if (auto *mpp_out = metal_moe_prefill(
                     c, *prefill_scratch, x, routed->src[1], routed->src[2],
@@ -3247,7 +3247,7 @@ class MetalExperts final : public Experts {
             cr->op_params[8] = top;
             auto *job_ptr = &l.job;
             std::memcpy(cr->op_params + 10, &job_ptr, sizeof(job_ptr));
-            cr->op_params[14] = SLAVE_METAL_TAG;
+            cr->op_params[14] = QWENEDGE_METAL_TAG;
             return cr;
         };
 
@@ -3353,7 +3353,7 @@ class MetalExperts final : public Experts {
             std::rethrow_exception(failure);
     }
 
-    void stats(slave_result &r) const override {
+    void stats(qwenedge_result &r) const override {
         r.cpu_assignments = cpu_jobs;
         r.gpu_assignments = gpu_jobs;
     }
@@ -3437,7 +3437,7 @@ class MetalExperts final : public Experts {
         }
     }
 
-    void place(const slave_callbacks &cb, int round) override {
+    void place(const qwenedge_callbacks &cb, int round) override {
         if (!cb.place) {
             if (round >= 1) warm_hot_layer_async();
             return;
@@ -3480,4 +3480,4 @@ std::unique_ptr<Experts> make_metal_experts(const Weights &m, ggml_backend_t gpu
     return std::make_unique<MetalExperts>(m, gpu, cap, threads, rows, movable, prefetch, cpu_cap, staging, measure, budget, build_miss_grid);
 }
 
-} // namespace slave::native
+} // namespace qwenedge::native

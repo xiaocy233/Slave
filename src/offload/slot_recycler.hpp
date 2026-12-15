@@ -5,7 +5,7 @@
 #include <optional>
 #include <vector>
 
-namespace slave::native {
+namespace qwenedge::native {
 
 class SlotRecycler final {
 public:

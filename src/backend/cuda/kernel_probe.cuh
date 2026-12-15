@@ -5,7 +5,7 @@
 #include <stdexcept>
 #include <vector>
 
-namespace slave::native {
+namespace qwenedge::native {
 struct ProbeMemoryUnavailable {};
 inline void probe_check(cudaError_t status) {
     if (status == cudaErrorMemoryAllocation) { cudaGetLastError(); throw ProbeMemoryUnavailable{}; }
@@ -87,4 +87,4 @@ class KernelProbe {
         return compare_kernel_samples(a, b);
     }
 };
-} // namespace slave::native
+} // namespace qwenedge::native

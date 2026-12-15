@@ -2,7 +2,7 @@ bool sm_backend_failed(struct ggml_backend *backend) {
     return ((ggml_metal_t)backend->context)->has_error;
 }
 // Invoked only for an allocated, single-device graph bound to this thread.
-static bool slave_metal_plan_graph(ggml_metal_t ctx, struct ggml_cgraph *gf) {
+static bool qwenedge_metal_plan_graph(ggml_metal_t ctx, struct ggml_cgraph *gf) {
     if (!sm_plan_bound()) {
         if (gf->n_nodes <= 0) return true;
         if (ctx->capture_compute > 0 || ctx->capture_started || ctx->abort_callback != NULL ||

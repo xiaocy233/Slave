@@ -6,7 +6,7 @@
 #include <span>
 #include <string>
 
-namespace slave::native {
+namespace qwenedge::native {
 
 inline constexpr int kQsaMaxDecodeRows = 16;
 inline constexpr int kQsaMaxSelPerRow  = 4096;
@@ -33,7 +33,7 @@ class QsaSsdStore {
     void init_layer(int global_layer, int head_dim, int kv_heads, int index_budget);
     void drain();
     void clear();
-#ifdef SLAVE_HAS_METAL
+#ifdef QWENEDGE_HAS_METAL
     struct MetalLayer {
         int ordinal, direct_rows;
         Tensor *hot, *selected, *mapped, *rows;
@@ -88,7 +88,7 @@ class QsaSsdStore {
 
   private:
     std::unique_ptr<Impl> impl_;
-#ifdef SLAVE_HAS_METAL
+#ifdef QWENEDGE_HAS_METAL
     struct Metal;
     std::unique_ptr<Metal> metal_;
 #endif
@@ -98,7 +98,7 @@ std::shared_ptr<QsaSsdStore> make_qsa_ssd_store(Devices &devices, const std::str
                                                 int qsa_layers, int total_layers, int gpu_mb,
                                                 int host_mb, int max_batch_rows);
 
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
 enum QsaMailboxOp : int32_t {
     QSA_MAILBOX_GATHER_AND_INGEST = 1,
     QSA_MAILBOX_WRITE_ONLY        = 2,
@@ -192,4 +192,4 @@ Tensor *qsa_cuda_mailbox_write_only(ggml_context *c, Tensor *kf, Tensor *vf, Ten
                                     const QsaLayerDeviceCtx *dev_ctx, int global_layer, int rows);
 #endif
 
-} // namespace slave::native
+} // namespace qwenedge::native

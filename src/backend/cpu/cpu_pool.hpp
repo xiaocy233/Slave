@@ -7,7 +7,7 @@
 #include <thread>
 #include <vector>
 
-namespace slave {
+namespace qwenedge {
 // A single thread submits work. Workers never wait on CUDA or allocate task objects.
 class CpuPool {
 public:
@@ -39,4 +39,4 @@ private:
     std::atomic<bool> stopping_{false};
     std::exception_ptr error_;
 };
-}  // namespace slave
+}  // namespace qwenedge

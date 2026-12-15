@@ -1,7 +1,7 @@
 #pragma once
 #include "ggml.h"
 #include <memory>
-namespace slave::native {
+namespace qwenedge::native {
 class MappedDflashCodebooks {
   public:
     void *host = nullptr;

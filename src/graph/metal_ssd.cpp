@@ -5,7 +5,7 @@
 #include <algorithm>
 #include <cmath>
 
-namespace slave::native {
+namespace qwenedge::native {
 namespace {
 // Keep the original per-chunk routing, shared expert and storage events.
 // Only the routed matrix multiplications use a common row permutation.
@@ -15,8 +15,8 @@ struct PrefillExperts {
     Tensor *ids = nullptr, *weights = nullptr, *slots = nullptr, *gate = nullptr;
     Tensor *parts[blocks]{};
 
-    static bool op(Tensor *t, slave_metal_op kind) {
-        return t && slave_metal_handles(t) && t->op_params[6] == kind;
+    static bool op(Tensor *t, qwenedge_metal_op kind) {
+        return t && qwenedge_metal_handles(t) && t->op_params[6] == kind;
     }
 
     static bool direct(Tensor *t, int rows) {
@@ -188,7 +188,7 @@ Tensor *Plan::grouped_prefill(Tensor *x, Tensor *ple_emb) {
             // mix() fuses HC_COMBINE with the following norm. Expanding
             // that dead intermediate leaves a 64 MiB root per layer and
             // chunk in the graph allocator. Anchor the FFN result only.
-            expand(slave_metal_handles(state) && state->op_params[6] == SM_HC_COMBINE ? state->src[1] : state);
+            expand(qwenedge_metal_handles(state) && state->op_params[6] == SM_HC_COMBINE ? state->src[1] : state);
         }
         layer_planes.clear();
     }
@@ -303,7 +303,7 @@ Tensor *Plan::metal_qsa_attention(Tensor *q, Tensor *keys, Tensor *values, Tenso
         ggml_backend_sched_set_tensor_backend(sched, visible, devices.fast());
         a = ggml_flash_attn_ext(c, perm(q), perm(prefix(keys)), perm(prefix(values)), visible, scale, 0, 0);
     }
-    if (slave_metal_handles(a) && a->op_params[6] == SM_QSA_SPARSE_ATTN_REDUCE) {
+    if (qwenedge_metal_handles(a) && a->op_params[6] == SM_QSA_SPARSE_ATTN_REDUCE) {
         // The grouped decoder sorts by block number. After CLOCK eviction
         // physical order differs from logical order, affecting softmax.
         // The worker provides the original logical order with mapped IDs.
@@ -318,4 +318,4 @@ Tensor *Plan::metal_qsa_attention(Tensor *q, Tensor *keys, Tensor *values, Tenso
     ggml_backend_sched_set_tensor_backend(sched, a, devices.fast());
     return a;
 }
-} // namespace slave::native
+} // namespace qwenedge::native

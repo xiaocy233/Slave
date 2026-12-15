@@ -3,18 +3,18 @@
 #include "sampler.hpp"
 #include "ggml-cpu.h"
 #include "draft_prefix.hpp"
-#ifdef SLAVE_HAS_METAL
+#ifdef QWENEDGE_HAS_METAL
 #include "backend/metal/replay.h"
 #include <unistd.h>
 #endif
 #include "graph/graph.hpp"
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
 #include "backend/cuda/moe/gpu_moe.hpp"
 #include "backend/cuda/linear/dense.hpp"
 #endif
 #include "graph/execution_limits.hpp"
 #include "graph/dflash_policy.hpp"
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
 #include "graph/cuda_tree.hpp"
 #endif
 #include "graph/dflash_acceptance.hpp"
@@ -28,7 +28,7 @@
 #include <iomanip>
 #include <ostream>
 
-namespace slave {
+namespace qwenedge {
 namespace {
 constexpr int kDualPrefillThreshold = 256;
 GenerationOptions resolve_initial_options(GenerationOptions o, native::SavedTuneProfile *loaded_out,
@@ -62,13 +62,13 @@ GenerationOptions resolve_initial_options(GenerationOptions o, native::SavedTune
         o.thinking = resolve_thinking_enabled(eff, o.thinking);
     return o;
 }
-#ifdef SLAVE_HAS_METAL
+#ifdef QWENEDGE_HAS_METAL
 constexpr int gpu_dflash_width = 2;
 #else
 constexpr int gpu_dflash_width = 5;
 #endif
 bool resident_round(const native::Weights &model) {
-#ifdef SLAVE_HAS_METAL
+#ifdef QWENEDGE_HAS_METAL
     return model.resident_backbone && model.architecture.graph == native::BlockGraph::Hybrid;
 #else
     return bool(model.gpu_moe);
@@ -79,7 +79,7 @@ native::ExpertBudget initial_expert_budget(const GenerationOptions &o, const nat
     if (o.available_memory && !devices.gpu)
         throw std::invalid_argument("--available-memory-gib requires a visible GPU");
     if (!devices.gpu) return {};
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
     // A DFlash drafter needs a budget even when expert capacity is explicit.
     if ((!model.dimensions.used || o.resident >= 0) && o.draft.empty()) return {};
     return native::cuda_expert_budget(o.available_memory);
@@ -90,7 +90,7 @@ native::ExpertBudget initial_expert_budget(const GenerationOptions &o, const nat
     return native::ExpertBudget::from_device(free, total, o.available_memory);
 #endif
 }
-#ifdef SLAVE_HAS_METAL
+#ifdef QWENEDGE_HAS_METAL
 size_t estimate_metal_full_residency_bytes(const GenerationOptions &o, const native::Weights &model) {
     using namespace native;
     const size_t weights = model.device_weight_bytes() -
@@ -133,7 +133,7 @@ size_t estimate_metal_full_residency_bytes(const GenerationOptions &o, const nat
 
 bool split_experts(const GenerationOptions &o, const native::Weights &model, const native::Devices &devices,
                    bool place, const native::ExpertBudget &memory) {
-#ifdef SLAVE_HAS_METAL
+#ifdef QWENEDGE_HAS_METAL
     if (!devices.gpu || !model.dimensions.used)
         return false;
     if (o.resident >= 0 || place)
@@ -153,10 +153,10 @@ bool split_experts(const GenerationOptions &o, const native::Weights &model, con
 #endif
 }
 native::Vocab load_target(native::Devices &devices, native::Weights &model, const GenerationOptions &o,
-                          const slave_callbacks &cb, bool mixed) {
+                          const qwenedge_callbacks &cb, bool mixed) {
     using namespace native;
     if (o.kv_format == QsaKvFormat::Q8) {
-#if !defined(SLAVE_HAS_METAL) && !defined(SLAVE_HAS_CUDA)
+#if !defined(QWENEDGE_HAS_METAL) && !defined(QWENEDGE_HAS_CUDA)
         throw std::invalid_argument("--kv-q8 1 requires CUDA or Metal");
 #else
         Shape shape(model);
@@ -172,7 +172,7 @@ native::Vocab load_target(native::Devices &devices, native::Weights &model, cons
     auto policy = devices.gpu ? std::launch::async | std::launch::deferred : std::launch::deferred;
     auto tokenizer = std::async(policy, [&model] { return Vocab(model); });
     bool compact_ple = devices.gpu && !o.kv_ssd_dir.empty();
-#ifdef SLAVE_HAS_METAL
+#ifdef QWENEDGE_HAS_METAL
     compact_ple |= devices.gpu && model.architecture.graph == BlockGraph::HyperConnection &&
                    !o.cpu_kv && !cb.host_kv && !cb.place;
 #endif
@@ -180,10 +180,10 @@ native::Vocab load_target(native::Devices &devices, native::Weights &model, cons
                         o.draft.empty() && o.width != 0 ? EmbeddedMtp::Load : EmbeddedMtp::Skip,
                         compact_ple);
     bool warm_hc = false;
-#ifdef SLAVE_HAS_METAL
+#ifdef QWENEDGE_HAS_METAL
     warm_hc = model.architecture.graph == BlockGraph::HyperConnection && model.resident_backbone;
 #endif
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
     warm_hc = model.architecture.graph == BlockGraph::HyperConnection;
 #endif
     auto *first = model.find(warm_hc ? "blk.0.hc_attn_norm.weight" : "blk.0.attn_norm.weight");
@@ -197,7 +197,7 @@ native::Vocab load_target(native::Devices &devices, native::Weights &model, cons
         Shape shape(model);
         shape.layers = shape.warmup_layers();
         int rows = std::min(o.context, warmup_rows);
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
         // Resolve the actual long-prompt kernel shapes before accepting input.
         // Only up to four layers run; routed host experts are skipped and this
         // scratch state is destroyed before allocating the user's context.
@@ -211,7 +211,7 @@ native::Vocab load_target(native::Devices &devices, native::Weights &model, cons
     } catch (const std::bad_alloc &) {
         // The real prompt can be smaller than the preparation batch.
     } catch (const std::runtime_error &) {
-#ifdef SLAVE_HAS_METAL
+#ifdef QWENEDGE_HAS_METAL
         if (sm_backend_failed(devices.fast()))
             throw;
 #endif
@@ -237,7 +237,7 @@ struct Session::State {
     bool has_loaded_profile = false;
     GenerationOptions o;
     TargetSampler sampler;
-    slave_callbacks cb;
+    qwenedge_callbacks cb;
     Devices devices;
     Weights model;
     ExpertBudget expert_budget;
@@ -246,7 +246,7 @@ struct Session::State {
     std::unique_ptr<Weights> drafter;
     std::unique_ptr<Experts> split;
     std::shared_ptr<QsaSsdStore> kv_ssd;
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
     Arena sampling_arena;
     Buffer sampling_buffer;
     DeviceSampler device_sampler;
@@ -271,17 +271,17 @@ struct Session::State {
     ParsedOutput last_parsed{};
     size_t reported_metal_peak = 0;
     void report_memory(const char *phase) {
-#ifdef SLAVE_HAS_METAL
+#ifdef QWENEDGE_HAS_METAL
         if (!o.memory_report || !devices.gpu) return;
         const size_t allocated = sm_backend_allocated_bytes(devices.fast());
         reported_metal_peak = std::max(reported_metal_peak, allocated);
-        std::fprintf(stderr, "SLAVE_MEMORY phase=%s metal_bytes=%zu metal_peak_bytes=%zu skipped_mtp_bytes=%zu\n",
+        std::fprintf(stderr, "QWENEDGE_MEMORY phase=%s metal_bytes=%zu metal_peak_bytes=%zu skipped_mtp_bytes=%zu\n",
                      phase, allocated, reported_metal_peak, model.skipped_mtp_bytes);
 #else
         (void)phase;
 #endif
     }
-    State(const GenerationOptions &options, const slave_callbacks &callbacks)
+    State(const GenerationOptions &options, const qwenedge_callbacks &callbacks)
         : o(resolve_initial_options(options, &loaded_profile, &has_loaded_profile)), sampler(o.sampling), cb(callbacks),
           devices(o.threads, o.gpu_layers), model(o.model),
           expert_budget(initial_expert_budget(o, model, devices)),
@@ -293,10 +293,10 @@ struct Session::State {
         if ((wide_ssd || o.require_metal_batch) && (o.prefill_rows != 4096 ||
             model.architecture.graph != BlockGraph::HyperConnection || !devices.gpu || o.cpu_kv || cb.place || cb.host_kv))
             throw std::invalid_argument("--ubatch above 2048 requires 4096 with Metal FP16 QSA");
-#ifndef SLAVE_HAS_METAL
+#ifndef QWENEDGE_HAS_METAL
         if (wide_ssd || o.require_metal_batch) throw std::invalid_argument("--ubatch above 2048 requires Metal QSA");
 #endif
-#ifdef SLAVE_HAS_METAL
+#ifdef QWENEDGE_HAS_METAL
         if (!o.kv_ssd_dir.empty() && model.architecture.graph == BlockGraph::Hybrid &&
             o.draft.empty() && o.width < 0)
             width = 0;
@@ -333,7 +333,7 @@ struct Session::State {
                     Shape shape(*draft_weights);
                     const int revision = draft_weights->number("dflash2.converter_revision", 0);
                     if (revision == 2) {
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
                         if (!devices.gpu || draft_weights->text("dflash2.projection_dtype") != "af4")
                             throw std::runtime_error("DFlash2 revision 2 requires CUDA AF4G64");
 #else
@@ -356,7 +356,7 @@ struct Session::State {
                     throw std::runtime_error("Qwen4 requires DFlash2 next-layer-mix features");
                 if (o.width < 0 && devices.gpu && (mixed || resident_round(model))) {
                     width = df2 ? 7 : gpu_dflash_width;
-#ifdef SLAVE_HAS_METAL
+#ifdef QWENEDGE_HAS_METAL
                     // With streamed experts, seven proposals multiply SSD
                     // misses before their acceptance is known. Four target
                     // rows reuse the deduplicated hit/miss overlap path.
@@ -373,21 +373,21 @@ struct Session::State {
                         throw std::invalid_argument("DFlash2 requires a reduced tile count or automatic vocabulary selection");
                 }
                 bool use_tree = o.dflash_strategy == DFlashStrategy::Tree;
-#ifdef SLAVE_HAS_METAL
+#ifdef QWENEDGE_HAS_METAL
                 if (o.dflash_strategy == DFlashStrategy::Default)
                     use_tree = devices.gpu != nullptr && o.kv_ssd_dir.empty();
 #endif
                 if (df2 && use_tree) {
-#if defined(SLAVE_HAS_METAL) || defined(SLAVE_HAS_CUDA)
+#if defined(QWENEDGE_HAS_METAL) || defined(QWENEDGE_HAS_CUDA)
                     if (!devices.gpu)
                         throw std::invalid_argument("DFlash tree requires GPU execution; use --dflash-strategy linear on CPU");
                     if (o.cpu_kv || cb.host_kv || cb.place)
                         throw std::invalid_argument("DFlash tree requires GPU KV and internal expert placement; use --dflash-strategy linear");
-                    if (width < 1 || width > int(SLAVE_DFLASH_PROPOSAL_TOKENS))
+                    if (width < 1 || width > int(QWENEDGE_DFLASH_PROPOSAL_TOKENS))
                         throw std::invalid_argument("DFlash2 tree requires --draft-tokens in [1, 7]");
                     if (cb.keep)
                         throw std::invalid_argument("DFlash tree does not support a prefix-only draft callback");
-#ifdef SLAVE_HAS_METAL
+#ifdef QWENEDGE_HAS_METAL
                     if (!o.kv_ssd_dir.empty() && (model.architecture.graph != BlockGraph::HyperConnection ||
                                                  o.kv_format != QsaKvFormat::F16))
 #else
@@ -410,7 +410,7 @@ struct Session::State {
             throw std::runtime_error("--gpu-experts requires a visible GPU");
         const bool use_kv_ssd = !o.kv_ssd_dir.empty();
         if (use_kv_ssd && model.architecture.graph != BlockGraph::HyperConnection) {
-#ifdef SLAVE_HAS_METAL
+#ifdef QWENEDGE_HAS_METAL
             if (model.architecture.graph != BlockGraph::Hybrid || !devices.gpu || o.cpu_kv ||
                 cb.host_kv || cb.place || draft_weights || width != 0)
                 throw std::invalid_argument("Hybrid SSD KV requires Metal target-only inference (--draft-tokens 0)");
@@ -427,14 +427,14 @@ struct Session::State {
         const int ssd_gpu_mb = KvBudget::remaining(o.kv_gpu_mb, kv_budget.gpu_bytes);
         const int ssd_host_mb = KvBudget::remaining(o.kv_host_mb, kv_budget.host_bytes);
         if (o.debug && !target_host_kv.empty())
-            std::fprintf(stderr, "SLAVE_DEBUG kv_gpu_layers=%d kv_host_layers=%d kv_gpu_bytes=%zu kv_host_bytes=%zu\n",
+            std::fprintf(stderr, "QWENEDGE_DEBUG kv_gpu_layers=%d kv_host_layers=%d kv_gpu_bytes=%zu kv_host_bytes=%zu\n",
                          kv_budget.gpu_layers, kv_budget.host_layers, kv_budget.gpu_bytes, kv_budget.host_bytes);
-#if defined(SLAVE_HAS_CUDA) || defined(SLAVE_HAS_METAL)
+#if defined(QWENEDGE_HAS_CUDA) || defined(QWENEDGE_HAS_METAL)
         compact_q4 = false;
         if (devices.gpu && mixed && model.architecture.graph == BlockGraph::HyperConnection && o.context > 512) {
             size_t available = 0, total = 0;
             ggml_backend_dev_memory(ggml_backend_get_device(devices.fast()), &available, &total);
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
             compact_q4 = total > 0 && total <= (size_t(10) << 30);
 #else
             compact_q4 = total > 0 && total <= (size_t(20) << 30);
@@ -442,7 +442,7 @@ struct Session::State {
         }
         grow_q4_context = !use_kv_ssd && compact_q4 && !drafter && !o.cpu_kv && !cb.place && !cb.host_kv && !cb.keep;
 #endif
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
         if (devices.gpu && mixed && model.dimensions.used) {
             hw_plan = plan_hardware_offload(model, drafter.get(), devices, o.context, o.prefill_rows, width,
                                             o.pin_layers, o.resident,
@@ -459,9 +459,9 @@ struct Session::State {
             }
         }
 #endif
-#if defined(SLAVE_HAS_METAL) || defined(SLAVE_HAS_CUDA)
+#if defined(QWENEDGE_HAS_METAL) || defined(QWENEDGE_HAS_CUDA)
         CodebookPlacement codebooks;
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
         if (drafter && drafter->mapped_dflash_codebooks) {
             codebooks.bytes = drafter->dflash_codebook_device_bytes(devices);
             codebooks.host_read_bytes = selector_codebook_traffic(width,
@@ -472,7 +472,7 @@ struct Session::State {
 #endif
         auto make_split = [&](const MeasureExpertGraphs &measure) {
             const bool staging = o.context >= kDualPrefillThreshold;
-#ifdef SLAVE_HAS_METAL
+#ifdef QWENEDGE_HAS_METAL
             int work_rows = std::min(std::max(o.prefill_rows, std::max(width + 1, 16)), o.context);
             expert_workspace_rows = work_rows;
             if (grow_q4_context || (use_kv_ssd && compact_q4)) trim_experts_above = 256;
@@ -526,7 +526,7 @@ struct Session::State {
             }
 #endif
         };
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
         const bool auto_slots = devices.gpu && mixed && model.dimensions.used &&
                                 o.resident < 0 && (o.pin_layers < 0 || bool(o.available_memory));
 #else
@@ -537,22 +537,22 @@ struct Session::State {
 #else
         constexpr bool auto_slots = false;
 #endif
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
         if (devices.gpu) model.warm_host_ple();
 #endif
-#ifdef SLAVE_HAS_METAL
+#ifdef QWENEDGE_HAS_METAL
         model.mtp_tile_width = 256;
         const auto valid_mtp_head_dim = [](int64_t d) { return d > 0 && d % 1024 == 0; };
-#elif defined(SLAVE_HAS_CUDA)
+#elif defined(QWENEDGE_HAS_CUDA)
         const auto valid_mtp_head_dim = [](int64_t d) { return d == 2048; };
 #endif
         model.mtp_full_vocab = (o.mtp_vocab_tiles == 0);
         bool tiled_draft = mtp;
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
         tiled_draft = tiled_draft || (draft_weights && draft_weights->architecture.dflash2());
 #endif
         if (o.mtp_vocab_tiles > 0) {
-#if defined(SLAVE_HAS_CUDA) || defined(SLAVE_HAS_METAL)
+#if defined(QWENEDGE_HAS_CUDA) || defined(QWENEDGE_HAS_METAL)
             auto *v = model.output_weight();
             if (!devices.gpu || !tiled_draft || width < 1 || model.architecture.graph == BlockGraph::FeatureDraft ||
                 v->type != GGML_TYPE_Q6_K || !valid_mtp_head_dim(v->ne[0]) || v->ne[1] % model.mtp_tile_width ||
@@ -564,11 +564,11 @@ struct Session::State {
 #endif
         } else if (o.mtp_vocab_tiles < 0 && devices.gpu && tiled_draft && width >= 1 &&
                    model.architecture.graph != BlockGraph::FeatureDraft) {
-#if defined(SLAVE_HAS_CUDA) || defined(SLAVE_HAS_METAL)
+#if defined(QWENEDGE_HAS_CUDA) || defined(QWENEDGE_HAS_METAL)
             auto *v = model.output_weight();
             if (v->type == GGML_TYPE_Q6_K && valid_mtp_head_dim(v->ne[0]) && v->ne[1] >= 49152 &&
                 v->ne[1] % model.mtp_tile_width == 0 && v->buffer && !ggml_backend_buffer_is_host(v->buffer)) {
-#ifdef SLAVE_HAS_METAL
+#ifdef QWENEDGE_HAS_METAL
                 constexpr int default_tiles = 288;
 #else
                 constexpr int default_tiles = 256;
@@ -577,11 +577,11 @@ struct Session::State {
             }
 #endif
         }
-#ifdef SLAVE_HAS_METAL
+#ifdef QWENEDGE_HAS_METAL
         if (devices.gpu && model.resident_backbone && model.architecture.graph == BlockGraph::HyperConnection)
             model.minimum_graph_window = std::min(o.context, 1024);
 #endif
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
         if (devices.gpu && mixed && o.resident != 0 && !cb.place &&
             model.architecture.graph == BlockGraph::HyperConnection)
             model.minimum_graph_window = std::min(o.context, 512);
@@ -599,14 +599,14 @@ struct Session::State {
                                         model.dimensions.blocks, ssd_gpu_mb, ssd_host_mb,
                                         std::max(o.prefill_rows, width + 1));
         }
-#ifdef SLAVE_HAS_METAL
+#ifdef QWENEDGE_HAS_METAL
         const int capacity = grow_q4_context ? std::min(o.context, 4608) : o.context;
         allocated_prefill = o.prefill_rows;
 #else
         const int capacity = grow_q4_context ? std::min(o.context, 512) : o.context;
         allocated_prefill = grow_q4_context ? std::min(o.prefill_rows, 128) : o.prefill_rows;
 #endif
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
         if (devices.gpu && o.sampling.needs_logits()) {
             sampling_arena = arena(ggml_tensor_overhead());
             auto &in = device_sampler.input;
@@ -623,7 +623,7 @@ struct Session::State {
             sampling_buffer.reset(ggml_backend_alloc_ctx_tensors(sampling_arena.get(), devices.fast()));
             if (!sampling_buffer) throw std::bad_alloc();
             if (o.debug)
-                std::fprintf(stderr, "SLAVE_DEBUG sampler=cuda verification=%s\n",
+                std::fprintf(stderr, "QWENEDGE_DEBUG sampler=cuda verification=%s\n",
                              device_sampler.rejection ? "rejection" : "target");
         }
 #endif
@@ -641,7 +641,7 @@ struct Session::State {
         };
         const bool measure_growth = auto_slots && (capacity != o.context || allocated_prefill != o.prefill_rows);
         create_runners(auto_slots ? o.context : capacity, auto_slots ? o.prefill_rows : allocated_prefill, measure_growth);
-#ifdef SLAVE_HAS_METAL
+#ifdef QWENEDGE_HAS_METAL
         const bool resident_qsa = !kv_ssd && model.architecture.graph == BlockGraph::HyperConnection &&
                                   o.kv_format == QsaKvFormat::F16 && o.context > target->shape.index_budget &&
                                   o.prefill_rows <= 4096 &&
@@ -708,7 +708,7 @@ struct Session::State {
         if ((wide_ssd || o.require_metal_batch) && !target->memory.metal_batch)
             throw std::invalid_argument("Wide prefill requires the Metal FP16 QSA graph with DFlash2 or no draft");
 #endif
-#if defined(SLAVE_HAS_METAL) || defined(SLAVE_HAS_CUDA)
+#if defined(QWENEDGE_HAS_METAL) || defined(QWENEDGE_HAS_CUDA)
         if (auto_slots || (plan_codebooks && mixed && model.dimensions.used)) {
             const size_t available = o.available_memory.value_or(expert_budget.initial_free);
             std::fprintf(stderr, "Expert budget source=%s available=%zu reserve=%zu limit=%zu free_at_start=%zu physical=%zu (bytes)\n",
@@ -717,13 +717,13 @@ struct Session::State {
             std::map<std::pair<Pass, int>, size_t> draft_sizes;
             make_split([&](Experts &ex) { return measure_expert_graphs(&ex, draft_sizes); });
             if (measure_growth) {
-#ifdef SLAVE_HAS_METAL
+#ifdef QWENEDGE_HAS_METAL
                 const auto batch = target->memory.metal_batch;
 #endif
                 draft.reset();
                 target.reset();
                 create_runners(capacity, allocated_prefill);
-#ifdef SLAVE_HAS_METAL
+#ifdef QWENEDGE_HAS_METAL
                 target->memory.metal_batch = batch;
 #endif
             } else {
@@ -731,7 +731,7 @@ struct Session::State {
             }
         }
 #endif
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
         if (plan_codebooks) {
             if (!split) {
                 std::map<std::pair<Pass, int>, size_t> draft_sizes;
@@ -747,7 +747,7 @@ struct Session::State {
         model.wait_host_ple();
 #endif
         if (o.debug) {
-            std::fprintf(stderr, "SLAVE_DEBUG backend=%s ctx=%d ubatch=%d threads=%d expert_threads=%d "
+            std::fprintf(stderr, "QWENEDGE_DEBUG backend=%s ctx=%d ubatch=%d threads=%d expert_threads=%d "
                          "draft=%s proposals=%d tiles=%d kv=%s greedy=%d repeat_penalty=%g\n",
                          ggml_backend_name(devices.fast()), o.context, o.prefill_rows, o.threads,
                          o.expert_threads > 0 ? o.expert_threads : o.threads,
@@ -755,7 +755,7 @@ struct Session::State {
                          width, model.mtp_vocab_tiles, o.kv_format == QsaKvFormat::Q8 ? "q8" : "fp16",
                          int(o.sampling.greedy), o.sampling.repeat_penalty);
             if (!o.sampling.greedy)
-                std::fprintf(stderr, "SLAVE_DEBUG seed=%llu temperature=%g top_k=%d top_p=%g min_p=%g\n",
+                std::fprintf(stderr, "QWENEDGE_DEBUG seed=%llu temperature=%g top_k=%d top_p=%g min_p=%g\n",
                              static_cast<unsigned long long>(sampler.seed()), o.sampling.temperature,
                              o.sampling.top_k, o.sampling.top_p, o.sampling.min_p);
         }
@@ -763,7 +763,7 @@ struct Session::State {
     }
     void bind_sampler(Runner &main, Runner *proposal) {
         main.memory.sample_target = o.sampling.needs_logits();
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
         if (sampling_buffer) {
             main.memory.sampler = &device_sampler;
             if (proposal && device_sampler.rejection) proposal->memory.sampler = &device_sampler;
@@ -773,7 +773,7 @@ struct Session::State {
 #endif
     }
     int sample_row(int row, int pick) {
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
         if (sampling_buffer) {
             if (pick < 0 || pick >= vocab.size()) throw std::runtime_error("Invalid CUDA sample");
             sampler.consume();
@@ -789,7 +789,7 @@ struct Session::State {
         return sampler.draw(logits.subspan(size_t(row) * size, std::min(size, size_t(vocab.size()))), history);
     }
     bool use_static_draft_subset() const {
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
         // The CUDA head uses target-selected tiles or the full vocabulary.
         if (devices.gpu) return false;
 #endif
@@ -802,7 +802,7 @@ struct Session::State {
     RoundModes round_modes(const Experts *experts) const {
         const bool split_active = experts != nullptr;
         bool q4_graph = false, q4_proposal = false;
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
         if (devices.gpu && model.architecture.graph == BlockGraph::HyperConnection) {
             auto *table = model.find("per_layer_token_embd.weight");
             q4_graph = table && table->type == GGML_TYPE_IQ4_NL &&
@@ -811,7 +811,7 @@ struct Session::State {
         }
 #endif
         bool joined_mtp = false;
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
         joined_mtp = mtp && split_active && experts->resident_slots() > 0 && !cb.place &&
                      experts->resident_slots() < model.dimensions.experts &&
                      (model.architecture.graph == BlockGraph::Hybrid || q4_proposal);
@@ -826,7 +826,7 @@ struct Session::State {
         const bool split_proposal = joined_mtp && joined_round && q4_proposal && (!q4_graph || (kv_ssd && o.cpu_kv));
         return {q4_graph, q4_proposal, joined_mtp, joined_round, split_proposal};
     }
-#ifdef SLAVE_HAS_METAL
+#ifdef QWENEDGE_HAS_METAL
     bool uses_mtp_chain(int steps) const {
         if (!mtp || steps < 2 || steps >= 8 || draft->shape.hc <= 1 || draft->memory.host_buffer) return false;
         auto *norm = (drafter ? *drafter : model).find(
@@ -835,9 +835,9 @@ struct Session::State {
     }
 #endif
     int serial_prefill_rows(bool split_active, bool q4_graph, bool query_free) const {
-#ifdef SLAVE_HAS_METAL
+#ifdef QWENEDGE_HAS_METAL
         if (!split_active || (expert_budget.limit > 0 && expert_budget.limit < (size_t{7} << 30))) return 512;
-#elif defined(SLAVE_HAS_CUDA)
+#elif defined(QWENEDGE_HAS_CUDA)
         if (split_active && q4_graph && draft) {
             if (grow_q4_context || (compact_q4 && drafter && drafter->architecture.dflash2())) return 512;
             if (kv_ssd && query_free) {
@@ -849,7 +849,7 @@ struct Session::State {
 #endif
         return 0;
     }
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
     bool releases_mtp_cache(int new_rows) const {
         return new_rows >= kDualPrefillThreshold && (grow_q4_context || kv_ssd) && mtp && model.mtp_cache;
     }
@@ -879,7 +879,7 @@ struct Session::State {
             return add_bytes(target_bytes, seed_bytes);
         };
         bytes.prefill = prefill_graph(rows);
-#ifdef SLAVE_HAS_METAL
+#ifdef QWENEDGE_HAS_METAL
         const auto &batch = target->memory.metal_batch;
         if (batch.group_rows > rows) {
             size_t grouped = target->measure_graph(Pass::Prefill, batch.group_rows, ex);
@@ -915,7 +915,7 @@ struct Session::State {
         if (mtp && !modes.joined_round) {
             bytes.decode += draft_bytes(Pass::MtpFirst, 1);
             if (width > 1) bytes.decode += draft_bytes(Pass::MtpNext, 1);
-#ifdef SLAVE_HAS_METAL
+#ifdef QWENEDGE_HAS_METAL
             for (int n = 2; n <= width; ++n)
                 if (uses_mtp_chain(n)) bytes.decode += draft_bytes(Pass::MtpChain, n);
 #endif
@@ -929,7 +929,7 @@ struct Session::State {
                 bytes.decode += proposal;
             }
         }
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
         if (releases_mtp_cache(o.context)) {
             bytes.mtp_released = model.mtp_cache->releasable_bytes();
             const int short_rows = std::min(rows, kDualPrefillThreshold - 1);
@@ -939,7 +939,7 @@ struct Session::State {
             // rows and processing a short tail can still leave small seed plans alive.
             bytes.prefill += cached_seed;
         } else
-#elif defined(SLAVE_HAS_METAL)
+#elif defined(QWENEDGE_HAS_METAL)
         if (o.context >= kDualPrefillThreshold) {
             const int short_rows = std::min(rows, kDualPrefillThreshold - 1);
             bytes.short_prefill = add_bytes(prefill_graph(short_rows), bytes.decode);
@@ -968,7 +968,7 @@ struct Session::State {
                 ggml_backend_synchronize(devices.fast());
                 target->release_plans();
                 if (draft) draft->release_plans();
-#ifdef SLAVE_HAS_METAL
+#ifdef QWENEDGE_HAS_METAL
                 split->shrink_for_prefill();
 #endif
                 split->reserve_rows(rows);
@@ -985,7 +985,7 @@ struct Session::State {
             ggml_backend_synchronize(devices.fast());
             split->shrink_for_prefill();
         }
-#ifdef SLAVE_HAS_METAL
+#ifdef QWENEDGE_HAS_METAL
         const auto batch = target->memory.metal_batch;
 #endif
         if (history.empty()) {
@@ -994,7 +994,7 @@ struct Session::State {
         }
         auto replacement = std::make_unique<Runner>(devices, model, model, cap, width, false, cb,
                     std::span<const int>{}, nullptr, split.get(), mtp, next_rows, true, nullptr, false, false, o.kv_format, false, target_host_kv);
-#ifdef SLAVE_HAS_METAL
+#ifdef QWENEDGE_HAS_METAL
         replacement->memory.metal_batch = batch;
 #endif
         std::unique_ptr<Runner> proposal;
@@ -1019,7 +1019,7 @@ struct Session::State {
         if (devices.gpu) ggml_backend_synchronize(devices.fast());
     }
     Runner *tree_commit_draft() const {
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
         return draft.get();
 #else
         return nullptr;
@@ -1034,7 +1034,7 @@ struct Session::State {
         deferred_rows = 0;
     }
     bool reuse_small_expert_pool() const {
-#ifdef SLAVE_HAS_METAL
+#ifdef QWENEDGE_HAS_METAL
         return drafter && drafter->architecture.dflash2() &&
                model.architecture.graph == native::BlockGraph::HyperConnection;
 #else
@@ -1092,16 +1092,16 @@ struct Session::State {
         }
         clear_history();
     }
-    slave_result append(const std::string &text, int limit, std::string_view tools_override = {},
+    qwenedge_result append(const std::string &text, int limit, std::string_view tools_override = {},
                         std::string_view effort_override = {}, std::string_view role = "user");
 };
-Session::Session(const GenerationOptions &o, const slave_callbacks &cb)
+Session::Session(const GenerationOptions &o, const qwenedge_callbacks &cb)
     : state(std::make_unique<State>(o, cb)) {}
 Session::~Session() = default;
-slave_result Session::append(const std::string &text, int max_tokens) {
+qwenedge_result Session::append(const std::string &text, int max_tokens) {
     return state->append(text, max_tokens);
 }
-slave_result Session::append(const std::string &text, int max_tokens, std::string_view tools_json_override,
+qwenedge_result Session::append(const std::string &text, int max_tokens, std::string_view tools_json_override,
                              std::string_view reasoning_effort_override, std::string_view role) {
     return state->append(text, max_tokens, tools_json_override, reasoning_effort_override, role);
 }
@@ -1119,7 +1119,7 @@ native::PolicyPair Session::active_policy() const {
 const std::vector<native::AutotuneController::AdaptationEvent> &Session::adaptation_events() const {
     return state->autotune.events();
 }
-slave_result Session::State::append(const std::string &text, int limit, std::string_view tools_override,
+qwenedge_result Session::State::append(const std::string &text, int limit, std::string_view tools_override,
                                     std::string_view effort_override, std::string_view role) {
     using Clock = std::chrono::steady_clock;
     if (faulted)
@@ -1143,10 +1143,10 @@ slave_result Session::State::append(const std::string &text, int limit, std::str
     faulted = true;
     const auto start = Clock::now();
     if (split) split->decode_io(false);
-#if defined(SLAVE_HAS_CUDA) || defined(SLAVE_HAS_METAL)
+#if defined(QWENEDGE_HAS_CUDA) || defined(QWENEDGE_HAS_METAL)
     const int total_new_rows = int(history.size() + tokens.size()) - position;
     last_prefill_small = total_new_rows <= 64;
-#ifdef SLAVE_HAS_METAL
+#ifdef QWENEDGE_HAS_METAL
     // A reset need not repack the expert pool until the next prompt needs
     // more than the small-row workspace reserved by the decoder.
     if (split && reuse_small_expert_pool() && total_new_rows > 64) {
@@ -1156,7 +1156,7 @@ slave_result Session::State::append(const std::string &text, int limit, std::str
     }
 #endif
 #endif
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
     int resume_draft_slots = 0;
     if (split && releases_mtp_cache(total_new_rows)) {
         // Prompt processing seeds the draft KV without invoking its routed FFN.
@@ -1188,7 +1188,7 @@ slave_result Session::State::append(const std::string &text, int limit, std::str
     target->set_prefill_window_hint(prompt);
     if (draft)
         draft->set_prefill_window_hint(prompt);
-    slave_result result{}, before{};
+    qwenedge_result result{}, before{};
     if (split)
         split->stats(before);
     const auto replays_before = target->replays;
@@ -1200,7 +1200,7 @@ slave_result Session::State::append(const std::string &text, int limit, std::str
     }
     int next = -1;
     const int serial_prefill = serial_prefill_rows(bool(split), q4_graph, true);
-#if defined(SLAVE_HAS_CUDA) || defined(SLAVE_HAS_METAL)
+#if defined(QWENEDGE_HAS_CUDA) || defined(QWENEDGE_HAS_METAL)
     struct DualPrefillGuard {
         Experts *ex = nullptr;
         ggml_backend_t dev = nullptr;
@@ -1215,7 +1215,7 @@ slave_result Session::State::append(const std::string &text, int limit, std::str
     } dual_guard;
     if (split && devices.gpu && total_new_rows >= kDualPrefillThreshold) {
         ggml_backend_synchronize(devices.fast());
-#ifdef SLAVE_HAS_METAL
+#ifdef QWENEDGE_HAS_METAL
         target->release_plans();
         if (draft) draft->release_plans();
         split->shrink_for_prefill();
@@ -1233,7 +1233,7 @@ slave_result Session::State::append(const std::string &text, int limit, std::str
     }
 #endif
     bool dense_start = bool(kv_ssd);
-#ifdef SLAVE_HAS_METAL
+#ifdef QWENEDGE_HAS_METAL
     const auto &batch = target->memory.metal_batch;
     dense_start |= bool(batch);
 #endif
@@ -1242,7 +1242,7 @@ slave_result Session::State::append(const std::string &text, int limit, std::str
         // boundaries. Larger batches start after the first group.
         return pos == 0 && dense_start ? std::min(o.prefill_rows, 2048) : o.prefill_rows;
     };
-#ifdef SLAVE_HAS_METAL
+#ifdef QWENEDGE_HAS_METAL
     // Fetch less PLE data before the first GPU submission. A full-width
     // group is more efficient afterwards, but an extra group would have
     // to stage all the cold experts again. Shorten the prefix only when
@@ -1256,7 +1256,7 @@ slave_result Session::State::append(const std::string &text, int limit, std::str
     auto group_size = [&](int pos) {
         const int remaining = prompt - pos;
         const int step = chunk_rows(pos);
-#ifdef SLAVE_HAS_METAL
+#ifdef QWENEDGE_HAS_METAL
         if (batch && remaining > step) {
             // The first group always has at most four 2048-row chunks.
             // Later groups can amortize one SSD/expert load across 4 x 4096.
@@ -1307,7 +1307,7 @@ slave_result Session::State::append(const std::string &text, int limit, std::str
         const int chunk_len = group_size(position);
         const int step = chunk_rows(position);
         auto chunk = std::span<const int>(history).subspan(position, chunk_len);
-#if defined(SLAVE_HAS_CUDA) || defined(SLAVE_HAS_METAL)
+#if defined(QWENEDGE_HAS_CUDA) || defined(QWENEDGE_HAS_METAL)
         if (dual_guard.ex) {
             const int rem_after = prompt - (position + chunk_len);
             const bool seed_decode_cache =
@@ -1329,7 +1329,7 @@ slave_result Session::State::append(const std::string &text, int limit, std::str
         if (position > 0 && int(chunk.size()) < o.prefill_rows) {
             target->recycle_prefill_plans();
         }
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
         if (sampling_buffer)
             sampler.prepare_target(device_sampler.input, std::span<const int>(history).first(next_pos), {}, 0);
 #endif
@@ -1354,10 +1354,10 @@ slave_result Session::State::append(const std::string &text, int limit, std::str
         target->release_prefill_plans();
         if (draft) draft->release_prefill_plans();
     }
-#if defined(SLAVE_HAS_CUDA) || defined(SLAVE_HAS_METAL)
+#if defined(QWENEDGE_HAS_CUDA) || defined(QWENEDGE_HAS_METAL)
     dual_guard.finish();
 #endif
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
     if (devices.gpu && draft && drafter && drafter->architecture.dflash2() &&
         limit > 1 && !kv_ssd) {
         if (split && trim_experts_above && expert_workspace_rows > trim_experts_above) {
@@ -1394,7 +1394,7 @@ slave_result Session::State::append(const std::string &text, int limit, std::str
     };
     bool active = emit(next);
     autotune.begin_request();
-    slave_result after_prefill{};
+    qwenedge_result after_prefill{};
     if (split) split->stats(after_prefill);
     const auto first = Clock::now();
 
@@ -1409,7 +1409,7 @@ slave_result Session::State::append(const std::string &text, int limit, std::str
             target->release_prefill_plans();
             if (draft) draft->release_prefill_plans();
         }
-#ifdef SLAVE_HAS_METAL
+#ifdef QWENEDGE_HAS_METAL
         if (split && devices.gpu) {
             size_t extra_state_bytes = 0;
             if (grow_q4_context && target->memory.capacity > 0 && target->memory.capacity < o.context) {
@@ -1433,7 +1433,7 @@ slave_result Session::State::append(const std::string &text, int limit, std::str
             }
         }
 #endif
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
         if (resume_draft_slots) {
             ggml_backend_synchronize(devices.fast());
             target->release_prefill_plans();
@@ -1454,8 +1454,8 @@ slave_result Session::State::append(const std::string &text, int limit, std::str
     if (split) split->decode_io(drafter && drafter->architecture.dflash2());
     // The vocabulary does not change between rounds. Avoid scanning all
     // 248k entries every time the GPU tree selector is prepared.
-    std::array<uint32_t, SLAVE_DFLASH_STOP_TOKENS> tree_stop_tokens;
-    tree_stop_tokens.fill(SLAVE_DFLASH_NO_TOKEN);
+    std::array<uint32_t, QWENEDGE_DFLASH_STOP_TOKENS> tree_stop_tokens;
+    tree_stop_tokens.fill(QWENEDGE_DFLASH_NO_TOKEN);
     if (tree_dflash) {
         size_t stops = 0;
         for (int token = 0; token < vocab.size(); ++token) if (vocab.stop(token)) {
@@ -1484,7 +1484,7 @@ slave_result Session::State::append(const std::string &text, int limit, std::str
         // The tree mailbox reads the anchor and its descendants together.
         // Starting another PLE read here would serialize the two requests.
         bool warm_anchor = draft && !mtp && drafter && drafter->architecture.dflash2();
-#if defined(SLAVE_HAS_CUDA) && defined(_WIN32)
+#if defined(QWENEDGE_HAS_CUDA) && defined(_WIN32)
         if (tree_dflash && k > 0 && model.has_windows_ple() && target->shape.ple_layer > 0)
             warm_anchor = false;
 #endif
@@ -1501,7 +1501,7 @@ slave_result Session::State::append(const std::string &text, int limit, std::str
             native::DFlashTreeRequest request{};
             const auto &calibration = tree_acceptance.acceptance();
             request.tree.depth = uint32_t(k);
-            request.tree.children = SLAVE_DFLASH_TREE_CHILDREN;
+            request.tree.children = QWENEDGE_DFLASH_TREE_CHILDREN;
             request.tree.slope = calibration.slope;
             std::copy(calibration.intercepts.begin(), calibration.intercepts.end(), request.tree.intercept);
             std::copy(tree_stop_tokens.begin(), tree_stop_tokens.end(), request.tree.stop_tokens);
@@ -1519,7 +1519,7 @@ slave_result Session::State::append(const std::string &text, int limit, std::str
 
             auto packed = draft->run(subset ? Pass::ProposeTreeSubset : Pass::ProposeTree, position, 0, block);
 
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
             request.tree.anchor = uint32_t(anchor);
             const auto tree = native::cuda_select_tree(packed, request);
 #else
@@ -1536,7 +1536,7 @@ slave_result Session::State::append(const std::string &text, int limit, std::str
             if (split) split->live_rows(physical);
             autotune.prepare_round(rounds, physical);
 
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
             if (sampling_buffer) sampler.prepare_target(device_sampler.input, history, block, 0, &layout);
 #endif
             picks = target->run(Pass::VerifyTree, position, rollback, block);
@@ -1558,7 +1558,7 @@ slave_result Session::State::append(const std::string &text, int limit, std::str
             }
 
             target->commit_tree(position, path, tree_commit_draft());
-#ifdef SLAVE_HAS_METAL
+#ifdef QWENEDGE_HAS_METAL
             if (kv_ssd) kv_ssd->commit_verified(position, int(path.size()), path);
 #endif
 
@@ -1589,7 +1589,7 @@ slave_result Session::State::append(const std::string &text, int limit, std::str
             continue;
         }
         confidence.clear();
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
         const bool sampled_draft = device_sampler.rejection && !reuse && k > 0;
         if (sampled_draft) sampler.prepare_draft(device_sampler.input, width, history);
 #endif
@@ -1633,7 +1633,7 @@ slave_result Session::State::append(const std::string &text, int limit, std::str
             }
             std::copy_n(picks.begin(), draft_width, block.begin() + 1);
             picks.erase(picks.begin(), picks.begin() + draft_width);
-#ifdef SLAVE_HAS_METAL
+#ifdef QWENEDGE_HAS_METAL
         } else if (uses_mtp_chain(k)) {
             // PLE row hashes need the proposed IDs on the host, once per round.
             target->advise_ple(position, std::span<const int>(&anchor, 1));
@@ -1645,7 +1645,7 @@ slave_result Session::State::append(const std::string &text, int limit, std::str
 #endif
         } else if (mtp) {
             for (int i = 0; i < k; ++i) {
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
                 if (sampled_draft) device_sampler.input.draft_offset = i;
 #endif
                 auto pick = draft->run(i ? Pass::MtpNext : Pass::MtpFirst, position + i, 0,
@@ -1658,7 +1658,7 @@ slave_result Session::State::append(const std::string &text, int limit, std::str
             }
         } else if (draft && k > 0) {
             int proposal_width = draft_width;
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
             // A causal draft cannot see the extra trailing mask positions.
             // Reuse the steady proposal graph for short output tails. Never
             // change the number of candidates offered to the target or callback.
@@ -1704,7 +1704,7 @@ slave_result Session::State::append(const std::string &text, int limit, std::str
         const int physical = int(block.size());
         if (picks.empty()) {
             autotune.prepare_round(rounds, physical);
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
             if (sampling_buffer)
                 sampler.prepare_target(device_sampler.input, history, block, sampled_draft ? live - 1 : 0);
 #endif
@@ -1735,7 +1735,7 @@ slave_result Session::State::append(const std::string &text, int limit, std::str
         // Only the emitted, materialized prefix survives. A bonus token stays
         // pending until the next verify or the next user turn's prefill.
         rollback = physical - keep;
-#ifdef SLAVE_HAS_METAL
+#ifdef QWENEDGE_HAS_METAL
         if (kv_ssd && kv_ssd->metal() && model.architecture.graph == BlockGraph::HyperConnection)
             kv_ssd->commit_verified(position, keep);
 #endif
@@ -1750,7 +1750,7 @@ slave_result Session::State::append(const std::string &text, int limit, std::str
         rollbacks += live > keep;
         active = emit(picks.at(keep - 1));
     }
-#ifdef SLAVE_HAS_METAL
+#ifdef QWENEDGE_HAS_METAL
     // Complete the final partial pages and surface asynchronous write errors
     // while the caller can still handle a failed request.
     if (kv_ssd && kv_ssd->metal()) kv_ssd->drain();
@@ -1788,7 +1788,7 @@ slave_result Session::State::append(const std::string &text, int limit, std::str
     faulted = false;
     return result;
 }
-slave_result generate(const GenerationOptions &o, const slave_callbacks &cb) {
+qwenedge_result generate(const GenerationOptions &o, const qwenedge_callbacks &cb) {
     return Session(o, cb).append(o.prompt, o.tokens);
 }
 
@@ -1815,7 +1815,7 @@ native::SavedTuneProfile run_hardware_autotune(const AutotuneOptions &opts, std:
     cal.offline_calibration_mode = true;
     cal.no_online_tune = false;
 
-    slave_callbacks silent_cb{};
+    qwenedge_callbacks silent_cb{};
     Session session(cal, silent_cb);
     auto &st = *session.state;
 
@@ -1827,7 +1827,7 @@ native::SavedTuneProfile run_hardware_autotune(const AutotuneOptions &opts, std:
     if (log) {
         const auto &hw = st.hw_plan;
         *log << "========================================================================\n";
-        *log << "  Slave 硬件感知调优 (Hardware-Aware MoE Offload Autotuner, tau = 0)\n";
+        *log << "  QwenEdge 硬件感知调优 (Hardware-Aware MoE Offload Autotuner, tau = 0)\n";
         *log << "========================================================================\n";
         *log << "[1/4] 硬件拓扑与显存容量感知\n";
         *log << "  GPU 设备         : " << hw.gpu_name << " (SM " << hw.cc_major << "." << hw.cc_minor
@@ -1988,7 +1988,7 @@ native::SavedTuneProfile run_hardware_autotune(const AutotuneOptions &opts, std:
         *log << "\n";
         if (!opts.output_path.empty()) {
             *log << "  已导出配置文件: " << opts.output_path << "\n";
-            *log << "  直接加载运行  : slave-cli generate --model \"" << st.o.model
+            *log << "  直接加载运行  : qwenedge-cli generate --model \"" << st.o.model
                  << "\" --tune-profile \"" << opts.output_path << "\" --ctx " << st.o.context
                  << " --prompt \"...\"\n";
         }
@@ -1997,4 +1997,4 @@ native::SavedTuneProfile run_hardware_autotune(const AutotuneOptions &opts, std:
     }
     return saved;
 }
-} // namespace slave
+} // namespace qwenedge

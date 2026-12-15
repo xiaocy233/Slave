@@ -10,7 +10,7 @@
 python3 tools/convert_dflash2.py /path/to/DFlash2 /path/to/dflash2-bf16.gguf \
   --gguf-python /path/to/llama.cpp/gguf-py --quant bf16
 
-./build/slave-cli generate \
+./build/qwenedge-cli generate \
   --model /path/to/Qwen4-35B-A3B.gguf \
   --draft /path/to/dflash2-bf16.gguf --dflash-strategy tree \
   --prompt '请计算 1+1，并简短解释。' --chat \
@@ -19,7 +19,7 @@ python3 tools/convert_dflash2.py /path/to/DFlash2 /path/to/dflash2-bf16.gguf \
 
 模型分片时，`--model` 指向第一片。转换器拒绝覆盖已有输出，在发布 GGUF 前检查张量范围和 128 字节对齐。引擎检查转换版本、词表、目标架构、特征层和草稿维度。
 
-CUDA 可在转换时指定 `--quant af4`，把原始 BF16 投影按每 64 个权重一组打包为 32 字节的 4 位编码和 4 字节的 BF16 缩放、偏置。该文件使用 Slave 转换版本 2，要求 CUDA 和 GPU 上的草稿投影。Metal 的运行时 AF4 转换仍使用 BF16 文件。AF4 会改变数值和草稿序列，建议用单独的文件名保留原版。
+CUDA 可在转换时指定 `--quant af4`，把原始 BF16 投影按每 64 个权重一组打包为 32 字节的 4 位编码和 4 字节的 BF16 缩放、偏置。该文件使用 QwenEdge 转换版本 2，要求 CUDA 和 GPU 上的草稿投影。Metal 的运行时 AF4 转换仍使用 BF16 文件。AF4 会改变数值和草稿序列，建议用单独的文件名保留原版。
 
 `--dflash-strategy tree|linear` 选择投机策略。CLI 在 Metal GPU 上常驻 KV 时默认使用 `tree`，启用 [SSD KV](metal-ssd-kv.md) 时使用 `linear`。CUDA 和 CPU 默认使用 `linear`。线性验证可用 `--draft-tokens` 选择 1—7 个提案，用 `--draft-min-p` 设置累计置信度截断阈值，设为 0 时关闭截断。MTP 不受此策略参数影响。
 
@@ -46,7 +46,7 @@ C++ Session 的 `GenerationOptions::dflash_strategy` 默认为 `DFlashStrategy::
 
 ## 内存与支持范围
 
-`--memory-report` 在加载、Prefill 和 Decode 阶段输出 `SLAVE_MEMORY`，包含 Metal 已分配字节数、观察到的峰值及跳过的内置 MTP 字节数。Metal 分配包含映射权重，不等于精确物理驻留量。预算监控应同时记录 Metal 分配、进程 footprint、系统内存压力和 swap。
+`--memory-report` 在加载、Prefill 和 Decode 阶段输出 `QWENEDGE_MEMORY`，包含 Metal 已分配字节数、观察到的峰值及跳过的内置 MTP 字节数。Metal 分配包含映射权重，不等于精确物理驻留量。预算监控应同时记录 Metal 分配、进程 footprint、系统内存压力和 swap。
 
 树模式需要 CUDA 或 Metal 和内部专家放置。仅 Metal FP16 QSA 快速路径支持显式启用 SSD 树验证，其他树模式要求 GPU 常驻 KV。CUDA 还要求 Qwen4 的紧凑 GDN 状态和受支持的 PLE 卷积形状。使用 CPU、`host_kv`、`place` 或仅处理前缀的 `keep` 回调时应选择 `--dflash-strategy linear`。专家和 NGram 卸载与 SSD KV 是不同功能。分支布局、验证宽度、专家分流和量化精度可能影响浮点结果，输出不保证与线性策略逐 token 一致。
 

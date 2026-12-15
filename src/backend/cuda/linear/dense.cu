@@ -8,7 +8,7 @@
 #include "ggml-cuda/getrows.cuh"
 #include "ggml-cuda/vecdotq.cuh"
 
-namespace slave::native {
+namespace qwenedge::native {
 namespace {
 void require_cuda(Tensor *, int, int, void *) { GGML_ABORT("Q6 projection requires CUDA"); }
 
@@ -385,7 +385,7 @@ Tensor *mapped_embedding_rows(ggml_context *c, MappedEmbedding &mapped, Tensor *
     Tensor *args[]{ids};
     auto *out = ggml_custom_4d(c, GGML_TYPE_F32, weight->ne[0], ids->ne[0], 1, 1,
                                args, 1, require_cuda, 1, nullptr);
-    slave_cuda_attach(out, [](Tensor *t, cudaStream_t stream, void *user) {
+    qwenedge_cuda_attach(out, [](Tensor *t, cudaStream_t stream, void *user) {
         const auto &table = *static_cast<const MappedEmbedding *>(user);
         const auto *w = table.weight;
         const auto *ids = t->src[0];
@@ -400,7 +400,7 @@ Tensor *mapped_embedding_rows(ggml_context *c, MappedEmbedding &mapped, Tensor *
 Tensor *vocabulary_partial_peaks(ggml_context *c, Tensor *partial, int per_tile, bool per_row) {
     auto *peaks = ggml_custom_4d(c, GGML_TYPE_F32, partial->ne[0] / per_tile, per_row ? partial->ne[1] : 1,
                                  1, 1, &partial, 1, require_cuda, 1, nullptr);
-    slave_cuda_attach(peaks, [](Tensor *t, cudaStream_t stream, void *) {
+    qwenedge_cuda_attach(peaks, [](Tensor *t, cudaStream_t stream, void *) {
         auto *src = t->src[0];
         compact_tile_peaks<<<dim3((t->ne[0] + 127) / 128, t->ne[1]), 128, 0, stream>>>(
             static_cast<const unsigned long long *>(src->data), int(src->ne[0]), int(src->ne[1] / t->ne[1]),
@@ -413,7 +413,7 @@ Tensor *vocabulary_peaks(ggml_context *c, Tensor *logits, int width, bool per_ro
     Tensor *args[]{logits};
     auto *out = ggml_custom_4d(c, GGML_TYPE_F32, logits->ne[0] / width, per_row ? logits->ne[1] : 1, 1, 1,
                                args, 1, require_cuda, 1, nullptr);
-    slave_cuda_attach(out, [](Tensor *t, cudaStream_t stream, void *) {
+    qwenedge_cuda_attach(out, [](Tensor *t, cudaStream_t stream, void *) {
         auto *x = t->src[0];
         tile_peaks<<<dim3(x->ne[0] / 128, t->ne[1]), 128, 0, stream>>>(
             static_cast<const float *>(x->data), int(x->ne[0]), int(x->ne[1] / t->ne[1]), static_cast<float *>(t->data),
@@ -433,7 +433,7 @@ Tensor *vocabulary_tile_ids(ggml_context *c, Tensor *tiles, int width) {
     auto *out = ggml_custom_4d(c, GGML_TYPE_I32, tiles->ne[0] * width, 1, 1, 1,
                                &tiles, 1, require_cuda, 1, nullptr);
     out->op_params[6] = width;
-    slave_cuda_attach(out, [](Tensor *t, cudaStream_t stream, void *) {
+    qwenedge_cuda_attach(out, [](Tensor *t, cudaStream_t stream, void *) {
         expand_vocabulary_tiles<<<int((t->ne[0] + 255) / 256), 256, 0, stream>>>(
             static_cast<const int *>(t->src[0]->data), static_cast<int *>(t->data),
             int(t->ne[0]), t->op_params[6]);
@@ -508,7 +508,7 @@ Tensor *dense_af4_rows(ggml_context *c, Tensor *weight, Tensor *q8) {
     GGML_ASSERT(weight->ne[0] % 36 == 0 && q8->ne[0] == weight->ne[0] / 36 * 2 * sizeof(block_q8_1));
     Tensor *args[]{weight, q8};
     auto *out = ggml_custom_4d(c, GGML_TYPE_F32, weight->ne[1], q8->ne[1], 1, 1, args, 2, require_cuda, 1, nullptr);
-    slave_cuda_attach(out, [](Tensor *t, cudaStream_t stream, void *) {
+    qwenedge_cuda_attach(out, [](Tensor *t, cudaStream_t stream, void *) {
         const int rows = int(t->ne[0]), tokens = int(t->ne[1]), groups = int(t->src[0]->ne[0] / 36);
         auto run = [&]<int T>() {
             af4_rows<T><<<dim3((rows+3)/4,(tokens+T-1)/T),128,0,stream>>>(
@@ -527,7 +527,7 @@ Tensor *dense_indexed_vocabulary(ggml_context *c, Tensor *weight, Tensor *q8, Te
     GGML_ASSERT(weight->type == GGML_TYPE_Q6_K && weight->ne[0] == 2048 && ids->ne[0] % 16 == 0);
     Tensor *args[]{weight, q8, ids};
     auto *out = ggml_custom_4d(c, GGML_TYPE_F32, ids->ne[0], q8->ne[1], 1, 1, args, 3, require_cuda, 1, nullptr);
-    slave_cuda_attach(out, indexed_head_gpu, nullptr);
+    qwenedge_cuda_attach(out, indexed_head_gpu, nullptr);
     out->op_params[6] = -1; // Unresolved only during graph construction/sizing.
     out->op_params[7] = tile_width;
     return out;
@@ -535,7 +535,7 @@ Tensor *dense_indexed_vocabulary(ggml_context *c, Tensor *weight, Tensor *q8, Te
 void prepare_indexed_vocabulary(ggml_cgraph *graph) {
     for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
         auto *t = ggml_graph_node(graph, i);
-        if (slave_cuda_op(t).launch != indexed_head_gpu || t->op_params[6] != -1) continue;
+        if (qwenedge_cuda_op(t).launch != indexed_head_gpu || t->op_params[6] != -1) continue;
         int device = 0; probe_check(cudaGetDevice(&device));
         KernelShape shape{device, KernelFamily::IndexedHead, int(t->ne[1]), int(t->ne[0]),
                           t->op_params[7], int(t->src[0]->ne[1])};
@@ -545,7 +545,7 @@ void prepare_indexed_vocabulary(ggml_cgraph *graph) {
 Tensor *vocabulary_subset(ggml_context *c, Tensor *weight, Tensor *q8, Tensor *tiles, int width) {
     Tensor *args[]{weight, q8, tiles};
     auto *out = ggml_custom_4d(c, GGML_TYPE_F32, tiles->ne[0] * width, 1, 1, 1, args, 3, require_cuda, 1, nullptr);
-    slave_cuda_attach(out, [](Tensor *t, cudaStream_t stream, void *) {
+    qwenedge_cuda_attach(out, [](Tensor *t, cudaStream_t stream, void *) {
         raw_q6::vocabulary_one<8><<<int(t->ne[0] / 8), 256, 0, stream>>>(
             static_cast<const block_q6_K *>(t->src[0]->data), static_cast<const block_q8_1 *>(t->src[1]->data),
             static_cast<float *>(t->data), static_cast<const int *>(t->src[2]->data), int(t->ne[0] / t->src[2]->ne[0]));
@@ -557,7 +557,7 @@ Tensor *vocabulary_token(ggml_context *c, Tensor *local, Tensor *tiles, int widt
     Tensor *args[]{local, tiles};
     auto *out = ggml_custom_4d(c, GGML_TYPE_I32, 1, 1, 1, 1, args, 2, require_cuda, 1, nullptr);
     out->op_params[6] = width;
-    slave_cuda_attach(out, [](Tensor *t, cudaStream_t stream, void *) {
+    qwenedge_cuda_attach(out, [](Tensor *t, cudaStream_t stream, void *) {
         absolute_token<<<1, 1, 0, stream>>>(static_cast<const int *>(t->src[0]->data),
             static_cast<const int *>(t->src[1]->data), static_cast<int *>(t->data), t->op_params[6]);
         check(cudaPeekAtLastError());
@@ -569,14 +569,14 @@ Tensor *dense_standard(ggml_context *c, Tensor *w, Tensor *q, Tensor *live) {
     Tensor *inputs[]{q, w, live};
     auto *result = ggml_custom_4d(c, GGML_TYPE_F32, w->ne[1], q->ne[1], 1, 1, inputs, live ? 3 : 2,
                                   require_cuda, 1, nullptr);
-    slave_cuda_attach(result, launch_standard, nullptr);
+    qwenedge_cuda_attach(result, launch_standard, nullptr);
     return result;
 }
 Tensor *vocabulary_argmax(ggml_context *c, Tensor *weight, Tensor *q8) {
     Tensor *args[]{weight, q8};
     const int groups = int((weight->ne[1] + vocabulary_group_rows - 1) / vocabulary_group_rows);
     auto *partial = ggml_custom_4d(c, GGML_TYPE_I64, groups, q8->ne[1], 1, 1, args, 2, require_cuda, 1, nullptr);
-    slave_cuda_attach(partial, [](Tensor *p, cudaStream_t stream, void *) {
+    qwenedge_cuda_attach(partial, [](Tensor *p, cudaStream_t stream, void *) {
         const auto *w = static_cast<const block_q6_K *>(p->src[0]->data);
         const auto *x = static_cast<const block_q8_1 *>(p->src[1]->data);
         auto *out = static_cast<unsigned long long *>(p->data);
@@ -605,7 +605,7 @@ Tensor *vocabulary_argmax(ggml_context *c, Tensor *weight, Tensor *q8) {
         check(cudaPeekAtLastError());
     }, nullptr);
     auto *result = ggml_custom_4d(c, GGML_TYPE_I32, q8->ne[1], 1, 1, 1, &partial, 1, require_cuda, 1, nullptr);
-    slave_cuda_attach(result, [](Tensor *o, cudaStream_t stream, void *) {
+    qwenedge_cuda_attach(result, [](Tensor *o, cudaStream_t stream, void *) {
         raw_q6::vocabulary_finish<<<int(o->ne[0]), 256, 0, stream>>>(static_cast<const unsigned long long *>(o->src[0]->data),
                                                                      int(o->src[0]->ne[0]), static_cast<int *>(o->data));
         check(cudaPeekAtLastError());
@@ -615,14 +615,14 @@ Tensor *vocabulary_argmax(ggml_context *c, Tensor *weight, Tensor *q8) {
 Tensor *dense_q8_rows(ggml_context *c, Tensor *weight, Tensor *q) {
     Tensor *inputs[]{weight, q};
     auto *out = ggml_custom_4d(c, GGML_TYPE_F32, weight->ne[1], q->ne[1], 1, 1, inputs, 2, require_cuda, 1, nullptr);
-    slave_cuda_attach(out, launch_q8_rows, nullptr);
+    qwenedge_cuda_attach(out, launch_q8_rows, nullptr);
     ggml_set_name(out, "q8_small_rows");
     return out;
 }
 Tensor *dense_bf16_rows(ggml_context *c, Tensor *weight, Tensor *x) {
     Tensor *inputs[]{weight, x};
     auto *out = ggml_custom_4d(c, GGML_TYPE_F32, weight->ne[1], x->ne[1], 1, 1, inputs, 2, require_cuda, 1, nullptr);
-    slave_cuda_attach(out, [](Tensor *t, cudaStream_t stream, void *) {
+    qwenedge_cuda_attach(out, [](Tensor *t, cudaStream_t stream, void *) {
         const auto *w = static_cast<const __nv_bfloat162 *>(t->src[0]->data);
         const auto *x = static_cast<const float2 *>(t->src[1]->data);
         auto *y = static_cast<float *>(t->data);
@@ -647,7 +647,7 @@ Tensor *dense_bf16_rows(ggml_context *c, Tensor *weight, Tensor *x) {
 Tensor *hc_q8_down(ggml_context *c, Tensor *weight, Tensor *q) {
     Tensor *args[]{weight, q};
     auto *out = ggml_custom_4d(c, GGML_TYPE_F32, weight->ne[1], q->ne[1], 1, 1, args, 2, require_cuda, 1, nullptr);
-    slave_cuda_attach(out, [](Tensor *t, cudaStream_t stream, void *) {
+    qwenedge_cuda_attach(out, [](Tensor *t, cudaStream_t stream, void *) {
         const auto *w = static_cast<const block_q8_0 *>(t->src[0]->data);
         const auto *a = static_cast<const block_q8_1 *>(t->src[1]->data);
         const int rows = int(t->ne[0]);
@@ -674,7 +674,7 @@ Tensor *hc_q8_mix(ggml_context *c, Tensor *weight, Tensor *q8, Tensor *normalize
     const int copies = q8->ne[1] > 4 ? 2 : 1;
     auto *out = ggml_custom_4d(c, GGML_TYPE_F32, 2048 + copies * bytes / sizeof(float), q8->ne[1],
                                1, 1, inputs, 3, require_cuda, 1, nullptr);
-    slave_cuda_attach(out, launch_hc_mix, nullptr);
+    qwenedge_cuda_attach(out, launch_hc_mix, nullptr);
     ggml_set_name(out, "hc_project_mix");
     if (packed) {
         const int64_t rows = q8->ne[1];
@@ -703,4 +703,4 @@ bool supports_dense_q6() {
     check(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device));
     return major >= 8;
 }
-} // namespace slave::native
+} // namespace qwenedge::native

@@ -7,7 +7,7 @@
 #include <cmath>
 #include <cstdlib>
 
-namespace slave::native {
+namespace qwenedge::native {
 namespace {
 constexpr int top = 16, rank = 256;
 
@@ -285,5 +285,5 @@ std::shared_ptr<MappedDflashCodebooks> map_dflash_codebooks(const ggml_tensor *p
     mapped->successor = reinterpret_cast<const uint16_t *>(static_cast<const char *>(alias) + bytes);
     return mapped;
 }
-void dflash_cuda_attach(ggml_tensor *out, MappedDflashCodebooks *mapped) { slave_cuda_attach(out, launch, mapped); }
-} // namespace slave::native
+void dflash_cuda_attach(ggml_tensor *out, MappedDflashCodebooks *mapped) { qwenedge_cuda_attach(out, launch, mapped); }
+} // namespace qwenedge::native

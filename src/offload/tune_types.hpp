@@ -1,7 +1,7 @@
 #pragma once
 #include <cstdint>
 
-namespace slave::native {
+namespace qwenedge::native {
 
 inline constexpr int kTuneMaxRows = 8;
 inline constexpr int kTuneMaxTopK = 8;
@@ -44,4 +44,4 @@ struct alignas(64) TuneLayerRecord {
     uint64_t cpu_exec_ns;
 };
 
-} // namespace slave::native
+} // namespace qwenedge::native

@@ -3,7 +3,7 @@
 #include <compare>
 #include <functional>
 
-namespace slave::native {
+namespace qwenedge::native {
 enum class KernelFamily { IndexedHead, ExpertGate };
 // Device identity only keys measured results; it never supplies a preferred kernel.
 struct KernelShape {
@@ -18,4 +18,4 @@ struct KernelChoice {
 };
 KernelChoice select_cuda_kernel(const KernelShape &, const std::function<KernelChoice()> &calibrate);
 KernelChoice compare_kernel_samples(std::array<double, 5> reference, std::array<double, 5> candidate);
-} // namespace slave::native
+} // namespace qwenedge::native

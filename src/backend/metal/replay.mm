@@ -20,7 +20,7 @@ extern "C" id<MTLComputePipelineState> sm_hoststep_wait_pipeline(id<MTLDevice> d
 #pragma METAL internals : enable
 #include <metal_stdlib>
 using namespace metal;
-kernel void slave_host_wait(volatile coherent(system) device const uint *released [[buffer(0)]],
+kernel void qwenedge_host_wait(volatile coherent(system) device const uint *released [[buffer(0)]],
                            constant uint2 &args [[buffer(1)]], device uint *seen [[buffer(2)]]) {
     for(uint i=0;i<args.y;++i) {
         atomic_thread_fence(mem_flags::mem_device,memory_order_seq_cst,static_cast<thread_scope>(3));
@@ -30,7 +30,7 @@ kernel void slave_host_wait(volatile coherent(system) device const uint *release
 )MSL";
         NSError *error=nil;
         id<MTLLibrary> library=[device newLibraryWithSource:source options:nil error:&error];
-        id<MTLFunction> function=[library newFunctionWithName:@"slave_host_wait"];
+        id<MTLFunction> function=[library newFunctionWithName:@"qwenedge_host_wait"];
         id<MTLComputePipelineState> candidate=function ? [device newComputePipelineStateWithFunction:function error:&error] : nil;
         [function release]; [library release];
         if (!candidate) { fprintf(stderr,"Metal host-step wait unsupported: %s\n",error.localizedDescription.UTF8String); return; }
@@ -332,12 +332,12 @@ extern "C" bool sm_plan_submit(id<MTLCommandBuffer> cb) {
     if (active->residency)
         [cb useResidencySet:active->residency];
     auto wrapper = ggml_metal_encoder_init(cb, true);
-    auto encoder = [&]() { return (id<MTLComputeCommandEncoder>)slave_metal_native_encoder(wrapper); };
+    auto encoder = [&]() { return (id<MTLComputeCommandEncoder>)qwenedge_metal_native_encoder(wrapper); };
     NSUInteger begin = 0;
     for (const auto &b : active->boundaries) {
         execute_range(encoder(), begin, b.position);
         [encoder() memoryBarrierWithScope:MTLBarrierScopeBuffers];
-        slave_metal_encode(wrapper, b.node, b.buffers.data());
+        qwenedge_metal_encode(wrapper, b.node, b.buffers.data());
         [encoder() memoryBarrierWithScope:MTLBarrierScopeBuffers];
         begin = b.position;
     }

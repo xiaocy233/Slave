@@ -2,7 +2,7 @@
 #include <cstddef>
 #include <span>
 
-namespace slave::native {
+namespace qwenedge::native {
 inline size_t draft_prefix(std::span<const float> probabilities, double threshold) {
     if (threshold <= 0) return probabilities.size();
     double chain = 1.0;
@@ -14,4 +14,4 @@ inline size_t draft_prefix(std::span<const float> probabilities, double threshol
     }
     return kept;
 }
-} // namespace slave::native
+} // namespace qwenedge::native

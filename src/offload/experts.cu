@@ -20,7 +20,7 @@
 #include <cstring>
 #include <map>
 
-namespace slave::native {
+namespace qwenedge::native {
 namespace {
 class CudaOutOfMemory : public std::runtime_error {
   public:
@@ -1895,7 +1895,7 @@ struct Split final : Experts {
     static void finish_gpu(Tensor *t, cudaStream_t stream, void *opaque) {
         auto &s = *static_cast<Split *>(opaque);
         int n = int(ggml_nelements(t));
-        const auto *routed_work = static_cast<const Work *>(slave_cuda_op(t->src[0]).context);
+        const auto *routed_work = static_cast<const Work *>(qwenedge_cuda_op(t->src[0]).context);
         if (routed_work && routed_work->used_dual) {
             add_dual_shared<<<(n + 255) / 256, 256, 0, stream>>>(
                 static_cast<const float *>(t->src[0]->data),
@@ -1910,12 +1910,12 @@ struct Split final : Experts {
         else
             require_cuda(cudaStreamWaitEvent(stream, s.branch.done, 0));
         if (s.resident_branch.stream && t->ne[1] <= 8) {
-            const auto *work = static_cast<const Work *>(slave_cuda_op(t->src[0]).context);
+            const auto *work = static_cast<const Work *>(qwenedge_cuda_op(t->src[0]).context);
             if (s.has_iq2(*work) || s.parallel_mixed(*work))
                 require_cuda(cudaStreamWaitEvent(stream, s.resident_branch.done, 0));
         }
         if (t->src[0]->src[3] && !(t->src[0]->op_params[7] & JoinAtConsumer)) {
-            const auto *work = static_cast<const Work *>(slave_cuda_op(t->src[0]).context);
+            const auto *work = static_cast<const Work *>(qwenedge_cuda_op(t->src[0]).context);
             require_cuda(cudaStreamWaitEvent(stream, s.layers[work->index + 1]->ready, 0));
         }
         if (!s.resident) {
@@ -1926,7 +1926,7 @@ struct Split final : Experts {
             return;
         }
         if (signaled && s.mapped_parts.ptr && s.resident_ids.ptr) {
-            const auto &work = *static_cast<const Work *>(slave_cuda_op(t->src[0]).context);
+            const auto &work = *static_cast<const Work *>(qwenedge_cuda_op(t->src[0]).context);
             join_mapped_parts<<<dim3((s.width + 127) / 128, t->ne[1]), 128, 0, stream>>>(
                 static_cast<const float *>(t->src[0]->data), s.mapped_parts.alias,
                 static_cast<const float *>(t->src[1]->data), s.resident_ids.ptr, s.needs_cpu.ptr,
@@ -1976,7 +1976,7 @@ struct Split final : Experts {
         if (!mixed_iq_cache || !resident || !iq_scratch.ptr ||
             !IqExpertKernel::supports_weights(width, inner, top)) return;
         for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
-            auto op = slave_cuda_op(ggml_graph_node(graph, i));
+            auto op = qwenedge_cuda_op(ggml_graph_node(graph, i));
             if (op.launch != start_gpu) continue;
             auto &w = *static_cast<Work *>(op.context);
             if (w.owner != this || w.rows < 5 || w.rows > 8 || has_iq2(w)) continue;
@@ -2000,7 +2000,7 @@ struct Split final : Experts {
         std::vector<Tensor *> producer(layers.size());
         for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
             auto *node = ggml_graph_node(graph, i);
-            auto op = slave_cuda_op(node);
+            auto op = qwenedge_cuda_op(node);
             if (op.launch != start_gpu) continue;
             auto *work = static_cast<Work *>(op.context);
             if (auto *previous = producer[work->index]) {
@@ -2018,7 +2018,7 @@ struct Split final : Experts {
         auto &w = work.try_emplace({i, rows}, Work{this, layers.at(i).get(), rows, i}).first->second;
         Tensor *args[]{ensure_cont(c, x), ensure_cont(c, expert), ensure_cont(c, weight)};
         auto *t = ggml_custom_4d(c, GGML_TYPE_I32, 1, 1, 1, 1, args, 3, misplaced, 1, nullptr);
-        slave_cuda_attach(t, stage_gpu, &w);
+        qwenedge_cuda_attach(t, stage_gpu, &w);
         return t;
     }
     Tensor *begin_predicted(ggml_context *c, int i, Tensor *x, Tensor *expert, Tensor *weight,
@@ -2032,7 +2032,7 @@ struct Split final : Experts {
                                  misplaced, 1, nullptr);
         // Prefill stages a rolling expert ring and mutates host-side DMA state.
         // Replaying it as a captured graph bypasses that per-chunk work.
-        slave_cuda_attach(t, start_gpu, &w, rows < kDualMinPrefillRows);
+        qwenedge_cuda_attach(t, start_gpu, &w, rows < kDualMinPrefillRows);
         return t;
     }
     bool supports_shared_join(int rows) const override {
@@ -2049,7 +2049,7 @@ struct Split final : Experts {
         Tensor *args[] = {routed, ensure_cont(c, shared), gate, keep_alive};
         const int nargs = keep_alive ? 4 : gate ? 3 : 2;
         auto *t = ggml_custom_4d(c, GGML_TYPE_F32, width, routed->ne[1], 1, 1, args, nargs, misplaced, 1, nullptr);
-        slave_cuda_attach(t, finish_gpu, this, routed->ne[1] < kDualMinPrefillRows);
+        qwenedge_cuda_attach(t, finish_gpu, this, routed->ne[1] < kDualMinPrefillRows);
         return t;
     }
     Tensor *finish(ggml_context *c, Tensor *routed, Tensor *shared) override {
@@ -2078,7 +2078,7 @@ struct Split final : Experts {
         live.store(count, std::memory_order_release);
         if (signal.ptr) signal.ptr->live_rows = count;
     }
-    void stats(slave_result &r) const override {
+    void stats(qwenedge_result &r) const override {
         r.cpu_assignments = cpu_jobs;
         r.gpu_assignments = gpu_jobs + (signal.ptr ? signal.ptr->all_resident : 0);
         r.captured_passes = captures;
@@ -2222,7 +2222,7 @@ struct Split final : Experts {
         captures = 0;
         if (signal.ptr) signal.ptr->all_resident = 0;
     }
-    void place(const slave_callbacks &cb, int round) override {
+    void place(const qwenedge_callbacks &cb, int round) override {
         if (!cb.place || !resident)
             return;
         for (size_t i = 0; i < layers.size(); ++i) {
@@ -2425,4 +2425,4 @@ std::unique_ptr<Experts> make_experts(const Weights &m, int layers, int top, int
     split->measured_prefill_bytes = graphs.prefill;
     return split;
 }
-} // namespace slave::native
+} // namespace qwenedge::native

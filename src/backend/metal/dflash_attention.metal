@@ -2,10 +2,10 @@
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 using namespace metal;
 using namespace mpp::tensor_ops;
-#define SLAVE_DFLASH_QUERY_ROWS 8u
-#define SLAVE_DFLASH_SLIDING_WINDOW 2048u
-#define SLAVE_DFLASH_ATTENTION_ROWS 32u
-#define SLAVE_DFLASH_HEAD_DIMENSION 128u
+#define QWENEDGE_DFLASH_QUERY_ROWS 8u
+#define QWENEDGE_DFLASH_SLIDING_WINDOW 2048u
+#define QWENEDGE_DFLASH_ATTENTION_ROWS 32u
+#define QWENEDGE_DFLASH_HEAD_DIMENSION 128u
 
 template <bool Causal>
 inline void sm_df_ring_split(
@@ -15,9 +15,9 @@ inline void sm_df_ring_split(
     threadgroup float *score_storage, threadgroup float *row_max,
     threadgroup float *row_sum, threadgroup float *previous_scale,
     uint thread_index, uint lane, uint simd_group) {
-  constexpr ushort M = SLAVE_DFLASH_ATTENTION_ROWS, N = 128,
-                   D = SLAVE_DFLASH_HEAD_DIMENSION, TileK = 64;
-  constexpr uint Rows = SLAVE_DFLASH_QUERY_ROWS, Window = SLAVE_DFLASH_SLIDING_WINDOW;
+  constexpr ushort M = QWENEDGE_DFLASH_ATTENTION_ROWS, N = 128,
+                   D = QWENEDGE_DFLASH_HEAD_DIMENSION, TileK = 64;
+  constexpr uint Rows = QWENEDGE_DFLASH_QUERY_ROWS, Window = QWENEDGE_DFLASH_SLIDING_WINDOW;
   uint common_start =
       cache_length >= Window - 1 ? cache_length - (Window - 1) : 0;
   uint old_count = cache_length - common_start;
@@ -251,8 +251,8 @@ template <uint QHeads>
 inline void sm_df_ring_reduce(device const float *partials,
                                          device float *output, uint query_group, uint splits,
                                          uint thread_index) {
-  constexpr uint M = SLAVE_DFLASH_ATTENTION_ROWS, D = SLAVE_DFLASH_HEAD_DIMENSION,
-                 Rows = SLAVE_DFLASH_QUERY_ROWS, Stride = M * D + 2 * M;
+  constexpr uint M = QWENEDGE_DFLASH_ATTENTION_ROWS, D = QWENEDGE_DFLASH_HEAD_DIMENSION,
+                 Rows = QWENEDGE_DFLASH_QUERY_ROWS, Stride = M * D + 2 * M;
   constexpr uint Chunk = D / 8;
   uint row = thread_index / 8;
   uint dim = (thread_index % 8) * Chunk;
@@ -334,7 +334,7 @@ kernel void sm_dflash_ring_reduce(device float *workspace [[buffer(0)]],
     sm_df_ring_reduce<16>(partial + group * 4 * (32 * 128 + 2 * 32), workspace, group, 4, tid);
 }
 
-#undef SLAVE_DFLASH_QUERY_ROWS
-#undef SLAVE_DFLASH_SLIDING_WINDOW
-#undef SLAVE_DFLASH_ATTENTION_ROWS
-#undef SLAVE_DFLASH_HEAD_DIMENSION
+#undef QWENEDGE_DFLASH_QUERY_ROWS
+#undef QWENEDGE_DFLASH_SLIDING_WINDOW
+#undef QWENEDGE_DFLASH_ATTENTION_ROWS
+#undef QWENEDGE_DFLASH_HEAD_DIMENSION

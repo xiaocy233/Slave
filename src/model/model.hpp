@@ -13,7 +13,7 @@
 #include <unordered_map>
 #include <unordered_set>
 
-namespace slave::native {
+namespace qwenedge::native {
 using Tensor = ggml_tensor;
 template <class T, auto Free> struct Deleter {
     void operator()(T *p) const { Free(p); }
@@ -158,4 +158,4 @@ class Vocab {
     int tool_call_start_id() const { return tool_call_start; }
     int tool_call_end_id() const { return tool_call_end; }
 };
-} // namespace slave::native
+} // namespace qwenedge::native

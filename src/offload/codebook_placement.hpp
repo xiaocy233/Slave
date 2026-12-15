@@ -3,7 +3,7 @@
 #include <cstddef>
 #include <cmath>
 
-namespace slave::native {
+namespace qwenedge::native {
 // A cold-start traffic estimate, not a device-model allowlist. Both candidate
 // plans use the same PCIe link. Common expert traffic cancels in the comparison.
 struct CodebookPlacement {
@@ -34,4 +34,4 @@ inline double selector_codebook_traffic(int rows, int candidates, size_t row_byt
     // Each block shares a predecessor and reads every possible successor.
     return row_bytes * predecessors * (1.0 + candidates);
 }
-} // namespace slave::native
+} // namespace qwenedge::native

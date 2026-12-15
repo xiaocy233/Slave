@@ -5,7 +5,7 @@
 #include <cmath>
 #include <stdexcept>
 
-namespace slave::native {
+namespace qwenedge::native {
 namespace {
 
 constexpr uint32_t kInitialSlots = 1024;
@@ -166,7 +166,7 @@ void LookupAcceptance::observe(uint32_t length, std::span<const LookupAgreement>
 }
 
 LookupAgreement lookupAgreement(uint32_t token, uint32_t depth, std::span<const uint32_t> candidates) {
-  constexpr uint32_t kCandidates = SLAVE_DFLASH_CANDIDATES;
+  constexpr uint32_t kCandidates = QWENEDGE_DFLASH_CANDIDATES;
   if ((uint64_t{depth} + 1) * kCandidates > candidates.size())
     return LookupAgreement::Unknown;
   const std::span<const uint32_t> at = candidates.subspan(uint64_t{depth} * kCandidates, kCandidates);

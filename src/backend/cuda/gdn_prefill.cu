@@ -3,7 +3,7 @@
 #include "gdn_prefill_kernel.hpp"
 #include <cstring>
 
-namespace slave::native {
+namespace qwenedge::native {
 namespace {
 void invalid_backend(ggml_tensor *, int, int, void *) { GGML_ABORT("GDN prefill requires CUDA"); }
 GdnPrefillInput inputs(const ggml_tensor *t) {
@@ -55,7 +55,7 @@ ggml_tensor *gdn_prefill_prepare(ggml_context *c, ggml_tensor *qkv, ggml_tensor 
                              invalid_backend, 1, nullptr);
     std::memcpy(t->op_params + 6, &eps, sizeof eps);
     ggml_set_name(t, "gdn_prefill_prepare");
-    slave_cuda_attach(t, launch_prepare, nullptr);
+    qwenedge_cuda_attach(t, launch_prepare, nullptr);
     return t;
 }
 ggml_tensor *gdn_prefill_finish(ggml_context *c, ggml_tensor *prepared, ggml_tensor *initial, ggml_tensor *gate,
@@ -71,9 +71,9 @@ ggml_tensor *gdn_prefill_finish(ggml_context *c, ggml_tensor *prepared, ggml_ten
     std::memcpy(t->op_params + 6, &eps, sizeof eps);
     t->op_params[7] = sigmoid;
     ggml_set_name(t, "gdn_prefill_recurrence_norm");
-    slave_cuda_attach(t, launch_finish, nullptr);
+    qwenedge_cuda_attach(t, launch_finish, nullptr);
     *next_state = ggml_view_1d(c, t, state, output * sizeof(float));
     *next_history = ggml_view_1d(c, t, history, (output + state) * sizeof(float));
     return ggml_view_2d(c, t, heads * 128, rows, heads * 128 * sizeof(float), 0);
 }
-} // namespace slave::native
+} // namespace qwenedge::native

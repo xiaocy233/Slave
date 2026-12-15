@@ -1,5 +1,5 @@
 #include "kv_ssd.hpp"
-#ifdef SLAVE_HAS_METAL
+#ifdef QWENEDGE_HAS_METAL
 #include "backend/metal/dispatch.h"
 #include "ggml-alloc.h"
 #include <numeric>
@@ -36,7 +36,7 @@
 #include <unistd.h>
 #endif
 
-namespace slave::native {
+namespace qwenedge::native {
 namespace {
 
 using SteadyClock = std::chrono::steady_clock;
@@ -787,7 +787,7 @@ Tensor *typed_view_3d(ggml_context *c, Tensor *arena, size_t offset, ggml_type t
     return v;
 }
 
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
 struct UploadArena {
     void *h_pinned = nullptr;
     void *d_mapped = nullptr;
@@ -848,7 +848,7 @@ struct QsaSsdStore::Impl {
         std::vector<uint8_t> referenced;
         size_t clock_hand = 0;
 
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
         void *d_k_cache = nullptr;
         void *d_v_cache = nullptr;
         size_t gpu_slots = 0;
@@ -871,7 +871,7 @@ struct QsaSsdStore::Impl {
 
         LayerArchive(Impl *o, int layer_id) : owner(o), il(layer_id) {}
         ~LayerArchive() {
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
             if (d_k_cache)
                 qsa_cuda_free_device(d_k_cache);
             if (d_v_cache)
@@ -905,7 +905,7 @@ struct QsaSsdStore::Impl {
             tail.reserve(stride);
             file.open(owner->dir_path, il, owner->instance_id);
 
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
             if (owner->has_gpu) {
                 const size_t dense_cap = round_up(size_t(std::min(owner->max_cells, std::max(256, budget))), 256);
                 const size_t dense_rows = size_t(std::max(64, owner->max_batch_rows));
@@ -946,7 +946,7 @@ struct QsaSsdStore::Impl {
         }
 
         void gpu_invalidate(uint32_t cell) {
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
             if (cell < gpu_loc.size() && gpu_loc[cell] > 0) {
                 const int32_t slot = gpu_loc[cell];
                 if (size_t(slot) < gpu_tag.size() && gpu_tag[slot] == int32_t(cell)) {
@@ -960,7 +960,7 @@ struct QsaSsdStore::Impl {
 #endif
         }
 
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
         void next_gpu_epoch() {
             if (++gpu_epoch == 0) {
                 std::fill(gpu_protected.begin(), gpu_protected.end(), 0);
@@ -1198,7 +1198,7 @@ struct QsaSsdStore::Impl {
             return runs;
         }
 
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
         void assign_promotions(const std::vector<uint32_t> &miss_cells, std::vector<int32_t> &promote, bool &any_promoted) {
             const int num_misses = int(miss_cells.size());
             promote.assign(size_t(num_misses), -1);
@@ -1313,7 +1313,7 @@ struct QsaSsdStore::Impl {
             gather_us += elapsed_us(t0);
         }
 
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
         // Zero-split decode mailbox gather: overlaps with GPU attn_qkv + norm + rope!
         void gather_mailbox_host(const QsaMailboxSlot &slot) {
             const auto t0 = SteadyClock::now();
@@ -1573,7 +1573,7 @@ struct QsaSsdStore::Impl {
             const int active = int(cells.size());
             GGML_ASSERT(active <= cap);
 
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
             if (cuda_assemble) {
                 auto &src_ids = owner->scratch_src_ids;
                 auto &miss_cells = owner->scratch_misses;
@@ -1958,7 +1958,7 @@ struct QsaSsdStore::Impl {
     std::vector<std::unique_ptr<LayerArchive>> layers;
     PrefillWindow windows[2];
 
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
     UploadArena upload;
     QsaMailbox *host_mailbox = nullptr;
     QsaMailbox *dev_mailbox = nullptr;
@@ -2018,7 +2018,7 @@ struct QsaSsdStore::Impl {
         page_members.assign(max_pages, 0);
         chunk_page_slot.assign(max_pages, -1);
 
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
         if (has_gpu) {
             void *h_mb = nullptr, *d_mb = nullptr;
             qsa_cuda_alloc_mapped(&h_mb, &d_mb, sizeof(QsaMailbox));
@@ -2031,7 +2031,7 @@ struct QsaSsdStore::Impl {
     }
 
     ~Impl() {
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
         if (mailbox_thread.joinable()) {
             {
                 std::lock_guard<std::mutex> lk(mailbox_mtx);
@@ -2055,7 +2055,7 @@ struct QsaSsdStore::Impl {
         }
     }
 
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
     void prepare_mailbox() {
         if (!host_mailbox)
             return;
@@ -2248,7 +2248,7 @@ struct QsaSsdStore::Impl {
     }
 
     void drain() {
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
         finish_mailbox();
 #endif
         for (auto &l : layers)
@@ -2259,7 +2259,7 @@ struct QsaSsdStore::Impl {
     }
 
     void clear() {
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
         finish_mailbox();
 #endif
         for (auto &w : windows)
@@ -2285,7 +2285,7 @@ struct QsaSsdStore::Impl {
             std::fill(l->location.begin(), l->location.end(), -1);
             std::fill(l->referenced.begin(), l->referenced.end(), 0);
             l->clock_hand = 0;
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
             std::fill(l->gpu_loc.begin(), l->gpu_loc.end(), -1);
             std::fill(l->gpu_tag.begin(), l->gpu_tag.end(), -1);
             std::fill(l->gpu_protected.begin(), l->gpu_protected.end(), 0);
@@ -2349,7 +2349,7 @@ void gather_custom_op(Tensor *dst, int ith, int, void *userdata) {
 
 } // namespace
 
-#ifdef SLAVE_HAS_METAL
+#ifdef QWENEDGE_HAS_METAL
 #include "metal_kv_store.inc"
 #endif
 
@@ -2367,20 +2367,20 @@ void QsaSsdStore::drain() { impl_->drain(); }
 void QsaSsdStore::clear() { impl_->clear(); }
 
 void QsaSsdStore::prepare_mailbox() {
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
     impl_->prepare_mailbox();
 #endif
 }
 
 void QsaSsdStore::finish_mailbox() {
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
     impl_->finish_mailbox();
 #endif
 }
 
 bool QsaSsdStore::can_use_mailbox(const Devices &devices, bool cpu_kv, int global_layer,
                                   int rows, int index_budget, int compress_ratio) const {
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
     if (!devices.gpu || cpu_kv || !impl_->dev_mailbox || rows < 1 || rows > kQsaMaxDecodeRows)
         return false;
     const auto &l = impl_->at(global_layer);
@@ -2410,7 +2410,7 @@ int QsaSsdStore::max_prefill_tile_rows(int window) const {
 Tensor *QsaSsdStore::mailbox_publish_gather(ggml_context *c, ggml_backend_sched_t sched, Devices &devices,
                                             int global_layer, int window, int index_budget, int compress_ratio,
                                             Tensor *positions, Tensor *sel_or_dep, bool has_sel) {
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
     const int rows = int(positions->ne[0]);
     const int n_sel = (index_budget / compress_ratio) * compress_ratio + (compress_ratio - 1);
     const int cap = has_sel
@@ -2438,7 +2438,7 @@ Tensor *QsaSsdStore::mailbox_publish_gather(ggml_context *c, ggml_backend_sched_
 QsaTileKv QsaSsdStore::mailbox_finish_gather(ggml_context *c, ggml_backend_sched_t sched, Devices &devices,
                                              int global_layer, int window, int index_budget, int compress_ratio,
                                              Tensor *pub_dep, Tensor *k_cur, Tensor *v_cur) {
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
     auto &l = impl_->at(global_layer);
     l.dev_ctx.d_staging = impl_->upload.d_staging;
     l.dev_ctx.d_mailbox_staging = impl_->upload.d_mapped;
@@ -2490,7 +2490,7 @@ QsaTileKv QsaSsdStore::mailbox_finish_gather(ggml_context *c, ggml_backend_sched
 Tensor *QsaSsdStore::write_only(ggml_context *c, ggml_backend_sched_t sched, Devices &devices,
                                 int global_layer, Tensor *k_cur, Tensor *v_cur, Tensor *positions,
                                 bool allow_mailbox) {
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
     const int rows = int(positions->ne[0]);
     if (allow_mailbox && devices.gpu && impl_->dev_mailbox && rows >= 1 && rows <= kQsaMaxDecodeRows) {
         auto &l = impl_->at(global_layer);
@@ -2551,7 +2551,7 @@ QsaTileKv QsaSsdStore::gather_tile(ggml_context *c, ggml_backend_sched_t sched, 
 
     const bool fused_write = (written_dep == nullptr);
     const bool has_sel = (sel_tile != nullptr);
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
     const bool cuda_assemble = bool(devices.gpu);
 #else
     const bool cuda_assemble = false;
@@ -2580,7 +2580,7 @@ QsaTileKv QsaSsdStore::gather_tile(ggml_context *c, ggml_backend_sched_t sched, 
     }
 
     Tensor *arena_node = nullptr;
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
     if (cuda_assemble) {
         auto *gather_node = ggml_custom_4d(c, GGML_TYPE_I32, 1, 1, 1, 1, args, n_args, gather_custom_op, 1, &l);
         gather_node->op_params[6] = int(fused_write);
@@ -2630,4 +2630,4 @@ std::shared_ptr<QsaSsdStore> make_qsa_ssd_store(Devices &devices, const std::str
                                          gpu_mb, host_mb, max_batch_rows);
 }
 
-} // namespace slave::native
+} // namespace qwenedge::native

@@ -2,7 +2,7 @@
 #include <array>
 #include "dflash_ops.hpp"
 #include "dflash_policy.hpp"
-#ifdef SLAVE_HAS_METAL
+#ifdef QWENEDGE_HAS_METAL
 #include "backend/metal/dispatch.h"
 #include "backend/metal/replay.h"
 #include "backend/metal/operators.hpp"
@@ -10,7 +10,7 @@
 #include "execution_limits.hpp"
 #include "backend/cuda/linear/dense.hpp"
 #include "backend/cuda/moe/gpu_moe.hpp"
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
 #include "backend/cuda/gdn_conv.hpp"
 #include "backend/cuda/gdn_prefill.hpp"
 #include "backend/cuda/moe/router.hpp"
@@ -18,7 +18,7 @@
 #include "backend/cuda/tree.hpp"
 #include "ggml-cuda.h"
 #endif
-#if defined(SLAVE_HAS_METAL) || defined(SLAVE_HAS_CUDA)
+#if defined(QWENEDGE_HAS_METAL) || defined(QWENEDGE_HAS_CUDA)
 #include "spec_ops.hpp"
 #endif
 #include <algorithm>
@@ -31,14 +31,14 @@
 
 #include "measure_backend.hpp"
 
-namespace slave::native {
+namespace qwenedge::native {
 static int kv_capacity(const Weights &w, const Shape &s, int cap, bool gpu) {
     if (!w.architecture.dflash2()) return cap;
     int rows = std::min(cap, s.window);
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
     // A fused CUDA round may write rejected rows before rollback.
     rows = std::min(cap, s.window + 8);
-#elif defined(SLAVE_HAS_METAL)
+#elif defined(QWENEDGE_HAS_METAL)
     // Ring MPP loads a full 128-key tile, including its masked tail.
     if (gpu && s.window == 2048) rows = (rows + 127) / 128 * 128;
 #endif
@@ -47,7 +47,7 @@ static int kv_capacity(const Weights &w, const Shape &s, int cap, bool gpu) {
 }
 
 std::vector<uint8_t> KvBudget::plan(const Weights &w, int context, bool gpu, bool force_host,
-                                    const slave_callbacks &cb, bool draft, bool tree, bool ssd, QsaKvFormat format) {
+                                    const qwenedge_callbacks &cb, bool draft, bool tree, bool ssd, QsaKvFormat format) {
     if (gpu_mb < 0 && host_mb < 0) return {};
     const Shape s(w, draft && !w.architecture.feature_draft());
     std::vector<uint8_t> host(s.layers);
@@ -80,7 +80,7 @@ std::vector<uint8_t> KvBudget::plan(const Weights &w, int context, bool gpu, boo
 }
 
 Memory::Memory(Devices &d, const Weights &w, const Shape &s, int cap, int width, bool host_kv,
-               std::span<const int> taps, bool capture_final, const slave_callbacks &cb, bool is_draft,
+               std::span<const int> taps, bool capture_final, const qwenedge_callbacks &cb, bool is_draft,
                int prefill_rows, bool growing, std::shared_ptr<QsaSsdStore> ssd, bool measure_only,
                bool tree_verification, QsaKvFormat kv_format, std::span<const uint8_t> host_layers)
     : fast_arena(arena((9 * size_t(s.layers) + 8) * ggml_tensor_overhead())),
@@ -92,7 +92,7 @@ Memory::Memory(Devices &d, const Weights &w, const Shape &s, int cap, int width,
         if (s.recurrent[i]) {
             auto *kernel = w.get("blk." + std::to_string(i) + ".ssm_conv1d.weight");
             int conv_slots=slots;
-#ifdef SLAVE_HAS_METAL
+#ifdef QWENEDGE_HAS_METAL
             if (tree_verification && d.gpu && !is_draft && s.hc > 1 && s.state_dim == 128)
                 ++conv_slots;
 #endif
@@ -101,8 +101,8 @@ Memory::Memory(Devices &d, const Weights &w, const Shape &s, int cap, int width,
             l.conv = ggml_new_tensor_2d(fast_arena.get(), GGML_TYPE_F32,
                                         (kernel->ne[0] - 1) * kernel->ne[1], conv_slots);
             const int64_t state_size = int64_t(s.state_dim) * s.state_dim * s.v_groups;
-#if defined(SLAVE_HAS_METAL) || defined(SLAVE_HAS_CUDA)
-#ifdef SLAVE_HAS_CUDA
+#if defined(QWENEDGE_HAS_METAL) || defined(QWENEDGE_HAS_CUDA)
+#ifdef QWENEDGE_HAS_CUDA
             const bool compact = s.hc == 4 && w.canonical_q6 &&
                 kernel->ne[0] == 4 && kernel->type == GGML_TYPE_F32 && ggml_is_contiguous(kernel) &&
                 s.k_groups > 0 && s.v_groups % s.k_groups == 0;
@@ -154,7 +154,7 @@ Memory::Memory(Devices &d, const Weights &w, const Shape &s, int cap, int width,
                 if (q8)
                     l.qsa_scales = ggml_new_tensor_2d(a, GGML_TYPE_F32, 2 * s.kv_heads, rows);
                 if (!s.ratios.empty() && (cap > s.index_budget || growing) && ratio > 0) {
-#if defined(SLAVE_HAS_CUDA) || defined(SLAVE_HAS_METAL)
+#if defined(QWENEDGE_HAS_CUDA) || defined(QWENEDGE_HAS_METAL)
                     if (d.gpu && !any_host) {
                         const int ring_cap = std::max(2112, ((std::max(prefill_rows, std::max(slots, 16)) + 32 + 63) / 64) * 64);
                         const int max_groups = (cap + ratio - 1) / ratio;
@@ -175,13 +175,13 @@ Memory::Memory(Devices &d, const Weights &w, const Shape &s, int cap, int width,
             l.ple = ggml_new_tensor_2d(fast_arena.get(), GGML_TYPE_F32,
                                        (kernel->ne[0] - 1) * s.ngram * s.hc * s.hidden, slots);
         }
-#if defined(SLAVE_HAS_METAL) || defined(SLAVE_HAS_CUDA)
+#if defined(QWENEDGE_HAS_METAL) || defined(QWENEDGE_HAS_CUDA)
         if (tree_verification && l.pooled_index_keys && !is_draft)
             l.tree_index_keys = ggml_new_tensor_2d(fast_arena.get(), GGML_TYPE_F32, s.index_dim, slots);
 #endif
     }
     int feature_rows = std::min(std::max(prefill_rows, slots), cap);
-#ifdef SLAVE_HAS_METAL
+#ifdef QWENEDGE_HAS_METAL
     // DFlash2 consumes at most window - 1 prompt rows and all live verification rows.
     if (d.gpu && !is_draft && !any_host && w.architecture.graph == BlockGraph::HyperConnection)
         feature_rows = std::min(feature_rows, std::max(dflash2_window, slots));
@@ -197,7 +197,7 @@ Memory::Memory(Devices &d, const Weights &w, const Shape &s, int cap, int width,
                               std::min(std::max(prefill_rows, slots), cap));
     if (!is_draft && (capture_final || !taps.empty()) && w.mtp_vocab_tiles)
         proposal_tiles = ggml_new_tensor_1d(fast_arena.get(), GGML_TYPE_I32, w.mtp_vocab_tiles);
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
     if (tree_verification && proposal_tiles)
         tree_tile_peaks = ggml_new_tensor_2d(fast_arena.get(), GGML_TYPE_F32,
                                               w.output_weight()->ne[1] / w.mtp_tile_width, slots);
@@ -273,7 +273,7 @@ void Memory::copy_to(Memory &dst, int live_positions) const {
         } else {
             copy_prefix(old.index_keys, next.index_keys);
         }
-#if defined(SLAVE_HAS_CUDA) || defined(SLAVE_HAS_METAL)
+#if defined(QWENEDGE_HAS_CUDA) || defined(QWENEDGE_HAS_METAL)
         if (old.updates) copy(old.updates, next.updates);
         else
 #endif
@@ -285,7 +285,7 @@ void Memory::copy_to(Memory &dst, int live_positions) const {
     copy(proposal_tiles, dst.proposal_tiles);
     if (!token_history.empty())
         std::copy_n(token_history.begin(), live_positions, dst.token_history.begin());
-#if defined(SLAVE_HAS_CUDA) || defined(SLAVE_HAS_METAL)
+#if defined(QWENEDGE_HAS_CUDA) || defined(QWENEDGE_HAS_METAL)
     copy(update_control, dst.update_control);
     dst.update_rows = update_rows;
     dst.read_half = read_half;
@@ -297,7 +297,7 @@ void Memory::reset() {
     if (host_buffer)
         ggml_backend_buffer_clear(host_buffer.get(), 0);
     std::fill(token_history.begin(), token_history.end(), 0);
-#if defined(SLAVE_HAS_CUDA) || defined(SLAVE_HAS_METAL)
+#if defined(QWENEDGE_HAS_CUDA) || defined(QWENEDGE_HAS_METAL)
     update_rows = 0;
     read_half = 0;
 #endif
@@ -310,7 +310,7 @@ static int graph_capacity(const Shape &shape, const DraftContext *draft, Pass pa
     const int prefill_tiles = pass == Pass::Prefill && rows > 16 ? 36 * ((rows + 15) / 16) : 0;
     const int per_layer = (shape.hc > 1 ? 240 : 160) + (pass == Pass::Verify ? 8 * rows : 0) + prefill_tiles;
     int64_t nodes = 512 + layers * per_layer;
-#ifdef SLAVE_HAS_METAL
+#ifdef QWENEDGE_HAS_METAL
     if (memory.metal_batch && pass == Pass::Prefill) {
         const int batch = memory.metal_batch.chunk_rows;
         const int step = rows > 8192 ? batch : std::min(batch, 2048);
@@ -355,13 +355,13 @@ Plan::Plan(Devices &d, const Weights &m, const Weights &t, const Shape &shape, M
         tree_verification = true;
         pass = p = Pass::Verify;
         bool unsupported_store = bool(mem.kv_ssd);
-#ifdef SLAVE_HAS_METAL
+#ifdef QWENEDGE_HAS_METAL
         if (mem.kv_ssd && mem.kv_ssd->metal() && m.architecture.graph == BlockGraph::HyperConnection)
             unsupported_store = false;
 #endif
         if (!devices.gpu || mem.host_buffer || unsupported_store || n > 8)
             throw std::invalid_argument("Tree verification requires GPU KV or Metal QSA SSD KV and at most eight rows");
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
         if (!mem.update_control || std::any_of(mem.layers.begin(), mem.layers.end(),
                 [](const auto &layer) { return layer.recurrent && !layer.updates; }))
             throw std::runtime_error("CUDA tree requires compact Qwen4 GDN state on every recurrent layer");
@@ -378,7 +378,7 @@ Plan::Plan(Devices &d, const Weights &m, const Weights &t, const Shape &shape, M
     if (!sched)
         throw std::bad_alloc();
     bool metal_control = false;
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
     // CUDA tree proposals return a single packed lattice. Positions and
     // token IDs can use the verifier's single asynchronous round transfer.
     const bool cuda_control = devices.gpu && !state.host_buffer && !state.kv_ssd &&
@@ -386,13 +386,13 @@ Plan::Plan(Devices &d, const Weights &m, const Weights &t, const Shape &shape, M
 #else
     constexpr bool cuda_control = false;
 #endif
-#ifdef SLAVE_HAS_METAL
+#ifdef QWENEDGE_HAS_METAL
     metal_control = devices.gpu && !state.host_buffer &&
                     (p == Pass::Verify || p == Pass::MtpFirst || p == Pass::MtpNext);
 #endif
     if ((draft && p != Pass::CommitTree) || pass == Pass::MtpChain || metal_control || cuda_control) {
         bool pack_records = false;
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
         pack_records = devices.gpu && state.update_control && shape.hc > 1 &&
                        (p == Pass::Verify || p == Pass::VerifyKnown);
 #endif
@@ -407,7 +407,7 @@ Plan::Plan(Devices &d, const Weights &m, const Weights &t, const Shape &shape, M
         ids = ggml_view_1d(c, control, n, n * sizeof(int));
         if (pack_records) record_control = ggml_view_1d(c, control, 3, (2 * n + 1) * sizeof(int));
     } else {
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
         if (p == Pass::CommitTree) {
             tree_commit_control = input(GGML_TYPE_I32, 4 + 2 * n);
             ggml_backend_sched_set_tensor_backend(sched, tree_commit_control, devices.fast());
@@ -415,9 +415,9 @@ Plan::Plan(Devices &d, const Weights &m, const Weights &t, const Shape &shape, M
         } else
 #endif
             positions = input(GGML_TYPE_I32, n);
-#if defined(SLAVE_HAS_CUDA) || defined(SLAVE_HAS_METAL)
+#if defined(QWENEDGE_HAS_CUDA) || defined(QWENEDGE_HAS_METAL)
         if (devices.gpu && !state.host_buffer && (!state.kv_ssd
-#ifdef SLAVE_HAS_METAL
+#ifdef QWENEDGE_HAS_METAL
                 || state.kv_ssd->metal()
 #endif
         ))
@@ -429,7 +429,7 @@ Plan::Plan(Devices &d, const Weights &m, const Weights &t, const Shape &shape, M
         // requests. Do not start or join the expert service for a commit.
         split=nullptr;
         commit_tree();
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
         if (draft) {
             // Commit writes the accepted feature prefix in path order. Append
             // the KV injection to this graph, sharing the logical positions.
@@ -457,7 +457,7 @@ Plan::Plan(Devices &d, const Weights &m, const Weights &t, const Shape &shape, M
         proposal.pass = Pass::ProposeScored;
         if (draft->model.architecture.dflash2()) proposal.dflash2();
         else proposal.build();
-#if defined(SLAVE_HAS_CUDA) || defined(SLAVE_HAS_METAL)
+#if defined(QWENEDGE_HAS_CUDA) || defined(QWENEDGE_HAS_METAL)
         if (proposal.confidence) {
             active_rows = round_live(c, proposal.confidence, draft->model.architecture.dflash2() ? 0.f : 0.15f);
             ggml_backend_sched_set_tensor_backend(sched, active_rows, devices.fast());
@@ -493,7 +493,7 @@ Plan::Plan(Devices &d, const Weights &m, const Weights &t, const Shape &shape, M
         qwen4();
     else
         build();
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
     if (picks && mem.sample_target && mem.sampler) {
         picks = cuda_sample_target(c, picks, sampling_input(), *mem.sampler);
         ggml_backend_sched_set_tensor_backend(sched, picks, devices.fast());
@@ -512,17 +512,17 @@ Plan::Plan(Devices &d, const Weights &m, const Weights &t, const Shape &shape, M
     const bool decoded = record_decode || p == Pass::MtpPropose || pass == Pass::Verify || p == Pass::Propose || p == Pass::ProposeScored;
     if (decoded && (p == Pass::CommitTree || (target.gpu_moe && !split) || split || model.architecture.dflash2()) &&
         devices.gpu && !mem.host_buffer && (!draft || !draft->memory.host_buffer))
-        ggml_set_name(ggml_graph_node(graph, -1), repeated ? "slave.capture.decode" : "slave.uid.decode");
+        ggml_set_name(ggml_graph_node(graph, -1), repeated ? "qwenedge.capture.decode" : "qwenedge.uid.decode");
 #endif
     if (prefill_scratch)
         ggml_backend_sched_set_tensor_backend(sched, prefill_scratch, devices.fast());
-#ifdef SLAVE_HAS_METAL
+#ifdef QWENEDGE_HAS_METAL
     const bool metal_prefill = pass == Pass::Prefill && mem.metal_batch;
     if (metal_prefill && chunk_count > 1) metal_pack_ssd_gdn_inputs(graph);
     for(int j=0;j<ggml_graph_n_nodes(graph);++j){auto*t=ggml_graph_node(graph,j);
-        if(slave_metal_handles(t) && t->op_params[6]==SM_DENSE_PROJECT_PLANES && t->src[3])
+        if(qwenedge_metal_handles(t) && t->op_params[6]==SM_DENSE_PROJECT_PLANES && t->src[3])
             ggml_backend_sched_set_tensor_backend(sched,t->src[3],devices.fast());
-        if (metal_prefill && slave_metal_handles(t) &&
+        if (metal_prefill && qwenedge_metal_handles(t) &&
             (t->op_params[6] == SM_MOE_GU_PREFILL || t->op_params[6] == SM_MOE_DN_PREFILL) &&
             t->op_params[7] >= 2048 && t->op_params[8] == 8 && t->op_params[9] == 2048)
             t->op_params[12] = 1;
@@ -531,9 +531,9 @@ Plan::Plan(Devices &d, const Weights &m, const Weights &t, const Shape &shape, M
 
     if (measure_bytes) {
         std::vector<size_t> sizes(devices.order.size());
-        slave_measure_placed_graph(sched, graph, sizes.data());
+        qwenedge_measure_placed_graph(sched, graph, sizes.data());
         *measure_bytes = sizes.front();
-#ifdef SLAVE_HAS_METAL
+#ifdef QWENEDGE_HAS_METAL
         // CPU scheduler buffers also compete for physical memory on the unified device.
         for (size_t i = 1; i < sizes.size(); ++i) *measure_bytes += sizes[i];
         *measure_bytes += ple_values.size() * sizeof(ple_values.front());
@@ -544,7 +544,7 @@ Plan::Plan(Devices &d, const Weights &m, const Weights &t, const Shape &shape, M
 #endif
         return;
     }
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
     // Only real, lazily requested plans calibrate; sizing probes returned above.
     // Preparation is outside capture and touches no model/KV/route state.
     if (devices.gpu) {
@@ -556,7 +556,7 @@ Plan::Plan(Devices &d, const Weights &m, const Weights &t, const Shape &shape, M
         throw std::runtime_error("Cannot allocate inference graph");
     if (split && ggml_backend_sched_get_n_splits(sched) == 1)
         split->link_prefetches(graph);
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
     if ((!mem.sample_target || mem.sampler) && (draft_ids || p == Pass::VerifyKnown || cuda_control) && control &&
         ggml_backend_sched_get_n_splits(sched) == 1 &&
         ggml_backend_sched_get_tensor_backend(sched, picks) == devices.fast()) {
@@ -564,7 +564,7 @@ Plan::Plan(Devices &d, const Weights &m, const Weights &t, const Shape &shape, M
         transfer_buffer.reset(ggml_backend_buft_alloc_buffer(ggml_backend_cuda_host_buffer_type(), bytes));
     }
 #endif
-#ifdef SLAVE_HAS_METAL
+#ifdef QWENEDGE_HAS_METAL
     if (devices.gpu && !tree_verification && !mem.host_buffer && !split && !mem.kv_ssd &&
         p == Pass::Verify && ggml_backend_sched_get_n_splits(sched) == 1 &&
         ggml_backend_sched_get_tensor_backend(sched, picks) == devices.fast())
@@ -579,7 +579,7 @@ Plan::Plan(Devices &d, const Weights &m, const Weights &t, const Shape &shape, M
         mask_values.resize(size_t(window) * n);
 }
 Plan::~Plan() = default;
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
 Tensor *Plan::sampling_input() {
     GGML_ASSERT(mem.sampler && !sampling_control);
     sampling_control = input(GGML_TYPE_I32, sizeof(SampleInput) / sizeof(int));
@@ -632,7 +632,7 @@ void Plan::mtp_verify(const DraftContext &draft) {
     ids = ggml_concat(c, ggml_view_1d(c, ids, 1, 0), draft_ids, 0);
     if (model.architecture.graph == BlockGraph::HyperConnection) qwen4();
     else build();
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
     if (split) {
         // Each speculative KV row is causal. A later round overwrites its
         // rejected suffix, while the host selects the accepted conditioning row.
@@ -647,14 +647,14 @@ void Plan::mtp_verify(const DraftContext &draft) {
 }
 
 Tensor *Plan::make_mask(int sliding) {
-#ifdef SLAVE_HAS_METAL
+#ifdef QWENEDGE_HAS_METAL
     if (tree_verification) {
         auto *node = metal_tree_mask(c, positions, tree_rows, window, sliding);
         ggml_backend_sched_set_tensor_backend(sched, node, devices.fast());
         return node;
     }
 #endif
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
     if (tree_verification) {
         auto *node = cuda_tree_mask(c, positions, tree_rows, window, sliding, nullptr);
         ggml_backend_sched_set_tensor_backend(sched, node, devices.fast());
@@ -665,7 +665,7 @@ Tensor *Plan::make_mask(int sliding) {
         ggml_backend_sched_set_tensor_backend(sched, node, devices.fast());
         return node;
     }
-#elif defined(SLAVE_HAS_METAL)
+#elif defined(QWENEDGE_HAS_METAL)
     if (control) {
         auto *node = round_mask(c, positions, window, sliding, pass == Pass::Propose || pass == Pass::ProposeScored);
         ggml_backend_sched_set_tensor_backend(sched, node, devices.fast());
@@ -684,7 +684,7 @@ Tensor *Plan::weight(int i, const char *name) const {
     return model.get(model.layer_name(i + s.first_layer, name));
 }
 Tensor *Plan::token_rows(Tensor *w) {
-#ifdef SLAVE_HAS_METAL
+#ifdef QWENEDGE_HAS_METAL
     if (devices.gpu && w==target.host_token_embedding) {
         if (embedding_rows || !ggml_is_contiguous(w))
             throw std::runtime_error("Unsupported host embedding graph");
@@ -698,7 +698,7 @@ Tensor *Plan::token_rows(Tensor *w) {
         return ggml_get_rows(c,embedding_rows,embedding_indices);
     }
 #endif
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
     if (target.mapped_embedding) {
         if (auto *rows = mapped_embedding_rows(c, *target.mapped_embedding, w, ids)) {
             ggml_backend_sched_set_tensor_backend(sched, rows, devices.fast());
@@ -709,7 +709,7 @@ Tensor *Plan::token_rows(Tensor *w) {
     return ggml_get_rows(c, w, ids);
 }
 Tensor *Plan::mm(Tensor *w, Tensor *x) {
-#ifdef SLAVE_HAS_METAL
+#ifdef QWENEDGE_HAS_METAL
     if (devices.gpu && !target.dense_plane_weights.empty()) {
         auto *base=w;size_t offset=0;
         while(base->view_src){offset+=base->view_offs;base=base->view_src;}
@@ -766,7 +766,7 @@ Tensor *Plan::mm(Tensor *w, Tensor *x) {
         }
     }
 #endif
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
     if (w->type == GGML_TYPE_I8 && model.architecture.dflash2()) {
         if (!devices.gpu || !w->buffer || ggml_backend_buffer_is_host(w->buffer) ||
             !ggml_is_contiguous(w) || !ggml_is_matrix(w) || !ggml_is_matrix(x) ||
@@ -847,11 +847,11 @@ Tensor *Plan::mm(Tensor *w, Tensor *x) {
     }
 #endif
     bool batched = w->type == GGML_TYPE_Q6_K && n < 5;
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
     if (s.hc > 1 && n <= 8 && w->type == GGML_TYPE_Q8_0)
         batched = true;
 #endif
-#ifdef SLAVE_HAS_METAL
+#ifdef QWENEDGE_HAS_METAL
     if (s.hc > 1) batched = true;
     // Four to eight verification rows fit in one SIMD matrix tile. This
     // shares each decoded K-quant weight across the whole candidate prefix.
@@ -905,7 +905,7 @@ Tensor *Plan::project(int i, const char *name, Tensor *x, bool contiguous) {
                 : ggml_view_2d(c, output, w->ne[1], n, output->nb[1], offset * sizeof(float));
             return !contiguous || ggml_is_contiguous(rows) ? rows : ggml_cont(c, rows);
         }
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
         if (part != projections.end()) {
             auto [group, offset] = part->second;
             auto &output = joint_outputs[{group, x}];
@@ -938,10 +938,10 @@ Tensor *Plan::cache(Tensor *store, Tensor *x) {
                         ggml_row_size(store->type, s.head_dim), store->nb[1], 0);
 }
 Tensor *Plan::cache_q8(int i, Tensor *k, Tensor *v) {
-#if defined(SLAVE_HAS_METAL) || defined(SLAVE_HAS_CUDA)
+#if defined(QWENEDGE_HAS_METAL) || defined(QWENEDGE_HAS_CUDA)
     auto &l = mem.layers[i];
     auto *rows = tree_verification ? physical_positions : positions;
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
     auto *updated = cuda_qsa_cache_q8(c, k, v, rows, l.k, l.v, l.qsa_scales,
                                       pass == Pass::MtpSeed ? 0 : window);
 #else
@@ -956,7 +956,7 @@ Tensor *Plan::cache_q8(int i, Tensor *k, Tensor *v) {
 }
 Tensor *Plan::attention(int i, Tensor *x) {
     bool shared_qsa = bool(mem.kv_ssd);
-#ifdef SLAVE_HAS_METAL
+#ifdef QWENEDGE_HAS_METAL
     shared_qsa |= mem.metal_batch && window > s.index_budget &&
                   (pass == Pass::Prefill || pass == Pass::Verify);
 #endif
@@ -964,12 +964,12 @@ Tensor *Plan::attention(int i, Tensor *x) {
         return attention_qsa(i, x);
     const bool gated = model.architecture.gated_query;
     bool packed_gate = false;
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
     if (s.hc > 1 && devices.gpu && pass == Pass::Verify && n <= 4)
         packed_gate = gated && weight(i, "attn_output.weight")->type == GGML_TYPE_Q8_0;
 #endif
     const bool q_need_cont = !packed_gate
-#ifdef SLAVE_HAS_METAL
+#ifdef QWENEDGE_HAS_METAL
         && !(pass == Pass::Prefill || pass == Pass::WarmPrefill)
 #endif
         ;
@@ -981,7 +981,7 @@ Tensor *Plan::attention(int i, Tensor *x) {
     auto *k = ggml_view_3d(c, kp, s.head_dim, s.kv_heads, n, s.head_dim * kp->nb[0], kp->nb[1], 0);
     auto *v = ggml_reshape_3d(c, project(i, "attn_v.weight", x), s.head_dim, s.kv_heads, n);
     k = rope(norm(k, weight(i, "attn_k_norm.weight")));
-#ifdef SLAVE_HAS_METAL
+#ifdef QWENEDGE_HAS_METAL
     if (mem.kv_ssd && model.architecture.graph == BlockGraph::Hybrid) {
         auto *a = metal_ssd_attention(i, q, k, v, nullptr);
         a = ggml_reshape_2d(c, a, s.head_dim * s.heads, n);
@@ -1014,7 +1014,7 @@ Tensor *Plan::attention(int i, Tensor *x) {
         return project(i, "attn_output.weight", a);
     }
 #endif
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
     if (mem.layers[i].qsa_scales) {
         auto *kv = cache_q8(i, k, v);
         k = ggml_view_3d(c, kv, s.head_dim, s.kv_heads, window, kv->nb[1], kv->nb[2], 0);
@@ -1027,7 +1027,7 @@ Tensor *Plan::attention(int i, Tensor *x) {
     }
     const bool cpu = mem.host_buffer && mem.layers[i].k->buffer == mem.host_buffer.get();
     const int qsa_ratio = !s.ratios.empty() ? s.ratios[i + s.first_layer] : 0;
-#ifdef SLAVE_HAS_METAL
+#ifdef QWENEDGE_HAS_METAL
     if (devices.gpu && !cpu && mem.layers[i].pooled_index_keys && qsa_ratio > 0 &&
         window > s.index_budget && s.head_dim == 256 && s.kv_heads >= 1 &&
         s.heads % s.kv_heads == 0 && (s.heads / s.kv_heads) <= 16) {
@@ -1068,7 +1068,7 @@ Tensor *Plan::attention(int i, Tensor *x) {
         return result;
     };
     Tensor *a = nullptr;
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
     if (independent_queries < 0 && pass == Pass::Verify && devices.gpu && model.gpu_moe)
         independent_queries = independent_query_group(window, s.head_dim, s.heads, s.kv_heads);
     const int qsa_batch = (pass == Pass::Verify && devices.gpu && !cpu && mem.layers[i].index_keys &&
@@ -1102,7 +1102,7 @@ Tensor *Plan::attention(int i, Tensor *x) {
             a = a ? ggml_concat(c, a, part, 3) : part;
         }
     } else if (pass == Pass::Verify && devices.gpu && !cpu && n > 1
-#ifdef SLAVE_HAS_METAL
+#ifdef QWENEDGE_HAS_METAL
                && !(s.hc > 1)
 #endif
     ) {
@@ -1116,7 +1116,7 @@ Tensor *Plan::attention(int i, Tensor *x) {
     } else
         a = attend(q, allowed);
     a = ggml_reshape_2d(c, a, s.head_dim * s.heads, n);
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
     if (packed_gate && ggml_is_contiguous(a) && a->ne[0] % 128 == 0 && full->nb[0] == sizeof(float)) {
         auto *w = weight(i, "attn_output.weight");
         auto *q8 = attention_gate_q8(c, a, full, s.head_dim);
@@ -1145,7 +1145,7 @@ Tensor *Plan::linear(int i, Tensor *x) {
     const int channels = int(kernel->ne[1]);
     auto *qkv = project(i, "attn_qkv.weight", x, false);
     const int slots = pass == Pass::Prefill ? 1 : std::min(n, mem.slots);
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
     if ((pass == Pass::Prefill || pass == Pass::WarmPrefill) && devices.gpu && !mem.host_buffer &&
         s.hc > 1 && n >= 32 &&
         d == 128 && hk == 16 && (hv == 32 || hv == 48) && history == 3 &&
@@ -1171,7 +1171,7 @@ Tensor *Plan::linear(int i, Tensor *x) {
 #endif
     Tensor *mixed;
     bool conv_normalized = false;
-#ifdef SLAVE_HAS_METAL
+#ifdef QWENEDGE_HAS_METAL
     const bool forward_tree = tree_rows && mem.metal_batch;
     if (devices.gpu && ((pass == Pass::Verify && slots == n) || pass == Pass::Prefill || pass == Pass::WarmPrefill) &&
         history == 3 && kernel->type == GGML_TYPE_F32 &&
@@ -1187,7 +1187,7 @@ Tensor *Plan::linear(int i, Tensor *x) {
         ggml_backend_sched_set_tensor_backend(sched, mixed, devices.fast());
     } else
 #endif
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
     if ((state.updates || model.gpu_moe || (split && target.canonical_q6)) &&
         pass == Pass::Verify && slots == n && devices.gpu && history == 3 &&
         kernel->type == GGML_TYPE_F32 && ggml_is_contiguous(kernel)) {
@@ -1216,7 +1216,7 @@ Tensor *Plan::linear(int i, Tensor *x) {
         return ggml_scale(c, ggml_rms_norm(c, t, s.eps / d), 1.0f / std::sqrt(float(d)));
     };
     Tensor *attn = nullptr;
-#ifdef SLAVE_HAS_METAL
+#ifdef QWENEDGE_HAS_METAL
     const bool chunked = (pass == Pass::Prefill || pass == Pass::WarmPrefill) && slots == 1 && n >= 32;
     if (((pass == Pass::Verify && slots == n) || chunked) && devices.gpu && d == 128 &&
         weight(i, "ssm_dt.bias")->type == GGML_TYPE_F32 && ggml_nelements(weight(i, "ssm_dt.bias")) == hv &&
@@ -1237,7 +1237,7 @@ Tensor *Plan::linear(int i, Tensor *x) {
         ggml_backend_sched_set_tensor_backend(sched, attn, devices.fast());
     } else
 #endif
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
     if (conv_normalized &&
         weight(i, "ssm_dt.bias")->type == GGML_TYPE_F32 && weight(i, "ssm_a")->type == GGML_TYPE_F32) {
         auto *y = gdn_step128(c, mixed, project(i, "ssm_alpha.weight", x, false), project(i, "ssm_beta.weight", x, false),
@@ -1257,14 +1257,14 @@ Tensor *Plan::linear(int i, Tensor *x) {
             ggml_softplus(c, ggml_add(c, project(i, "ssm_alpha.weight", x), weight(i, "ssm_dt.bias")));
         auto *g = ggml_mul(c, alpha, weight(i, "ssm_a"));
         Tensor *initial;
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
         if (state.updates) {
             GGML_ASSERT(slots == 1);
             initial = gdn_restore128(c, state.updates, record_control ? record_control : mem.update_control, hv, mem.slots);
             ggml_backend_sched_set_tensor_backend(sched, initial, devices.fast());
         } else
 #endif
-#ifdef SLAVE_HAS_METAL
+#ifdef QWENEDGE_HAS_METAL
         if (state.updates) {
             initial = metal_restore_gdn(c, state.recurrent, state.updates, mem.update_control, mem.slots);
             ggml_backend_sched_set_tensor_backend(sched, initial, devices.fast());
@@ -1283,12 +1283,12 @@ Tensor *Plan::linear(int i, Tensor *x) {
         attn = ggml_view_3d(c, y, d, hv, n, d * sizeof(float), d * hv * sizeof(float), 0);
     }
     bool contiguous_gate = !conv_normalized;
-#ifdef SLAVE_HAS_METAL
+#ifdef QWENEDGE_HAS_METAL
     if (s.hc > 1) contiguous_gate = false;
 #endif
     auto *gate_proj = project(i, "attn_gate.weight", x, contiguous_gate);
     auto *z = ggml_view_3d(c, gate_proj, d, hv, n, d * sizeof(float), gate_proj->nb[1], 0);
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
     auto *scale = weight(i, "ssm_norm.weight");
     if (conv_normalized && scale->type == GGML_TYPE_F32 && z->nb[1] == d * sizeof(float)) {
         auto *w = weight(i, "ssm_out.weight");
@@ -1305,7 +1305,7 @@ Tensor *Plan::linear(int i, Tensor *x) {
         return project(i, "ssm_out.weight", ggml_reshape_2d(c, out, d * hv, n));
     }
 #endif
-#ifdef SLAVE_HAS_METAL
+#ifdef QWENEDGE_HAS_METAL
     if (devices.gpu && (pass == Pass::Verify || pass == Pass::Prefill || pass == Pass::WarmPrefill) &&
         weight(i, "ssm_norm.weight")->type == GGML_TYPE_F32 && z->nb[1] == d * sizeof(float) &&
         ggml_is_contiguous(attn)) {
@@ -1359,7 +1359,7 @@ Tensor *Plan::ffn(int i, Tensor *x, Tensor **shared, Tensor **shared_gate) {
         return project(i, "ffn_down.weight", hidden);
     }
     const auto &routed_names = *model.architecture.routed;
-#ifdef SLAVE_HAS_METAL
+#ifdef QWENEDGE_HAS_METAL
     // Both routers consume the same activation. The model stores each
     // 256-way router and its shared gate as one matrix, in layer order.
     // When adjacent, expose one larger matrix to the unchanged BF16 op.
@@ -1392,7 +1392,7 @@ Tensor *Plan::ffn(int i, Tensor *x, Tensor **shared, Tensor **shared_gate) {
     auto *logits = project(i, "ffn_gate_inp.weight", x, false);
     Tensor *expert = nullptr, *weights = nullptr;
     Tensor *expert_jobs = nullptr;
-#ifdef SLAVE_HAS_METAL
+#ifdef QWENEDGE_HAS_METAL
     if ((pass == Pass::Verify || pass == Pass::Prefill || pass == Pass::WarmPrefill || q4_mtp) &&
         devices.gpu && s.experts == 256 && s.used == 8 && !active_rows) {
         if (auto *route = metal_route_top8(c, logits, expert, weights, expert_jobs))
@@ -1400,7 +1400,7 @@ Tensor *Plan::ffn(int i, Tensor *x, Tensor **shared, Tensor **shared_gate) {
     }
     if (!expert)
 #endif
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
     if (((pass == Pass::Verify && (model.resident_backbone || split)) || q4_mtp) &&
         devices.gpu && supports_fused_route(logits, s.used)) {
         auto *route = route256x8(c, logits, expert, weights);
@@ -1413,7 +1413,7 @@ Tensor *Plan::ffn(int i, Tensor *x, Tensor **shared, Tensor **shared_gate) {
         weights = ggml_get_rows(c, ggml_reshape_3d(c, probabilities, 1, s.experts, n), expert);
         weights = ggml_reshape_2d(c, weights, s.used, n);
         weights = ggml_div(c, weights, ggml_clamp(c, ggml_sum_rows(c, weights), 6.103515625e-5f, INFINITY));
-#ifdef SLAVE_HAS_METAL
+#ifdef QWENEDGE_HAS_METAL
         if (devices.gpu && s.hc > 1 && !split) {
             auto *normalized = ggml_reshape_3d(c, weights, 1, s.used, n);
             expand(normalized);
@@ -1424,7 +1424,7 @@ Tensor *Plan::ffn(int i, Tensor *x, Tensor **shared, Tensor **shared_gate) {
     auto shared_expert = [&](bool keep_parts = false) {
         Tensor *down = nullptr;
         auto *joined = pair("ffn_gate_shexp.weight", "ffn_up_shexp.weight");
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
         auto *dw = weight(i, "ffn_down_shexp.weight");
         const bool q4_shared = s.hc > 1 && (pass == Pass::Verify || q4_mtp) &&
             dw->type == GGML_TYPE_Q8_0 && dw->buffer && !ggml_backend_buffer_is_host(dw->buffer) &&
@@ -1474,7 +1474,7 @@ Tensor *Plan::ffn(int i, Tensor *x, Tensor **shared, Tensor **shared_gate) {
             predicted = split->ranks_predictions(n) ? prediction : ggml_argsort_top_k(c, prediction, s.used);
         }
         Tensor *shared_x_q8 = nullptr;
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
         if (auto it = routed_q8.find(x); it != routed_q8.end()) {
             shared_x_q8 = it->second;
         } else if (s.hc > 1 && pass == Pass::Verify && devices.gpu && n <= 4 && ggml_is_contiguous(x)) {
@@ -1504,8 +1504,8 @@ Tensor *Plan::ffn(int i, Tensor *x, Tensor **shared, Tensor **shared_gate) {
         } else {
             output = split->finish_gated(c, routed, shared_expert(), nullptr, shared_x_q8, &prefill_scratch);
         }
-#ifdef SLAVE_HAS_METAL
-        if (output->src[0] && slave_metal_handles(output->src[0]))
+#ifdef QWENEDGE_HAS_METAL
+        if (output->src[0] && qwenedge_metal_handles(output->src[0]))
             ggml_backend_sched_set_tensor_backend(sched, output->src[0], devices.fast());
 #endif
         ggml_backend_sched_set_tensor_backend(sched, output, devices.fast());
@@ -1525,7 +1525,7 @@ Tensor *Plan::ffn(int i, Tensor *x, Tensor **shared, Tensor **shared_gate) {
     auto *gate_w = weight(i, routed_names.gate);
     auto *up_w = weight(i, routed_names.up);
     auto *down_w = weight(i, routed_names.down);
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
     if (q4_mtp && model.mtp_cache) {
         expert = model.mtp_cache->gather(c, expert, gate_w, up_w, down_w);
         ggml_backend_sched_set_tensor_backend(sched, expert, devices.fast());
@@ -1534,7 +1534,7 @@ Tensor *Plan::ffn(int i, Tensor *x, Tensor **shared, Tensor **shared_gate) {
     auto gpu_quant = [](Tensor *w) {
         return ggml_is_quantized(w->type) && w->buffer && !ggml_backend_buffer_is_host(w->buffer);
     };
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
     if (q4_mtp && devices.gpu && n == 1 && s.used == 8 &&
         gate_w->type == GGML_TYPE_Q4_K && up_w->type == GGML_TYPE_Q4_K && down_w->type == GGML_TYPE_Q4_K &&
         gate_w->ne[0] == 2048 && gate_w->ne[1] == 512 && ggml_are_same_shape(gate_w, up_w) &&
@@ -1551,7 +1551,7 @@ Tensor *Plan::ffn(int i, Tensor *x, Tensor **shared, Tensor **shared_gate) {
         return out;
     }
 #endif
-#ifdef SLAVE_HAS_METAL
+#ifdef QWENEDGE_HAS_METAL
     if (devices.gpu && (pass == Pass::Verify || s.hc > 1) && gpu_quant(gate_w) && gpu_quant(up_w) && gpu_quant(down_w)) {
         if ((pass == Pass::Prefill || pass == Pass::WarmPrefill) && n >= 256 && !active_rows && !(shared && shared_gate)) {
             Tensor *s_down = nullptr, *s_gate = nullptr;
@@ -1632,7 +1632,7 @@ void Plan::build() {
         swa_mask = make_mask(s.window);
     auto *x = token_rows(target.get("token_embd.weight"));
     Tensor *next_norm = nullptr;
-#ifdef SLAVE_HAS_METAL
+#ifdef QWENEDGE_HAS_METAL
     if (pass == Pass::Prefill && mem.metal_batch && n > mem.metal_batch.chunk_rows)
         x = grouped_prefill(x, nullptr);
     else
@@ -1646,7 +1646,7 @@ void Plan::build() {
         next_norm = nullptr;
         a = s.recurrent[i] ? linear(i, a) : attention(i, a);
         auto *post = weight(i, model.architecture.ffn_norm);
-#ifdef SLAVE_HAS_METAL
+#ifdef QWENEDGE_HAS_METAL
         if (pass == Pass::Verify && model.resident_backbone && devices.gpu && !mem.host_buffer &&
             ggml_is_contiguous(x) && ggml_is_contiguous(a) && post->type == GGML_TYPE_F32) {
             auto *scale =
@@ -1662,7 +1662,7 @@ void Plan::build() {
             }
         }
 #endif
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
         auto *next_scale = i + 1 == s.layers ? model.get("output_norm.weight") : weight(i + 1, "attn_norm.weight");
         if (pass == Pass::Verify &&
             devices.gpu && !mem.host_buffer && !split && model.gpu_moe &&
@@ -1690,12 +1690,12 @@ void Plan::build() {
     if (pass == Pass::Propose || pass == Pass::ProposeScored)
         x = ggml_view_2d(c, x, s.hidden, n - 1, x->nb[1], x->nb[1]);
     auto *logits = mm(target.output_weight(), x);
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
     select_proposal_tiles(logits);
 #endif
-#if defined(SLAVE_HAS_CUDA) || defined(SLAVE_HAS_METAL)
+#if defined(QWENEDGE_HAS_CUDA) || defined(QWENEDGE_HAS_METAL)
     if (devices.gpu &&
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
         !mem.sample_target &&
 #endif
         (pass == Pass::Verify || pass == Pass::Propose || pass == Pass::ProposeScored ||
@@ -1703,14 +1703,14 @@ void Plan::build() {
         (target.dense_plane_weights.contains(target.output_weight()) ||
          (target.output_weight()->buffer && !ggml_backend_buffer_is_host(target.output_weight()->buffer)))) {
         if (auto *result = draft_top(c, logits, pass == Pass::ProposeScored, picks, confidence)) {
-#ifdef SLAVE_HAS_METAL
+#ifdef QWENEDGE_HAS_METAL
             auto *partial = result->src[0];
 #else
             auto *partial = result->src[1];
 #endif
             ggml_backend_sched_set_tensor_backend(sched, partial, devices.fast());
             ggml_backend_sched_set_tensor_backend(sched, result, devices.fast());
-#ifdef SLAVE_HAS_METAL
+#ifdef QWENEDGE_HAS_METAL
             if (mem.proposal_tiles && (pass == Pass::Verify || pass == Pass::Prefill)) {
                 const int num_tiles = int((logits->ne[0] + 255) / 256);
                 if (auto *sel = metal_select_tiles(c, partial, num_tiles, int(logits->ne[1]),
@@ -1758,14 +1758,14 @@ void Plan::inject(bool compacted) {
         }
     }
     Tensor *joined = nullptr;
-#ifdef SLAVE_HAS_METAL
+#ifdef QWENEDGE_HAS_METAL
     if (devices.gpu && (target.resident_backbone || model.architecture.dflash2()) &&
         views.size() >= 2 && views.size() <= 8) {
         joined = metal_features(c, views.data(), views.size());
         ggml_backend_sched_set_tensor_backend(sched, joined, devices.fast());
     } else
 #endif
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
     if (devices.gpu && !mem.host_buffer && views.size() >= 2 && views.size() <= 8 &&
         target.resident_backbone) {
         joined = join_features(c, views.data(), int(views.size()));
@@ -1846,7 +1846,7 @@ Tensor *Plan::mtp(Tensor *conditioning) {
         x = combine(x, attention(0, a), injection);
         auto *f = mix(x, 0, "hc_ffn", &injection);
         Tensor *next_norm = nullptr;
-#ifdef SLAVE_HAS_METAL
+#ifdef QWENEDGE_HAS_METAL
         if (devices.gpu && !mem.host_buffer && !split && !active_rows && n <= 8 &&
             s.hidden == 2048 && s.hc == 4 && s.used == 8 && ggml_is_contiguous(x)) {
             Tensor *s_down = nullptr, *s_gate = nullptr;
@@ -1868,7 +1868,7 @@ Tensor *Plan::mtp(Tensor *conditioning) {
         if (!conditioning) expand(ggml_cpy(c, x, mem.chain));
         auto *head_h = mix(x, 0, "nextn.hc_head", nullptr, next_norm);
         picks = nullptr;
-#ifdef SLAVE_HAS_METAL
+#ifdef QWENEDGE_HAS_METAL
         if (devices.gpu && n == 1 && !target.mtp_full_vocab) {
             auto *vec = ggml_reshape_1d(c, head_h, s.hidden);
             auto *sub = source ? source->proposal_tiles : nullptr;
@@ -1893,7 +1893,7 @@ Tensor *Plan::mtp(Tensor *conditioning) {
     auto *head = lookup("shared_head_head.weight");
     if (!head) head = target.output_weight();
     picks = nullptr;
-#ifdef SLAVE_HAS_METAL
+#ifdef QWENEDGE_HAS_METAL
     if (devices.gpu && !target.mtp_full_vocab) {
         auto *sub = (source && n == 1 && head == target.output_weight()) ? source->proposal_tiles : nullptr;
         picks = sub ? metal_mtp_subset_pick(c, head, ggml_reshape_1d(c, h, s.hidden), sub) : nullptr;
@@ -1907,7 +1907,7 @@ Tensor *Plan::mtp(Tensor *conditioning) {
 #endif
     {
         Tensor *logits = nullptr;
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
         auto *tiles = source ? source->proposal_tiles : nullptr;
         if (tiles && dense_q6_weight(head) && head->ne[0] == 2048 && n == 1) {
             auto *packed = round_quantize(c, h);
@@ -1918,7 +1918,7 @@ Tensor *Plan::mtp(Tensor *conditioning) {
         const bool subset = logits != nullptr;
 #endif
         if (!logits) logits = mm(head, h);
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
         Tensor *unused = nullptr;
         if (mem.sampler && mem.sampler->rejection) {
             picks = cuda_sample_mtp(c, logits, sampling_input(), mem.sampler->probabilities,
@@ -1935,7 +1935,7 @@ Tensor *Plan::mtp(Tensor *conditioning) {
         } else
 #endif
             picks = ggml_argmax(c, logits);
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
         if (subset) {
             picks = vocabulary_token(c, picks, tiles, target.mtp_tile_width);
             ggml_backend_sched_set_tensor_backend(sched, picks, devices.fast());
@@ -1946,7 +1946,7 @@ Tensor *Plan::mtp(Tensor *conditioning) {
     expand(picks);
     return h;
 }
-#ifdef SLAVE_HAS_METAL
+#ifdef QWENEDGE_HAS_METAL
 bool Plan::prepare_replay() {
     if (!indirect)
         return false;
@@ -1966,7 +1966,7 @@ void Plan::fill_round_control(int *dst, int pos, int back, std::span<const int> 
     for (int j = 0; j < n; ++j) dst[j] = pos + j;
     std::copy_n(tokens.data(), n, dst + n);
     dst[2 * n] = back;
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
     if (record_control) {
         dst[2 * n + 1] = mem.update_rows;
         dst[2 * n + 2] = mem.read_half;
@@ -1994,7 +1994,7 @@ static void gather_embeddings(const Tensor *source, std::span<const int> tokens,
 }
 void Runner::prefetch_inputs(int pos, std::span<const int> tokens) {
     advise_ple(pos, tokens);
-#ifdef SLAVE_HAS_METAL
+#ifdef QWENEDGE_HAS_METAL
     auto *table = target.host_token_embedding;
     if (memory.metal_batch && table && ggml_is_contiguous(table) && tokens.size() >= 256) {
         memory.embedding_tokens.assign(tokens.begin(), tokens.end());
@@ -2037,7 +2037,7 @@ std::vector<int> Plan::run(int pos, int back, std::span<const int> tokens, std::
     if (embedding_rows) {
         if (tokens.size()!=size_t(n)) throw std::runtime_error("Host embedding token count mismatch");
         bool prefetched = false;
-#ifdef SLAVE_HAS_METAL
+#ifdef QWENEDGE_HAS_METAL
         const bool streamed = pass == Pass::Prefill && mem.metal_batch;
         if (streamed && mem.pending_embeddings.valid()) {
             auto values = mem.pending_embeddings.get();
@@ -2052,14 +2052,14 @@ std::vector<int> Plan::run(int pos, int back, std::span<const int> tokens, std::
 #endif
         if (!prefetched) gather_embeddings(embedding_source, tokens, embedding_values, position_values.data());
         ggml_backend_tensor_set(embedding_rows,embedding_values.data(),0,embedding_values.size());
-#ifdef SLAVE_HAS_METAL
+#ifdef QWENEDGE_HAS_METAL
         // The upload above is synchronous. Free this group before scheduling
         // the next one, even when the prefill plan stays cached.
         if (streamed) std::vector<char>().swap(embedding_values);
 #endif
         ggml_backend_tensor_set(embedding_indices,position_values.data(),0,size_t(n)*sizeof(int));
     }
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
     if (sampling_control)
         ggml_backend_tensor_set(sampling_control, &mem.sampler->input, 0, sizeof(SampleInput));
 #endif
@@ -2068,7 +2068,7 @@ std::vector<int> Plan::run(int pos, int back, std::span<const int> tokens, std::
         const int vocabulary = model.number("dflash2.vocab_size");
         auto &p = request.selector;
         p.vocabulary = vocabulary;
-#ifdef SLAVE_HAS_METAL
+#ifdef QWENEDGE_HAS_METAL
         p.shards = sm_dflash_selector_shards();
 #else
         p.shards = 32;
@@ -2089,18 +2089,18 @@ std::vector<int> Plan::run(int pos, int back, std::span<const int> tokens, std::
         }
     }
     if (tree_commit_control) {
-#if defined(SLAVE_HAS_METAL) || defined(SLAVE_HAS_CUDA)
+#if defined(QWENEDGE_HAS_METAL) || defined(QWENEDGE_HAS_CUDA)
         if (tree_commit_table && !tree_commit_descriptors.empty()) {
             ggml_backend_tensor_set(tree_commit_table, tree_commit_descriptors.data(), 0,
                                     tree_commit_descriptors.size() * sizeof(uint32_t));
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
             // Each cached plan owns its input allocation, including the table.
             tree_commit_descriptors.clear();
 #endif
         }
         std::array<int, 4 + 2 * 8> values{pos, int(mem.tree_result.size), n, mem.read_half};
         std::copy(tokens.begin(), tokens.end(), values.begin() + 4);
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
         // Commit metadata, the path and its logical positions travel together.
         std::iota(values.begin() + 4 + n, values.begin() + 4 + 2 * n, pos);
 #endif
@@ -2115,13 +2115,13 @@ std::vector<int> Plan::run(int pos, int back, std::span<const int> tokens, std::
         fill_round_control(host, pos, back, tokens);
         auto gpu = devices.fast();
         ggml_backend_tensor_set_async(gpu, control, host, 0, control_count * sizeof(int));
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
         std::future<void> ple_async;
         if (ple_graph_lookup && ple_needs_async_service(*ple_graph_lookup))
             ple_async = std::async(std::launch::async, [this] { service_ple_lookup(*ple_graph_lookup); });
 #endif
         if (ggml_backend_sched_graph_compute_async(sched, graph) != GGML_STATUS_SUCCESS) {
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
             if (ple_async.valid()) ple_async.wait();
 #endif
             throw std::runtime_error("Native graph execution failed");
@@ -2129,12 +2129,12 @@ std::vector<int> Plan::run(int pos, int back, std::span<const int> tokens, std::
         const size_t count = ggml_nelements(picks);
         int *result = host + control_count;
         ggml_backend_tensor_get_async(gpu, picks, result, 0, count * sizeof(int));
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
         if (ple_async.valid()) ple_async.get();
         else if (ple_graph_lookup) service_ple_lookup(*ple_graph_lookup);
 #endif
         ggml_backend_synchronize(gpu);
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
         if (ple_graph_lookup) check_ple_lookup(*ple_graph_lookup);
 #endif
         qsa_mb.finish();
@@ -2172,7 +2172,7 @@ std::vector<int> Plan::run(int pos, int back, std::span<const int> tokens, std::
         ggml_backend_tensor_set(dest, mask_values.data(), 0,
                                 mask_values.size() * sizeof(mask_values[0]));
     }
-#ifdef SLAVE_HAS_METAL
+#ifdef QWENEDGE_HAS_METAL
     if (mem.update_control) {
         const int values[] = {mem.update_rows, mem.read_half, back};
         ggml_backend_tensor_set(mem.update_control, values, 0, sizeof(values));
@@ -2190,7 +2190,7 @@ std::vector<int> Plan::run(int pos, int back, std::span<const int> tokens, std::
         ~Unbind() { sm_plan_bind(nullptr, false); }
     } unbind;
 #endif
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
     if (ple_graph_lookup) {
         std::future<void> ple_async;
         if (ple_needs_async_service(*ple_graph_lookup))
@@ -2211,20 +2211,20 @@ std::vector<int> Plan::run(int pos, int back, std::span<const int> tokens, std::
         const bool async_seed = (pass == Pass::MtpSeed || (pass == Pass::Inject && model.architecture.dflash2()) ||
                                  pass == Pass::CommitTree) &&
                                 n <= 8 && !picks && !confidence && !split && devices.gpu;
-#ifdef SLAVE_HAS_METAL
+#ifdef QWENEDGE_HAS_METAL
         if (kv_event || kv_direct)
             mem.kv_ssd->start_metal(pos, n, kv_banks[0], kv_banks[1], kv_selection_width, pass == Pass::Verify, kv_grouped);
 #endif
         const auto status = async_seed ? ggml_backend_sched_graph_compute_async(sched, graph)
                                        : ggml_backend_sched_graph_compute(sched, graph);
-#ifdef SLAVE_HAS_METAL
+#ifdef QWENEDGE_HAS_METAL
         if (kv_event)
             mem.kv_ssd->finish_metal(status != GGML_STATUS_SUCCESS || sm_backend_failed(devices.fast()));
 #endif
         if (status != GGML_STATUS_SUCCESS)
             throw std::runtime_error("Native graph execution failed");
     }
-#ifdef SLAVE_HAS_METAL
+#ifdef QWENEDGE_HAS_METAL
 
     if (devices.gpu && sm_backend_failed(devices.fast()))
         throw std::runtime_error("Metal command buffer failed; check the device working set and backend log");
@@ -2265,7 +2265,7 @@ std::vector<int> Plan::run(int pos, int back, std::span<const int> tokens, std::
     return result;
 }
 Runner::Runner(Devices &d, Weights &m, Weights &t, int cap, int width, bool host_kv,
-               const slave_callbacks &cb, std::span<const int> taps, const Memory *src, Experts *ex,
+               const qwenedge_callbacks &cb, std::span<const int> taps, const Memory *src, Experts *ex,
                bool capture_final, int prefill_rows, bool growing, std::shared_ptr<QsaSsdStore> kv_ssd,
                bool measure_only, bool tree_verification, QsaKvFormat kv_format, bool capture,
                std::span<const uint8_t> host_layers)
@@ -2285,7 +2285,7 @@ size_t Runner::measure_graph(Pass pass, int rows, Experts *ex, Runner *proposal)
 }
 void Runner::release_plans() {
     wait_ple_prefetch();
-#ifdef SLAVE_HAS_METAL
+#ifdef QWENEDGE_HAS_METAL
     memory.prefetched_ple = {};
     memory.pending_embeddings = {};
     memory.embedding_tokens.clear();
@@ -2313,7 +2313,7 @@ void Runner::recycle_prefill_plans() {
 }
 void Runner::release_prefill_plans() {
     wait_ple_prefetch();
-#ifdef SLAVE_HAS_METAL
+#ifdef QWENEDGE_HAS_METAL
     memory.prefetched_ple = {};
     memory.pending_embeddings = {};
     memory.embedding_tokens.clear();
@@ -2367,7 +2367,7 @@ std::vector<int> Runner::run(Pass p, int pos, int rollback, std::span<const int>
     const int end = std::max({pos + int(ids.size()), target.minimum_graph_window, hint,
                              decoding ? decode_window_hint : 0});
     int win = kv_window(memory.capacity, end);
-#ifdef SLAVE_HAS_METAL
+#ifdef QWENEDGE_HAS_METAL
     if (p == Pass::Prefill && memory.metal_batch)
         win = kv_window(memory.capacity, pos + int(ids.size()));
 #endif
@@ -2381,7 +2381,7 @@ std::vector<int> Runner::run(Pass p, int pos, int rollback, std::span<const int>
     if (tree_decode)
         win = std::max(win, bucket);
     if (win != bucket) {
-#ifdef SLAVE_HAS_METAL
+#ifdef QWENEDGE_HAS_METAL
         if (p == Pass::Prefill && memory.metal_batch &&
             plans.contains({p, int(ids.size())}))
             recycle_prefill_plans(); // also synchronizes before detaching the scheduler
@@ -2392,7 +2392,7 @@ std::vector<int> Runner::run(Pass p, int pos, int rollback, std::span<const int>
         bucket = win;
     }
     if ((target.minimum_graph_window
-#ifdef SLAVE_HAS_METAL
+#ifdef QWENEDGE_HAS_METAL
         || memory.metal_batch
 #endif
         ) && !draft &&
@@ -2429,7 +2429,7 @@ std::vector<int> Runner::run(Pass p, int pos, int rollback, std::span<const int>
         }
     }
     PrefillShape layout;
-#ifdef SLAVE_HAS_METAL
+#ifdef QWENEDGE_HAS_METAL
     if (p == Pass::Prefill && memory.metal_batch) {
         // Preserve the resident kernel's reduction order without allocating
         // the final prompt window on every earlier chunk.
@@ -2468,7 +2468,7 @@ std::vector<int> Runner::run(Pass p, int pos, int rollback, std::span<const int>
         ++builds;
     }
     ++runs;
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
     const bool recorded = memory.update_control && (p == Pass::Verify || p == Pass::VerifyTree ||
                                                     p == Pass::VerifyKnown || p == Pass::Prefill);
     if (recorded && !plan->has_round_record_control()) {
@@ -2488,7 +2488,7 @@ std::vector<int> Runner::run(Pass p, int pos, int rollback, std::span<const int>
     }
 
     auto result = plan->run(pos, rollback, ids, scores, launch_next_ple, seed_offset);
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
     if (recorded) {
         memory.update_rows = p == Pass::Prefill ? 0 : int(ids.size());
         if (memory.update_rows) memory.read_half ^= 1;
@@ -2497,4 +2497,4 @@ std::vector<int> Runner::run(Pass p, int pos, int rollback, std::span<const int>
     replays += plan->replayed;
     return result;
 }
-} // namespace slave::native
+} // namespace qwenedge::native

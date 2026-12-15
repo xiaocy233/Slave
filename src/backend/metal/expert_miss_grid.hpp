@@ -2,7 +2,7 @@
 #include <algorithm>
 #include <cstdint>
 
-namespace slave::native {
+namespace qwenedge::native {
 
 // CPU counterpart of sm_expert_compact_jobs for the second stage only.
 // Inputs are the coordinator's unique (slot, group-of-four) records, in
@@ -68,4 +68,4 @@ struct MetalMissGrid {
     }
 };
 
-} // namespace slave::native
+} // namespace qwenedge::native

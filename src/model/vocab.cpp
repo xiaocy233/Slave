@@ -4,7 +4,7 @@
 #include <tuple>
 #include <functional>
 
-namespace slave::native {
+namespace qwenedge::native {
 namespace {
 uint64_t pair_key(int left, int right) { return (uint64_t(uint32_t(left)) << 32) | uint32_t(right); }
 const std::vector<std::string> &bpe_expression(const Weights &m) {
@@ -250,4 +250,4 @@ std::string Vocab::piece(int id) const {
     }
     return bytes;
 }
-} // namespace slave::native
+} // namespace qwenedge::native

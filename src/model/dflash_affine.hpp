@@ -7,7 +7,7 @@
 #include <stdexcept>
 #include <vector>
 
-namespace slave::native::dflash_affine {
+namespace qwenedge::native::dflash_affine {
 inline size_t payload_bytes(size_t k, size_t n) { return ((n + 63) / 64 * 64) * k / 2; }
 inline size_t size(size_t k, size_t n) { return payload_bytes(k,n) * 9 / 8; }
 inline size_t tile(size_t n, size_t g, size_t groups) { return (n / 64 * groups + g) * 64 + n % 64; }
@@ -44,4 +44,4 @@ inline std::vector<uint8_t> pack(const ggml_bf16_t *src, size_t k, size_t n) {
     }
     return out;
 }
-} // namespace slave::native::dflash_affine
+} // namespace qwenedge::native::dflash_affine

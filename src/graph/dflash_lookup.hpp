@@ -7,7 +7,7 @@
 #include <span>
 #include <vector>
 
-namespace slave::native {
+namespace qwenedge::native {
 
 class LookupIndex final {
 public:
@@ -70,7 +70,7 @@ class LookupAcceptance final {
 public:
   static constexpr uint32_t kLengthBuckets = 6;
   static constexpr uint32_t kDepthBuckets = 6;
-  static constexpr uint32_t kAgreements = SLAVE_DFLASH_TREE_AGREEMENTS;
+  static constexpr uint32_t kAgreements = QWENEDGE_DFLASH_TREE_AGREEMENTS;
   using Table = std::array<std::array<std::array<float, kAgreements>, kDepthBuckets>, kLengthBuckets>;
 
   static constexpr Table kPrior{{

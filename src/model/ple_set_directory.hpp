@@ -4,7 +4,7 @@
 #include <memory>
 #include <new>
 
-namespace slave::native {
+namespace qwenedge::native {
 
 // Translate a logical four-way PLE cache set to a physical one. Store
 // positions plus one so an untouched entry stays zero. Neither the hash
@@ -29,4 +29,4 @@ class PleSetDirectory {
     }
 };
 
-} // namespace slave::native
+} // namespace qwenedge::native

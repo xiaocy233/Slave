@@ -5,7 +5,7 @@
 #include "ggml-cuda/common.cuh"
 #include "ggml-cuda/unary.cuh"
 
-namespace slave::native {
+namespace qwenedge::native {
 namespace {
 // One thread owns every rollback slot for a channel. All three source values
 // are loaded before a possibly aliased slot is overwritten.
@@ -243,7 +243,7 @@ ggml_tensor *gdn_conv4(ggml_context *ctx, ggml_tensor *qkv, ggml_tensor *weights
     std::memcpy(out->op_params + 7, &eps, sizeof eps);
     GGML_ASSERT(qk_channels == 0 || (qk_channels % 128 == 0 && qk_channels <= qkv->ne[0]));
     ggml_set_name(out, "gdn_conv4_history");
-    slave_cuda_attach(out, launch, nullptr);
+    qwenedge_cuda_attach(out, launch, nullptr);
     return out;
 }
 ggml_tensor *gdn_step128(ggml_context *c, ggml_tensor *mixed, ggml_tensor *alpha, ggml_tensor *beta,
@@ -262,7 +262,7 @@ ggml_tensor *gdn_step128(ggml_context *c, ggml_tensor *mixed, ggml_tensor *alpha
     ggml_set_name(node, "gdn_step128");
     node->op_params[6]=record_slots;
     node->op_params[7]=tree != nullptr;
-    slave_cuda_attach(node, launch_step, nullptr);
+    qwenedge_cuda_attach(node, launch_step, nullptr);
     return node;
 }
 ggml_tensor *gdn_restore128(ggml_context *c,ggml_tensor *bank,ggml_tensor *ctrl,int heads,int slots) {
@@ -270,7 +270,7 @@ ggml_tensor *gdn_restore128(ggml_context *c,ggml_tensor *bank,ggml_tensor *ctrl,
     auto *node=ggml_custom_4d(c,GGML_TYPE_F32,heads*128*128,1,1,1,args,2,invalid_backend,1,nullptr);
     node->op_params[6]=heads;
     node->op_params[7]=slots;
-    slave_cuda_attach(node,[](ggml_tensor *t,cudaStream_t stream,void *) {
+    qwenedge_cuda_attach(node,[](ggml_tensor *t,cudaStream_t stream,void *) {
         const int h=t->op_params[6];
         restore128<<<dim3(32,h),dim3(32,4),0,stream>>>(static_cast<const float *>(t->src[0]->data),
             static_cast<const int *>(t->src[1]->data),static_cast<float *>(t->data),h,t->op_params[7]);
@@ -288,8 +288,8 @@ ggml_tensor *gdn_gate_norm(ggml_context *c, ggml_tensor *attn, ggml_tensor *gate
                        ggml_custom_4d(c,GGML_TYPE_F32,attn->ne[0],attn->ne[1],attn->ne[2],1,inputs,3,invalid_backend,1,nullptr);
     std::memcpy(out->op_params + 6, &eps, sizeof eps);
     out->op_params[7] = sigmoid;
-    slave_cuda_attach(out, launch_gate, nullptr);
+    qwenedge_cuda_attach(out, launch_gate, nullptr);
     ggml_set_name(out, "gdn_output_gate");
     return out;
 }
-} // namespace slave::native
+} // namespace qwenedge::native

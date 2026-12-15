@@ -1,6 +1,6 @@
 #pragma once
 #include "options.hpp"
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
 #include "backend/cuda/sampling.hpp"
 #include "graph/dflash_tree.hpp"
 #endif
@@ -12,7 +12,7 @@
 #include <stdexcept>
 #include <vector>
 
-namespace slave {
+namespace qwenedge {
 // Drafts only propose paths. Draw once per emitted target position, so
 // unvisited siblings and discarded suffixes never advance the generator.
 class TargetSampler {
@@ -22,7 +22,7 @@ class TargetSampler {
     };
     std::vector<Candidate> candidates;
     std::mt19937_64 rng;
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
     std::mt19937_64 speculative_rng;
     static double uniform(std::mt19937_64 &stream) { return double(stream() >> 11) * 0x1.0p-53; }
 #endif
@@ -43,11 +43,11 @@ class TargetSampler {
     uint64_t seed() const { return seed_value; }
     void reset() {
         rng.seed(seed_value);
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
         speculative_rng.seed(seed_value ^ UINT64_C(0x8e0c57ba35e70f39));
 #endif
     }
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
     void prepare_draft(native::SampleInput &in, int rows, std::span<const int> history) {
         if (in.repeat_penalty != 1) {
             auto *recent = in.row[0].recent;
@@ -147,4 +147,4 @@ class TargetSampler {
         return best.id;
     }
 };
-} // namespace slave
+} // namespace qwenedge

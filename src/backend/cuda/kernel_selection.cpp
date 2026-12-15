@@ -4,7 +4,7 @@
 #include <map>
 #include <mutex>
 
-namespace slave::native {
+namespace qwenedge::native {
 namespace {
 std::mutex choices_mutex;
 std::map<KernelShape, KernelChoice> choices;
@@ -38,4 +38,4 @@ KernelChoice select_cuda_kernel(const KernelShape &shape, const std::function<Ke
     choices.emplace(shape, choice);
     return choice;
 }
-} // namespace slave::native
+} // namespace qwenedge::native

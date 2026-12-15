@@ -7,15 +7,15 @@
 #include "backend/cuda/moe/gpu_moe.hpp"
 #include <algorithm>
 #include "ggml-cpu.h"
-#ifdef SLAVE_HAS_METAL
+#ifdef QWENEDGE_HAS_METAL
 #include "ggml-metal.h"
 #include "backend/metal/dispatch.h"
 #endif
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
 #include "ggml-cuda.h"
 #include "backend/cuda/dflash.hpp"
 #include <future>
-extern "C" { GGML_BACKEND_API void slave_cuda_prepare_prefill_blas(ggml_backend_t, int, int, int); }
+extern "C" { GGML_BACKEND_API void qwenedge_cuda_prepare_prefill_blas(ggml_backend_t, int, int, int); }
 #endif
 #include <array>
 #include <atomic>
@@ -45,7 +45,7 @@ extern "C" { GGML_BACKEND_API void slave_cuda_prepare_prefill_blas(ggml_backend_
 #include <unistd.h>
 #endif
 
-namespace slave::native {
+namespace qwenedge::native {
 size_t expert_pack_budget() {
     uint64_t available = 0;
 #ifdef _WIN32
@@ -167,10 +167,10 @@ Devices::Devices(int threads, int layers) {
         throw std::runtime_error("Could not initialize CPU backend");
     ggml_backend_cpu_set_n_threads(cpu.get(), threads);
     if (layers != 0) {
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
         if (ggml_backend_cuda_get_device_count() > 0)
             gpu.reset(ggml_backend_cuda_init(0));
-#elif defined(SLAVE_HAS_METAL)
+#elif defined(QWENEDGE_HAS_METAL)
         gpu.reset(ggml_backend_metal_init());
         if (!gpu || !ggml_backend_metal_supports_family(gpu.get(), 10))
             throw std::runtime_error("Metal inference requires an Apple M5 or newer Apple GPU");
@@ -660,7 +660,7 @@ void Weights::place_tensors(Devices &dev, int gpu_layers, bool cpu_experts, bool
     size_t skipped_tensors = 0;
     skipped_mtp_bytes = 0;
     int mtp_slots = 0;
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
     if (dev.gpu && cpu_experts && !draft && !skip_mtp && architecture.graph == BlockGraph::HyperConnection &&
         dimensions.mtp_blocks == 1 && dimensions.experts == 256 && dimensions.used == 8) {
         size_t available = 0, total = 0;
@@ -677,16 +677,16 @@ void Weights::place_tensors(Devices &dev, int gpu_layers, bool cpu_experts, bool
         throw std::runtime_error("GGUF tensor directory cannot cover the declared layers");
     if (gpu_layers < 0) gpu_layers = layers;
     bool group = dev.gpu && gpu_layers >= layers && architecture.group_projections();
-#if defined(SLAVE_HAS_CUDA) || defined(SLAVE_HAS_METAL)
+#if defined(QWENEDGE_HAS_CUDA) || defined(QWENEDGE_HAS_METAL)
     group = group || (dev.gpu && gpu_layers >= layers && architecture.graph == BlockGraph::HyperConnection);
 #endif
-#if !defined(SLAVE_HAS_CUDA) && !defined(SLAVE_HAS_METAL)
+#if !defined(QWENEDGE_HAS_CUDA) && !defined(QWENEDGE_HAS_METAL)
     group = group && !cpu_experts;
-#elif defined(SLAVE_HAS_METAL)
+#elif defined(QWENEDGE_HAS_METAL)
     if (architecture.graph != BlockGraph::HyperConnection)
         group = group && !cpu_experts;
 #endif
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
     std::future<void> blas;
     if (group && !draft && architecture.graph == BlockGraph::Hybrid) {
         auto *router = ggml_get_tensor(directory.get(), "blk.0.ffn_gate_inp.weight");
@@ -697,7 +697,7 @@ void Weights::place_tensors(Devices &dev, int gpu_layers, bool cpu_experts, bool
             alpha->ne[1] > 0 && alpha->ne[1] <= INT32_MAX) {
             try {
                 blas = std::async(std::launch::async, [backend = dev.fast(), router, alpha] {
-                    slave_cuda_prepare_prefill_blas(backend, int(router->ne[0]), int(alpha->ne[1]), int(router->ne[1]));
+                    qwenedge_cuda_prepare_prefill_blas(backend, int(router->ne[0]), int(alpha->ne[1]), int(router->ne[1]));
                 });
             } catch (const std::system_error &) {
                 // The regular forward pass initializes the handle if threads are exhausted.
@@ -707,7 +707,7 @@ void Weights::place_tensors(Devices &dev, int gpu_layers, bool cpu_experts, bool
 #endif
     if (group)
         projection_views = arena((size_t(stored_layers) * 7 + 1) * ggml_tensor_overhead());
-#if defined(SLAVE_HAS_CUDA) || defined(SLAVE_HAS_METAL)
+#if defined(QWENEDGE_HAS_CUDA) || defined(QWENEDGE_HAS_METAL)
     const bool separate_head = gguf_find_tensor(header.get(), "output.weight") >= 0 ||
         std::any_of(parts.begin(), parts.end(), [](const auto &p) {
             return gguf_find_tensor(p->header.get(), "output.weight") >= 0;
@@ -715,7 +715,7 @@ void Weights::place_tensors(Devices &dev, int gpu_layers, bool cpu_experts, bool
 #endif
     std::vector<std::pair<Tensor *, const uint32_t *>> compressible_routers;
     bool deferred_codebooks = false;
-#ifdef SLAVE_HAS_METAL
+#ifdef QWENEDGE_HAS_METAL
     std::vector<Tensor *> plane_matrices;
     const bool dense_planes_available = dev.gpu && !architecture.dflash2() && sm_device_has_dflash_mpp();
     // Drop original device projections only when the replacement kernels exist.
@@ -780,7 +780,7 @@ void Weights::place_tensors(Devices &dev, int gpu_layers, bool cpu_experts, bool
             // Only target layers have CPU jobs. The trained MTP head has its own graph.
             host_expert = host_expert && (layer < main_layers || (mtp_slots && layer == main_layers));
             bool gpu = dev.gpu && gpu_layers > 0 && layer >= layers - gpu_layers && !host_expert;
-#ifdef SLAVE_HAS_METAL
+#ifdef QWENEDGE_HAS_METAL
             if (gpu && !draft && skip_mtp && separate_head && name=="token_embd.weight" &&
                 architecture.graph==BlockGraph::HyperConnection) {
                 gpu=false;
@@ -816,8 +816,8 @@ void Weights::place_tensors(Devices &dev, int gpu_layers, bool cpu_experts, bool
                 dflash_affine_host_bytes+=ggml_nbytes(t);
             }
 #endif
-#if defined(SLAVE_HAS_CUDA) || (defined(SLAVE_HAS_METAL) && defined(__aarch64__))
-#ifdef SLAVE_HAS_CUDA
+#if defined(QWENEDGE_HAS_CUDA) || (defined(QWENEDGE_HAS_METAL) && defined(__aarch64__))
+#ifdef QWENEDGE_HAS_CUDA
             const bool compress_router_ok = gpu && cpu_experts;
 #else
             const bool compress_router_ok = gpu;
@@ -832,7 +832,7 @@ void Weights::place_tensors(Devices &dev, int gpu_layers, bool cpu_experts, bool
                 }
             }
 #endif
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
             if (gpu && architecture.dflash2() &&
                 (name == "selector.predecessor" || name == "selector.successor")) {
                 // Decide after target/draft state and graph workspaces are known.
@@ -906,7 +906,7 @@ void Weights::place_tensors(Devices &dev, int gpu_layers, bool cpu_experts, bool
                         rows += m->ne[1];
                     }
                     if (count < 2) continue;
-#ifdef SLAVE_HAS_METAL
+#ifdef QWENEDGE_HAS_METAL
                     // A joined projection may alias mapped GGUF rows only when
                     // those rows are adjacent in the file and in projection order.
                     if (rows % 16 != 0)
@@ -953,7 +953,7 @@ void Weights::place_tensors(Devices &dev, int gpu_layers, bool cpu_experts, bool
             }
         }
         if (bytes) {
-#ifdef SLAVE_HAS_METAL
+#ifdef QWENEDGE_HAS_METAL
             // Register only selected GGUF spans. Registering the gap between
             // two layers would pin their CPU experts in the Metal residency set.
             std::sort(uploads.begin(), uploads.end(),
@@ -1018,7 +1018,7 @@ void Weights::place_tensors(Devices &dev, int gpu_layers, bool cpu_experts, bool
     bind(*this);
     for (auto &part : parts)
         bind(*part);
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
     if (deferred_codebooks) {
         auto *pred = get("selector.predecessor"), *succ = get("selector.successor");
         mapped_dflash_codebooks = map_dflash_codebooks(pred, succ);
@@ -1062,9 +1062,9 @@ void Weights::place_tensors(Devices &dev, int gpu_layers, bool cpu_experts, bool
         }
     }
 #endif
-#if defined(SLAVE_HAS_CUDA) || (defined(SLAVE_HAS_METAL) && defined(__aarch64__))
+#if defined(QWENEDGE_HAS_CUDA) || (defined(QWENEDGE_HAS_METAL) && defined(__aarch64__))
     if (!compressible_routers.empty()) {
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
         constexpr ggml_type router_wtype = GGML_TYPE_I16;
 #else
         constexpr ggml_type router_wtype = GGML_TYPE_BF16;
@@ -1137,7 +1137,7 @@ void Weights::place_tensors(Devices &dev, int gpu_layers, bool cpu_experts, bool
         }
     }
 #endif
-#ifdef SLAVE_HAS_METAL
+#ifdef QWENEDGE_HAS_METAL
     if (!plane_matrices.empty()) {
         dense_plane_views=arena((plane_matrices.size()+1)*ggml_tensor_overhead());
         for(auto *weight:plane_matrices) {
@@ -1239,7 +1239,7 @@ void Weights::place_tensors(Devices &dev, int gpu_layers, bool cpu_experts, bool
         std::fprintf(stderr,"DFlash AF4G64: skipped %zu unused BF16 device bytes\n", dflash_affine_host_bytes);
     }
 #endif
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
     if (mtp_slots) mtp_cache = make_draft_expert_cache(*this, dev.fast(), mtp_slots);
     if (blas.valid()) blas.get();
     if (dev.gpu && !draft && (architecture.graph == BlockGraph::Hybrid ||
@@ -1415,7 +1415,7 @@ size_t Weights::allocated_device_bytes() const {
     if (router_word_buffer) bytes += ggml_backend_buffer_get_size(router_word_buffer.get());
     if (dflash_codebook_buffer) bytes += ggml_backend_buffer_get_size(dflash_codebook_buffer.get());
     if (dflash_affine_buffer) bytes += ggml_backend_buffer_get_size(dflash_affine_buffer.get());
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
     if (mtp_cache) bytes += mtp_cache->allocated_device_bytes();
 #endif
     return bytes;
@@ -1562,4 +1562,4 @@ std::vector<uint64_t> Weights::longs(const std::string &k) const {
     auto v = integers(k);
     return {v.begin(), v.end()};
 }
-} // namespace slave::native
+} // namespace qwenedge::native

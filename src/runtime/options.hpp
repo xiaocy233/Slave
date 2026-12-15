@@ -8,9 +8,9 @@
 #include "model/chat_tools.hpp"
 #include "model/kv_format.hpp"
 #include "offload/autotune.hpp"
-#include "slave/inference.h"
+#include "qwenedge/inference.h"
 
-namespace slave {
+namespace qwenedge {
 enum class DFlashStrategy { Tree, Linear, Default };
 
 struct SamplingOptions {
@@ -57,10 +57,10 @@ class Session {
     friend native::SavedTuneProfile run_hardware_autotune(const AutotuneOptions &, std::ostream *);
 
   public:
-    Session(const GenerationOptions &, const slave_callbacks &);
+    Session(const GenerationOptions &, const qwenedge_callbacks &);
     ~Session();
-    slave_result append(const std::string &text, int max_tokens);
-    slave_result append(const std::string &text, int max_tokens, std::string_view tools_json_override,
+    qwenedge_result append(const std::string &text, int max_tokens);
+    qwenedge_result append(const std::string &text, int max_tokens, std::string_view tools_json_override,
                         std::string_view reasoning_effort_override = {}, std::string_view role = "user");
     void reset();
     const ParsedOutput &last_output() const;
@@ -68,6 +68,6 @@ class Session {
     native::PolicyPair active_policy() const;
     const std::vector<native::AutotuneController::AdaptationEvent> &adaptation_events() const;
 };
-slave_result generate(const GenerationOptions &options, const slave_callbacks &callbacks);
+qwenedge_result generate(const GenerationOptions &options, const qwenedge_callbacks &callbacks);
 native::SavedTuneProfile run_hardware_autotune(const AutotuneOptions &options, std::ostream *log = nullptr);
-} // namespace slave
+} // namespace qwenedge

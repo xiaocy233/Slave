@@ -10,14 +10,14 @@
 #include "model/expert_planes.hpp"
 #include <algorithm>
 #include <unordered_map>
-namespace slave::native {
+namespace qwenedge::native {
 static void require_metal(ggml_tensor *, int, int, void *) { GGML_ABORT("Metal operation assigned to CPU"); }
-static ggml_tensor *node(ggml_context *c, ggml_tensor *src, slave_metal_op op, ggml_type type, int width,
+static ggml_tensor *node(ggml_context *c, ggml_tensor *src, qwenedge_metal_op op, ggml_type type, int width,
                          int rows, int a, int b, int d, int e) {
     auto *t = ggml_custom_4d(c, type, width, rows, 1, 1, &src, 1, require_metal, 1, nullptr);
     int params[]{op, a, b, d, e};
     std::copy_n(params, 5, t->op_params + 6);
-    t->op_params[14] = SLAVE_METAL_TAG;
+    t->op_params[14] = QWENEDGE_METAL_TAG;
     return t;
 }
 ggml_tensor *round_mask(ggml_context *c, ggml_tensor *pos, int width, int sliding, bool bidir) {
@@ -42,13 +42,13 @@ ggml_tensor *draft_top(ggml_context *c, ggml_tensor *logits, bool scored, ggml_t
     return result;
 }
 
-static ggml_tensor *op(ggml_context *c, slave_metal_op kind, ggml_type type, int64_t a, int64_t b, int64_t d,
+static ggml_tensor *op(ggml_context *c, qwenedge_metal_op kind, ggml_type type, int64_t a, int64_t b, int64_t d,
                        std::initializer_list<ggml_tensor *> src) {
     ggml_tensor *inputs[GGML_MAX_SRC];
     std::copy(src.begin(), src.end(), inputs);
     auto *t = ggml_custom_4d(c, type, a, b, d, 1, inputs, src.size(), require_metal, 1, nullptr);
     t->op_params[6] = kind;
-    t->op_params[14] = SLAVE_METAL_TAG;
+    t->op_params[14] = QWENEDGE_METAL_TAG;
     return t;
 }
 ggml_tensor *metal_kv_event(ggml_context *c, void *events, int ordinal, bool publish,
@@ -278,7 +278,7 @@ ggml_tensor *metal_qsa_select_cells(ggml_context *c, ggml_tensor *scores, ggml_t
 // publish event. Give the selector that destination before graph expansion,
 // keeping scores, positions and any index update in their original bindings.
 ggml_tensor *metal_ssd_publish_selection(ggml_context *c, ggml_tensor *selection, ggml_tensor *table) {
-    if (!slave_metal_handles(selection) || selection->op_params[6] != SM_QSA_SELECT_CELLS ||
+    if (!qwenedge_metal_handles(selection) || selection->op_params[6] != SM_QSA_SELECT_CELLS ||
         !selection->op_params[9] || selection->src[3] || table->type != GGML_TYPE_I32 ||
         !ggml_are_same_shape(selection, table) || !ggml_is_contiguous(table))
         return ggml_cpy(c, selection, table);
@@ -384,7 +384,7 @@ ggml_tensor *metal_qsa_sparse_attn(ggml_context *c, ggml_tensor *q, ggml_tensor 
     return t;
 }
 bool metal_ssd_stage_verify(ggml_context *c, ggml_tensor *partial, ggml_tensor *&scratch) {
-    if (!partial || partial->op != GGML_OP_CUSTOM || partial->op_params[14] != SLAVE_METAL_TAG ||
+    if (!partial || partial->op != GGML_OP_CUSTOM || partial->op_params[14] != QWENEDGE_METAL_TAG ||
         partial->op_params[6] != SM_QSA_SPARSE_ATTN_SPLITK || partial->op_params[9] || partial->src[4])
         return false;
     const auto *q = partial->src[0], *k = partial->src[1], *v = partial->src[2], *ids = partial->src[3];
@@ -434,7 +434,7 @@ ggml_tensor *metal_gdn_tree_conv_gate(ggml_context*c,ggml_tensor*old) {
     if (old->op_params[6] != SM_GDN_TREE_GATE) return nullptr;
     // Keep the existing fusion policy independent of the history offset.
     // A full-width bank also serves shorter trees at the end of a request.
-    if (old->op_params[7] != int(SLAVE_DFLASH_QUERY_ROWS)) return nullptr;
+    if (old->op_params[7] != int(QWENEDGE_DFLASH_QUERY_ROWS)) return nullptr;
     auto*mixed=old->src[0];
     if(mixed->op!=GGML_OP_CUSTOM || mixed->op_params[6]!=SM_CONV4 ||
        !mixed->src[4] || !mixed->op_params[8] || !mixed->op_params[10])return nullptr;
@@ -600,7 +600,7 @@ ggml_tensor *metal_gate_up_inplace(ggml_context *c, ggml_tensor *mid, ggml_tenso
     t->src[6] = dep;
     t->op_params[6] = SM_GATE_UP;
     t->op_params[7] = ids->ne[1] > 4 ? 5 : 3;
-    t->op_params[14] = SLAVE_METAL_TAG;
+    t->op_params[14] = QWENEDGE_METAL_TAG;
     return t;
 }
 ggml_tensor *metal_down_exps(ggml_context *c, ggml_tensor *down, ggml_tensor *mid, ggml_tensor *ids_or_jobs,
@@ -659,7 +659,7 @@ ggml_tensor *metal_down_exps_inplace(ggml_context *c, ggml_tensor *out, ggml_ten
         ggml_tensor*local=nullptr;
         t->src[4]=ensure_prefill_scratch(c,scratch_slot?*scratch_slot:local,size_t(mid->ne[2])*8*8*mid->ne[0]*2);
     }
-    t->op_params[14] = SLAVE_METAL_TAG;
+    t->op_params[14] = QWENEDGE_METAL_TAG;
     return t;
 }
 ggml_tensor *metal_live_ids(ggml_context *c, ggml_tensor *ids, ggml_tensor *live) {
@@ -711,7 +711,7 @@ ggml_tensor *metal_features(ggml_context *c, ggml_tensor **features, size_t coun
                              require_metal, 1, nullptr);
     t->op_params[6] = SM_FEATURES;
     t->op_params[7] = count;
-    t->op_params[14] = SLAVE_METAL_TAG;
+    t->op_params[14] = QWENEDGE_METAL_TAG;
     return t;
 }
 
@@ -771,7 +771,7 @@ ggml_tensor *metal_dflash_project(ggml_context *c, ggml_tensor *w, ggml_tensor *
 static ggml_tensor *metal_ssd_gate_pack(ggml_context *c, ggml_tensor *x) {
     auto *g = x->view_src;
     if (!g || x->op != GGML_OP_RESHAPE || x->view_offs || !ggml_is_contiguous(x) ||
-        g->op != GGML_OP_CUSTOM || g->op_params[14] != SLAVE_METAL_TAG ||
+        g->op != GGML_OP_CUSTOM || g->op_params[14] != QWENEDGE_METAL_TAG ||
         g->op_params[6] != SM_GATE_NORM || g->op_params[9] != 1 || g->type != GGML_TYPE_F32 ||
         g->ne[0] != 128 || g->ne[1] != 32 || g->ne[2] != x->ne[1] || x->ne[0] != 4096 ||
         x->ne[1] < 1 || x->ne[1] > 8 || !ggml_is_matrix(x))
@@ -817,7 +817,7 @@ ggml_tensor *metal_dflash_project_affine(ggml_context *c, ggml_tensor *w, ggml_t
         !ggml_is_matrix(x) || x->ne[0]%64 || x->ne[1]<1 || x->ne[1]>2048 ||
         x->nb[0]!=sizeof(float) || x->nb[1]%sizeof(float) || !sm_device_has_dflash_affine()) return nullptr;
     ggml_tensor *packed=nullptr;
-    if (slave_metal_handles(x) && x->op_params[6] == SM_FEATURES) {
+    if (qwenedge_metal_handles(x) && x->op_params[6] == SM_FEATURES) {
         const int count=x->op_params[7];
         ggml_tensor *sources[9]{};ggml_tensor *indices=nullptr;
         bool valid=count>=2&&count<=8;
@@ -842,7 +842,7 @@ ggml_tensor *metal_dflash_project_affine(ggml_context *c, ggml_tensor *w, ggml_t
                                   sources,count+(indices?1:0),require_metal,1,nullptr);
             packed->op_params[6]=SM_DFLASH_FEATURE_PACK;packed->op_params[7]=count;
             packed->op_params[8]=x->ne[1];packed->op_params[9]=indexed;
-            packed->op_params[14]=SLAVE_METAL_TAG;
+            packed->op_params[14]=QWENEDGE_METAL_TAG;
         }
     }
     if(!packed)packed=op(c,SM_DFLASH_PACK_BF16,GGML_TYPE_BF16,x->ne[0],(x->ne[1]+15)/16*16,1,{x});
@@ -915,7 +915,7 @@ void metal_pack_ssd_gdn_inputs(ggml_cgraph *graph) {
     std::unordered_map<ggml_tensor *, unsigned> inputs;
     for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
         auto *t = ggml_graph_node(graph, i);
-        const bool dense = slave_metal_handles(t) && t->op_params[6] == SM_DENSE_GEMM;
+        const bool dense = qwenedge_metal_handles(t) && t->op_params[6] == SM_DENSE_GEMM;
         if (dense && t->op_params[10] == 1 && !t->view_src && !t->data && !t->buffer &&
             !(t->flags & (GGML_TENSOR_FLAG_INPUT | GGML_TENSOR_FLAG_OUTPUT)) &&
             t->type == GGML_TYPE_F32 && t->ne[0] == 2048 && ggml_is_matrix(t) && ggml_is_contiguous(t))
@@ -944,7 +944,7 @@ void metal_pack_ssd_gdn_inputs(ggml_cgraph *graph) {
 // The output is an ordinary graph value. Its last consumer in this layer
 // releases it even if later layers use the same scratch for other operators.
 ggml_tensor *metal_ssd_unpack_planes(ggml_context *c, ggml_tensor *projection) {
-    GGML_ASSERT(slave_metal_handles(projection) && projection->op_params[6] == SM_DENSE_GEMM);
+    GGML_ASSERT(qwenedge_metal_handles(projection) && projection->op_params[6] == SM_DENSE_GEMM);
     const auto *p = projection->op_params;
     GGML_ASSERT(p[12] && p[13] == p[8] && !p[15]);
     auto *unpacked = op(c, SM_SSD_UNPACK_PLANES, GGML_TYPE_F16, p[9], p[8], 1, {projection->src[0]});
@@ -955,11 +955,11 @@ ggml_tensor *metal_ssd_unpack_planes(ggml_context *c, ggml_tensor *projection) {
 // Before graph expansion only. The private input pack of a plane projection
 // uses BF16, while prefill's dense projection converts to saturated FP16.
 bool metal_fuse_ssd_gate(ggml_tensor *projection) {
-    if (!projection || !slave_metal_handles(projection)) return false;
+    if (!projection || !qwenedge_metal_handles(projection)) return false;
     const bool bf16 = projection->op_params[6] == SM_DENSE_PROJECT_PLANES;
     auto *pack = projection->src[1];
     if (bf16) {
-        if (!pack || !slave_metal_handles(pack) || pack->op_params[6] != SM_DFLASH_PACK_BF16 ||
+        if (!pack || !qwenedge_metal_handles(pack) || pack->op_params[6] != SM_DFLASH_PACK_BF16 ||
             pack->type != GGML_TYPE_BF16 || pack->src[1] || pack->ne[1] != 16 ||
             !sm_device_has_ssd_gate_bf16()) return false;
     } else if (projection->op_params[6] != SM_DENSE_GEMM || projection->op_params[10] ||
@@ -1125,4 +1125,4 @@ ggml_tensor *metal_moe_prefill(ggml_context *c, ggml_tensor *&scratch_slot,
 
     return out;
 }
-} // namespace slave::native
+} // namespace qwenedge::native

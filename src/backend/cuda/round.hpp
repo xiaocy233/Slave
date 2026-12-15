@@ -2,7 +2,7 @@
 #include "ggml.h"
 #include <cstdint>
 
-namespace slave::native {
+namespace qwenedge::native {
 struct PleMailbox {
     alignas(64) uint32_t published;
     int32_t pos;
@@ -40,4 +40,4 @@ ggml_tensor *round_quantize(ggml_context *, ggml_tensor *);
 ggml_tensor *round_q8_product(ggml_context *, ggml_tensor *weight, ggml_tensor *q8);
 ggml_tensor *join_features(ggml_context *, ggml_tensor **rows, int count);
 int independent_query_group(int window, int dim, int heads, int kv_heads);
-} // namespace slave::native
+} // namespace qwenedge::native

@@ -8,7 +8,7 @@
 #include <cstring>
 #include <stdexcept>
 
-namespace slave::native {
+namespace qwenedge::native {
 namespace {
 
 void check_cuda(cudaError_t err, const char *what) {
@@ -1179,7 +1179,7 @@ Tensor *qsa_cuda_update_index_keys(ggml_context *c, Tensor *k_raw, Tensor *raw_r
     node->op_params[6] = rot;
     std::memcpy(node->op_params + 7, &eps, sizeof(float));
     std::memcpy(node->op_params + 14, &theta_scale, sizeof(float));
-    slave_cuda_attach(node, launch_update_index_keys, nullptr);
+    qwenedge_cuda_attach(node, launch_update_index_keys, nullptr);
     ggml_set_name(node, "qsa_update_index_keys");
     return node;
 }
@@ -1193,7 +1193,7 @@ Tensor *qsa_cuda_select_cells(ggml_context *c, Tensor *scores, Tensor *positions
     auto *node = ggml_custom_4d(c, GGML_TYPE_I32, n_sel, scores->ne[1], 1, 1, args, n_args, require_cuda_op, 1, nullptr);
     node->op_params[6] = pool;
     node->op_params[7] = top;
-    slave_cuda_attach(node, launch_select_cells, nullptr);
+    qwenedge_cuda_attach(node, launch_select_cells, nullptr);
     ggml_set_name(node, "qsa_select_cells");
     return node;
 }
@@ -1209,7 +1209,7 @@ Tensor *qsa_cuda_assemble_kv(ggml_context *c, Tensor *gather_dep, size_t total_b
     const uint64_t packed = (uint64_t(uint32_t(args.cap)) << 32) |
                             (uint64_t(uint16_t(args.query_rows)) << 16) |
                             uint64_t(uint16_t(args.row_bytes));
-    slave_cuda_attach(node, [](ggml_tensor *out, cudaStream_t stream, void *packed_ptr) {
+    qwenedge_cuda_attach(node, [](ggml_tensor *out, cudaStream_t stream, void *packed_ptr) {
         QsaCudaAssembleArgs a{};
         std::memcpy(&a.d_k_cache, out->op_params + 4, sizeof(void *));
         std::memcpy(&a.d_v_cache, out->op_params + 6, sizeof(void *));
@@ -1233,7 +1233,7 @@ Tensor *qsa_cuda_mailbox_publish_gather(ggml_context *c, Tensor *positions, Tens
     node->op_params[6] = global_layer;
     node->op_params[7] = cap;
     node->op_params[14] = int(has_sel);
-    slave_cuda_attach(node, launch_mailbox_publish_gather, nullptr);
+    qwenedge_cuda_attach(node, launch_mailbox_publish_gather, nullptr);
     ggml_set_name(node, "qsa_mailbox_publish");
     return node;
 }
@@ -1246,7 +1246,7 @@ Tensor *qsa_cuda_mailbox_finish_gather(ggml_context *c, Tensor *pub_dep, Tensor 
     auto *node = ggml_custom_4d(c, GGML_TYPE_I8, int64_t(total_bytes), 1, 1, 1, inputs, 3, require_cuda_op, 1, nullptr);
     node->op_params[6] = cap;
     node->op_params[7] = query_rows;
-    slave_cuda_attach(node, launch_mailbox_finish_gather, const_cast<QsaLayerDeviceCtx *>(dev_ctx));
+    qwenedge_cuda_attach(node, launch_mailbox_finish_gather, const_cast<QsaLayerDeviceCtx *>(dev_ctx));
     ggml_set_name(node, "qsa_mailbox_assemble");
     return node;
 }
@@ -1258,9 +1258,9 @@ Tensor *qsa_cuda_mailbox_write_only(ggml_context *c, Tensor *kf, Tensor *vf, Ten
     auto *node = ggml_custom_4d(c, GGML_TYPE_I32, 1, 1, 1, 1, inputs, 3, require_cuda_op, 1, nullptr);
     node->op_params[6] = global_layer;
     node->op_params[7] = rows;
-    slave_cuda_attach(node, launch_mailbox_write_only, const_cast<QsaLayerDeviceCtx *>(dev_ctx));
+    qwenedge_cuda_attach(node, launch_mailbox_write_only, const_cast<QsaLayerDeviceCtx *>(dev_ctx));
     ggml_set_name(node, "qsa_mailbox_write");
     return node;
 }
 
-} // namespace slave::native
+} // namespace qwenedge::native

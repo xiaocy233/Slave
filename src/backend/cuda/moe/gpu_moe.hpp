@@ -1,7 +1,7 @@
 #pragma once
 #include "model/model.hpp"
 
-namespace slave::native {
+namespace qwenedge::native {
 // Weights outlive every graph. Per-invocation scratch is part of the graph allocation.
 class GpuMoe {
   public:
@@ -9,7 +9,7 @@ class GpuMoe {
     virtual Tensor *routed(ggml_context *, ggml_backend_sched_t, ggml_backend_t, int layer, Tensor *x,
                            Tensor *ids, Tensor *weights, Tensor *active_rows, Tensor *q8) const = 0;
 };
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
 std::unique_ptr<GpuMoe> prepare_gpu_moe(const Weights &, int layers);
 class DraftExpertCache {
   public:
@@ -22,4 +22,4 @@ class DraftExpertCache {
 };
 std::shared_ptr<DraftExpertCache> make_draft_expert_cache(Weights &, ggml_backend_t, int slots);
 #endif
-} // namespace slave::native
+} // namespace qwenedge::native

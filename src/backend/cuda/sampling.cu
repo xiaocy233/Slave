@@ -7,7 +7,7 @@
 #include <algorithm>
 #include <cmath>
 
-namespace slave::native {
+namespace qwenedge::native {
 namespace {
 using Tensor = ggml_tensor;
 void gpu_only(Tensor *, int, int, void *) { GGML_ABORT("CUDA sampling requires a GPU"); }
@@ -52,7 +52,7 @@ Tensor *sorted_ids(ggml_context *c, Tensor *logits, int vocab, int k) {
                                     args, prev ? 2 : 1, gpu_only, 1, nullptr);
         node->op_params[6] = count;
         node->op_params[7] = k;
-        slave_cuda_attach(node, [](Tensor *t, cudaStream_t stream, void *) {
+        qwenedge_cuda_attach(node, [](Tensor *t, cudaStream_t stream, void *) {
             const int keep = t->op_params[7];
             const dim3 grid(unsigned(t->ne[0] / keep), unsigned(t->ne[1]));
             candidates<<<grid, threads, 0, stream>>>(
@@ -289,7 +289,7 @@ Tensor *cuda_sample_target(ggml_context *c, Tensor *logits, Tensor *config, cons
         Tensor *args[]{logits, config};
         logits = ggml_custom_4d(c, GGML_TYPE_F32, logits->ne[0], logits->ne[1], 1, 1,
                                 args, 2, gpu_only, 1, nullptr);
-        slave_cuda_attach(logits, [](Tensor *t, cudaStream_t stream, void *) {
+        qwenedge_cuda_attach(logits, [](Tensor *t, cudaStream_t stream, void *) {
             cudaMemcpyAsync(t->data, t->src[0]->data, ggml_nbytes(t), cudaMemcpyDeviceToDevice, stream);
             penalize<<<unsigned(t->ne[1]), 64, 0, stream>>>(
                 static_cast<float *>(t->data), static_cast<const SampleInput *>(t->src[1]->data), int(t->ne[0]));
@@ -302,7 +302,7 @@ Tensor *cuda_sample_target(ggml_context *c, Tensor *logits, Tensor *config, cons
     if (full) {
         Tensor *args[]{logits, sorted, config};
         sums = ggml_custom_4d(c, GGML_TYPE_I32, 2 * threads, logits->ne[1], 1, 1, args, 3, gpu_only, 1, nullptr);
-        slave_cuda_attach(sums, [](Tensor *t, cudaStream_t stream, void *) {
+        qwenedge_cuda_attach(sums, [](Tensor *t, cudaStream_t stream, void *) {
             sum_tiles<<<dim3(threads, unsigned(t->ne[1])), threads, 0, stream>>>(
                 static_cast<const float *>(t->src[0]->data), static_cast<const int *>(t->src[1]->data),
                 static_cast<const SampleInput *>(t->src[2]->data), static_cast<double *>(t->data));
@@ -311,7 +311,7 @@ Tensor *cuda_sample_target(ggml_context *c, Tensor *logits, Tensor *config, cons
     Tensor *args[]{logits, sorted, config, state.probabilities, sums};
     auto *out = ggml_custom_4d(c, GGML_TYPE_I32, logits->ne[1], 1, 1, 1, args, sums ? 5 : 4, gpu_only, 1, nullptr);
     out->op_params[6] = k;
-    slave_cuda_attach(out, [](Tensor *t, cudaStream_t stream, void *) {
+    qwenedge_cuda_attach(out, [](Tensor *t, cudaStream_t stream, void *) {
         sample<<<unsigned(t->ne[0]), threads, 0, stream>>>(
             static_cast<const float *>(t->src[0]->data), static_cast<const int *>(t->src[1]->data),
             static_cast<const SampleInput *>(t->src[2]->data),
@@ -325,7 +325,7 @@ Tensor *cuda_sample_target(ggml_context *c, Tensor *logits, Tensor *config, cons
 Tensor *cuda_sample_dflash(ggml_context *c, Tensor *lattice, Tensor *config, Tensor *probabilities, int rows) {
     Tensor *args[]{lattice, config, probabilities};
     auto *out = ggml_custom_4d(c, GGML_TYPE_I32, rows * 2, 1, 1, 1, args, 3, gpu_only, 1, nullptr);
-    slave_cuda_attach(out, [](Tensor *t, cudaStream_t stream, void *) {
+    qwenedge_cuda_attach(out, [](Tensor *t, cudaStream_t stream, void *) {
         dflash_chain<<<1, 1, 0, stream>>>(static_cast<const int *>(t->src[0]->data),
             static_cast<const SampleInput *>(t->src[1]->data), static_cast<SparseProposal *>(t->src[2]->data),
             static_cast<int *>(t->data), int(t->ne[0] / 2));
@@ -339,7 +339,7 @@ Tensor *cuda_sample_mtp(ggml_context *c, Tensor *logits, Tensor *config, Tensor 
     Tensor *args[]{logits, sorted, config, probabilities, tiles};
     auto *out = ggml_custom_4d(c, GGML_TYPE_I32, 1, 1, 1, 1, args, tiles ? 5 : 4, gpu_only, 1, nullptr);
     out->op_params[6] = tile_width;
-    slave_cuda_attach(out, [](Tensor *t, cudaStream_t stream, void *) {
+    qwenedge_cuda_attach(out, [](Tensor *t, cudaStream_t stream, void *) {
         mtp_step<<<1, 1, 0, stream>>>(static_cast<const float *>(t->src[0]->data),
             static_cast<const int *>(t->src[1]->data), static_cast<const SampleInput *>(t->src[2]->data),
             static_cast<SparseProposal *>(t->src[3]->data),
@@ -347,4 +347,4 @@ Tensor *cuda_sample_mtp(ggml_context *c, Tensor *logits, Tensor *config, Tensor 
     }, nullptr);
     return out;
 }
-} // namespace slave::native
+} // namespace qwenedge::native

@@ -4,7 +4,7 @@
 #include <cstring>
 #include <stdexcept>
 #include <vector>
-namespace slave::native::dense_planes {
+namespace qwenedge::native::dense_planes {
 inline size_t padded(size_t n){return (n+63)/64*64;}
 inline size_t plane1(ggml_type t,size_t k,size_t n){return padded(n)*k/(t==GGML_TYPE_Q6_K?2:1);}
 inline size_t meta(ggml_type t,size_t k,size_t n){return t==GGML_TYPE_Q6_K?padded(n)*k*3/4:plane1(t,k,n);}

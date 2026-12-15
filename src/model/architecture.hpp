@@ -4,7 +4,7 @@
 #include <vector>
 #include <cstdint>
 
-namespace slave::native {
+namespace qwenedge::native {
 struct Weights;
 
 enum class BlockGraph { Hybrid, HyperConnection, FeatureDraft };
@@ -60,4 +60,4 @@ struct Shape {
     explicit Shape(const Weights &, bool head_only = false);
     int warmup_layers() const;
 };
-} // namespace slave::native
+} // namespace qwenedge::native

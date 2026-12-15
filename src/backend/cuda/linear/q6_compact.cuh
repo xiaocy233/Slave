@@ -7,7 +7,7 @@
 // Strata native_mmvq.cu's Q6_K integer decode and four-warp floating-point
 // reduction. The CUDA module consumes the original GGUF bytes and the
 // standard Q8_1 activations shared by dense and expert projections.
-namespace slave::raw_q6 {
+namespace qwenedge::raw_q6 {
 __device__ __forceinline__ unsigned u32_a2(const unsigned char *p, int word) {
     const auto *h = reinterpret_cast<const unsigned short *>(p) + 2 * word;
     return unsigned(h[0]) | (unsigned(h[1]) << 16);
@@ -253,7 +253,7 @@ template <int T>
 inline void standard_width(const block_q6_K *w, const block_q8_1 *x, float *y, int k, int rows,
                            const int *live, cudaStream_t stream) {
     if constexpr (T == 2 || T == 3)
-        if (slave::native::warp_q6_policy(T, k, rows)) {
+        if (qwenedge::native::warp_q6_policy(T, k, rows)) {
             warp_width<T>(w, x, y, k, rows, live, stream);
             return;
         }
@@ -378,4 +378,4 @@ __global__ void vocabulary_finish(const unsigned long long *partial, int count, 
     }
 }
 
-} // namespace slave::raw_q6
+} // namespace qwenedge::raw_q6

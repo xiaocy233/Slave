@@ -19,7 +19,7 @@
 #include <io.h>
 #endif
 
-namespace slave {
+namespace qwenedge {
 namespace {
 GenerationOptions cli_defaults() {
     GenerationOptions o;
@@ -158,7 +158,7 @@ int gguf_command(int argc, char **argv) {
         nullptr);
     if (std::string_view(argv[1]) == "inspect") {
         if (argc != 3)
-            throw std::invalid_argument("Usage: slave-cli inspect MODEL.gguf");
+            throw std::invalid_argument("Usage: qwenedge-cli inspect MODEL.gguf");
         inspect(argv[2]);
         return 0;
     }
@@ -178,7 +178,7 @@ int gguf_command(int argc, char **argv) {
         std::string_view key(argv[i]);
         if (key == "--help" || key == "-h") {
             std::cout
-                << "slave-cli generate --model MODEL.gguf (--prompt TEXT | --prompt-file FILE) [--chat]\n"
+                << "qwenedge-cli generate --model MODEL.gguf (--prompt TEXT | --prompt-file FILE) [--chat]\n"
                    "  --draft FILE.gguf      matching DFlash or trained MTP weights\n"
                    "                         default: embedded MTP when present, otherwise history "
                    "lookup\n"
@@ -389,7 +389,7 @@ int gguf_command(int argc, char **argv) {
         throw std::invalid_argument("--draft requires a positive --draft-tokens");
 
     Output output;
-    slave_callbacks cb{};
+    qwenedge_callbacks cb{};
     if (!json_stdout) {
         cb.user = &output;
         cb.token = [](void *user, int32_t, const char *bytes, size_t n) {
@@ -460,9 +460,9 @@ int autotune_command(int argc, char **argv, int first_arg) {
         std::string_view key(argv[i]);
         if (key == "--help" || key == "-h") {
             std::cout
-                << "Slave 硬件感知调优 (Hardware-Aware MoE Offload Autotuner, tau = 0)\n"
-                   "用法: slave-autotune --model MODEL.gguf [--output hardware-tune.json] [选项]\n"
-                   "  或: slave-cli autotune --model MODEL.gguf [--output hardware-tune.json] [选项]\n\n"
+                << "QwenEdge 硬件感知调优 (Hardware-Aware MoE Offload Autotuner, tau = 0)\n"
+                   "用法: qwenedge-autotune --model MODEL.gguf [--output hardware-tune.json] [选项]\n"
+                   "  或: qwenedge-cli autotune --model MODEL.gguf [--output hardware-tune.json] [选项]\n\n"
                    "核心选项:\n"
                    "  --model FILE.gguf      目标 GGUF 模型路径（分片模型传第 1 片）\n"
                    "  --draft FILE.gguf      可选外部草稿模型（省略则自动使用内置 MTP）\n"
@@ -579,4 +579,4 @@ int autotune_command(int argc, char **argv, int first_arg) {
     run_hardware_autotune(opts, &std::cout);
     return 0;
 }
-} // namespace slave
+} // namespace qwenedge

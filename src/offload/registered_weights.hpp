@@ -13,7 +13,7 @@
 #include <unistd.h>
 #endif
 
-namespace slave::native {
+namespace qwenedge::native {
 class RegisteredWeights {
     struct Region { uintptr_t first, end; char *device; };
     std::vector<Region> regions;
@@ -76,4 +76,4 @@ class RegisteredWeights {
         return total;
     }
 };
-} // namespace slave::native
+} // namespace qwenedge::native

@@ -4,7 +4,7 @@
 #include <array>
 #include <cstring>
 
-namespace slave::native {
+namespace qwenedge::native {
 namespace {
 struct DraftPlacement {
     int map[256], owner[256], copy_count, source[8], destination[8];
@@ -148,7 +148,7 @@ struct CachedDraft final : DraftExpertCache {
         if (slots == 256) return ids;
         auto *out = ggml_custom_4d(c, GGML_TYPE_I32, 8, 1, 1, 1, &ids, 1,
             [](Tensor *, int, int, void *) { GGML_ABORT("MTP expert cache requires CUDA"); }, 1, nullptr);
-        slave_cuda_attach(out, [](Tensor *t, cudaStream_t stream, void *opaque) {
+        qwenedge_cuda_attach(out, [](Tensor *t, cudaStream_t stream, void *opaque) {
             auto &cache = *static_cast<CachedDraft *>(opaque);
             place_draft_routes<<<1, 32, 0, stream>>>(cache.state, static_cast<const int *>(t->src[0]->data),
                                                      static_cast<int *>(t->data), cache.slots);
@@ -174,4 +174,4 @@ std::shared_ptr<DraftExpertCache> make_draft_expert_cache(Weights &w, ggml_backe
     cache->resize(slots);
     return cache;
 }
-} // namespace slave::native
+} // namespace qwenedge::native

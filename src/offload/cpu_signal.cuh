@@ -3,7 +3,7 @@
 #include <cuda_runtime.h>
 #include <cstdint>
 
-namespace slave::native {
+namespace qwenedge::native {
 struct CpuSignal {
     alignas(64) uint32_t published;
     int layer, rows, timed_out;
@@ -105,4 +105,4 @@ __global__ void wait_for_cpu(CpuSignal *signal, const int *needs_cpu) {
 #endif
     }
 }
-} // namespace slave::native
+} // namespace qwenedge::native

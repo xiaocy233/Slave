@@ -5,7 +5,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace slave {
+namespace qwenedge {
 
 enum class ReasoningEffort {
     Auto,
@@ -91,4 +91,4 @@ std::string format_parsed_output_json(const ParsedOutput &parsed, int32_t prompt
                                       int32_t generated_tokens, double prefill_ms, double decode_ms);
 
 } // namespace native
-} // namespace slave
+} // namespace qwenedge

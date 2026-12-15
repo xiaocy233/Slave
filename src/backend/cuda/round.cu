@@ -6,7 +6,7 @@
 #include "ggml-cuda/unary.cuh"
 #include <cub/block/block_radix_sort.cuh>
 
-namespace slave::native {
+namespace qwenedge::native {
 namespace {
 __global__ void unpack_iq4_rows(const block_iq4_nl *blocks, float *values, int pairs) {
     const int i = int(blockIdx.x * blockDim.x + threadIdx.x);
@@ -565,7 +565,7 @@ ggml_tensor *cuda_qsa_cache_q8(ggml_context *c, ggml_tensor *k, ggml_tensor *v, 
     auto *node = ggml_custom_4d(c, window ? GGML_TYPE_F16 : GGML_TYPE_I32, window ? 256 : 1,
                                 window ? k->ne[1] : 1, window ? window : 1, window ? 2 : 1,
                                 args, 6, require_cuda, 1, nullptr);
-    slave_cuda_attach(node, [](ggml_tensor *out, cudaStream_t stream, void *) {
+    qwenedge_cuda_attach(node, [](ggml_tensor *out, cudaStream_t stream, void *) {
         auto *keys = out->src[0], *values = out->src[1];
         auto *qk = static_cast<int8_t *>(out->src[3]->data);
         auto *qv = static_cast<int8_t *>(out->src[4]->data);
@@ -588,7 +588,7 @@ ggml_tensor *qsa_relu_sum(ggml_context *c, ggml_tensor *raw, int heads) {
     auto *node = ggml_custom_4d(c, GGML_TYPE_F32, raw->ne[0], raw->ne[1] / heads, 1, 1,
                                 &raw, 1, require_cuda, 1, nullptr);
     node->op_params[6] = heads;
-    slave_cuda_attach(node, [](ggml_tensor *out, cudaStream_t stream, void *) {
+    qwenedge_cuda_attach(node, [](ggml_tensor *out, cudaStream_t stream, void *) {
         const int groups = int(out->ne[0]), rows = int(out->ne[1]);
         const dim3 grid((groups + 127) / 128, rows < 65535 ? rows : 65535);
         sum_qsa_heads<<<grid, 128, 0, stream>>>(static_cast<const float *>(out->src[0]->data),
@@ -604,7 +604,7 @@ ggml_tensor *qsa_block_mask(ggml_context *c, ggml_tensor *scores, ggml_tensor *p
     auto *node = ggml_custom_4d(c, GGML_TYPE_F16, window,scores->ne[1],1,1,args,dep ? 3 : 2,require_cuda,1,nullptr);
     node->op_params[6] = pool;
     node->op_params[7] = top;
-    slave_cuda_attach(node,launch_qsa_mask,nullptr);
+    qwenedge_cuda_attach(node,launch_qsa_mask,nullptr);
     ggml_set_name(node,"qsa_block_mask");
     return node;
 }
@@ -624,7 +624,7 @@ ggml_tensor *hc_norm_q8(ggml_context *c, ggml_tensor *x, ggml_tensor *scale, flo
     packed->ne[0] = row_bytes;
     packed->nb[0] = 1;
     std::memcpy(node->op_params + 6, &eps, sizeof eps);
-    slave_cuda_attach(node, launch_hc_norm, nullptr);
+    qwenedge_cuda_attach(node, launch_hc_norm, nullptr);
     ggml_set_name(node, "hc_norm_q8");
     return node;
 }
@@ -645,7 +645,7 @@ ggml_tensor *hc_activate(ggml_context *c, ggml_tensor *x, int branches,
         (*packed)->ne[0] = bytes;
         (*packed)->nb[0] = 1;
     }
-    slave_cuda_attach(node, launch_hc_activate, nullptr);
+    qwenedge_cuda_attach(node, launch_hc_activate, nullptr);
     ggml_set_name(node, "hc_activations");
     return node;
 }
@@ -669,7 +669,7 @@ ggml_tensor *round_add_norm(ggml_context *c, ggml_tensor *residual, ggml_tensor 
     node->op_params[7] = q8 != nullptr;
     std::memcpy(node->op_params + 6, &eps, sizeof eps);
     ggml_set_name(node, "residual_norm");
-    slave_cuda_attach(node, launch_norm, nullptr);
+    qwenedge_cuda_attach(node, launch_norm, nullptr);
     sum = ggml_view_2d(c, node, width, rows, width * sizeof(float), 0);
     normalized = ggml_view_2d(c, node, width, rows, width * sizeof(float), plane);
     if (q8) {
@@ -685,7 +685,7 @@ ggml_tensor *attention_gate_q8(ggml_context *c, ggml_tensor *a, ggml_tensor *q, 
     ggml_tensor *inputs[]{a,q};
     auto *out=ggml_custom_4d(c,GGML_TYPE_I8,a->ne[0]/32*sizeof(block_q8_1),a->ne[1],1,1,inputs,2,require_cuda,1,nullptr);
     out->op_params[6]=head_dim;
-    slave_cuda_attach(out,[](ggml_tensor *t,cudaStream_t stream,void *) {
+    qwenedge_cuda_attach(out,[](ggml_tensor *t,cudaStream_t stream,void *) {
         const auto *a=t->src[0], *q=t->src[1];
         gate_attention_rows<<<dim3(a->ne[0]/128,a->ne[1]),128,0,stream>>>(
             static_cast<const float *>(a->data),static_cast<const float *>(q->data),
@@ -699,7 +699,7 @@ ggml_tensor *round_swiglu_q8(ggml_context *c, ggml_tensor *x) {
     auto *node = ggml_custom_4d(c, GGML_TYPE_I8, x->ne[0] / 64 * sizeof(block_q8_1), x->ne[1], 1, 1, inputs,
                                 1, require_cuda, 1, nullptr);
     node->op_params[6] = 1;
-    slave_cuda_attach(node, launch_quant, nullptr);
+    qwenedge_cuda_attach(node, launch_quant, nullptr);
     ggml_set_name(node, "swiglu_q8");
     return node;
 }
@@ -709,13 +709,13 @@ ggml_tensor *round_quantize(ggml_context *c, ggml_tensor *x) {
     ggml_tensor *inputs[]{x};
     auto *node = ggml_custom_4d(c, GGML_TYPE_I8, x->ne[0] / 32 * sizeof(block_q8_1), x->ne[1], 1, 1, inputs,
                                 1, require_cuda, 1, nullptr);
-    slave_cuda_attach(node, launch_quant, nullptr);
+    qwenedge_cuda_attach(node, launch_quant, nullptr);
     return node;
 }
 ggml_tensor *ple_mailbox_publish(ggml_context *c, ggml_tensor *ids, ggml_tensor *positions, PleMailbox *device_box) {
     ggml_tensor *inputs[]{ids, positions};
     auto *node = ggml_custom_4d(c, GGML_TYPE_I32, 1, 1, 1, 1, inputs, 2, require_cuda, 1, nullptr);
-    slave_cuda_attach(node, [](ggml_tensor *t, cudaStream_t stream, void *ctx) {
+    qwenedge_cuda_attach(node, [](ggml_tensor *t, cudaStream_t stream, void *ctx) {
         const int count = int(ggml_nelements(t->src[0]));
         publish_ple_mailbox<<<1, 32, 0, stream>>>(
             static_cast<const int *>(t->src[0]->data),
@@ -730,7 +730,7 @@ ggml_tensor *ple_mailbox_unpack_iq4(ggml_context *c, ggml_tensor *dep0, ggml_ten
     ggml_tensor *inputs[]{dep0, dep1};
     auto *out = ggml_custom_4d(c, GGML_TYPE_F32, width, total_rows, 1, 1, inputs, 2, require_cuda, 1, nullptr);
     std::memcpy(out->op_params + 6, &device_rows, sizeof(device_rows));
-    slave_cuda_attach(out, [](ggml_tensor *dst, cudaStream_t stream, void *ctx) {
+    qwenedge_cuda_attach(out, [](ggml_tensor *dst, cudaStream_t stream, void *ctx) {
         const void *rows = nullptr;
         std::memcpy(&rows, dst->op_params + 6, sizeof(rows));
         const int pairs = int(ggml_nelements(dst) / 2);
@@ -749,7 +749,7 @@ ggml_tensor *ple_state_convolution(ggml_context *c, ggml_tensor *normed, ggml_te
                                inputs, tree ? 7 : 6, require_cuda, 1, nullptr);
     out->op_params[6] = ngram;
     out->op_params[7] = slots;
-    slave_cuda_attach(out, [](ggml_tensor *dst, cudaStream_t stream, void *) {
+    qwenedge_cuda_attach(out, [](ggml_tensor *dst, cudaStream_t stream, void *) {
         const int channels = int(dst->ne[0] * dst->ne[1]), tokens = int(dst->ne[2]);
         auto *st = dst->src[1];
         ple_state_conv4<<<(channels + 127) / 128, 128, 0, stream>>>(
@@ -769,7 +769,7 @@ ggml_tensor *unpack_ple_rows(ggml_context *c, ggml_tensor *rows) {
     ggml_tensor *inputs[]{rows};
     auto *out = ggml_custom_4d(c, GGML_TYPE_F32, rows->ne[0], rows->ne[1], 1, 1, inputs, 1,
         [](ggml_tensor *, int, int, void *) { GGML_ABORT("Packed PLE rows require CUDA"); }, 1, nullptr);
-    slave_cuda_attach(out, [](ggml_tensor *dst, cudaStream_t stream, void *) {
+    qwenedge_cuda_attach(out, [](ggml_tensor *dst, cudaStream_t stream, void *) {
         const int pairs = int(ggml_nelements(dst) / 2);
         unpack_iq4_rows<<<(pairs + 127)/128,128,0,stream>>>(
             static_cast<const block_iq4_nl *>(dst->src[0]->data), static_cast<float *>(dst->data), pairs);
@@ -781,7 +781,7 @@ ggml_tensor *ple_convolution(ggml_context *c, ggml_tensor *history, ggml_tensor 
     ggml_tensor *inputs[]{history,taps,gated,residual};
     auto *out = ggml_custom_4d(c, GGML_TYPE_F32, residual->ne[0], residual->ne[1], residual->ne[2], 1,
                                inputs,4,require_cuda,1,nullptr);
-    slave_cuda_attach(out, [](ggml_tensor *dst, cudaStream_t stream, void *) {
+    qwenedge_cuda_attach(out, [](ggml_tensor *dst, cudaStream_t stream, void *) {
         const int channels = int(dst->ne[0]*dst->ne[1]), tokens = int(dst->ne[2]);
         const int stride = int(dst->src[0]->ne[0]);
         ple_conv_four<<<dim3((channels+127)/128,tokens),128,0,stream>>>(
@@ -801,7 +801,7 @@ ggml_tensor *round_q8_product(ggml_context *c, ggml_tensor *weight, ggml_tensor 
     ggml_tensor *inputs[]{weight, q8};
     auto *product =
         ggml_custom_4d(c, GGML_TYPE_F32, weight->ne[1], q8->ne[1], 1, 1, inputs, 2, require_cuda, 1, nullptr);
-    slave_attach_q8_product(product);
+    qwenedge_attach_q8_product(product);
     ggml_set_name(product, "mmvq_prequantized");
     return product;
 }
@@ -813,7 +813,7 @@ ggml_tensor *join_features(ggml_context *c, ggml_tensor **rows, int count) {
     auto *node = ggml_custom_4d(c, GGML_TYPE_F32, rows[0]->ne[0] * count, rows[0]->ne[1], 1, 1, rows, count,
                                 require_cuda, 1, nullptr);
     node->op_params[6] = count;
-    slave_cuda_attach(node, launch_features, nullptr);
+    qwenedge_cuda_attach(node, launch_features, nullptr);
     ggml_set_name(node, "dflash_features");
     return node;
 }
@@ -821,7 +821,7 @@ ggml_tensor *round_live(ggml_context *c, ggml_tensor *confidence, float threshol
     ggml_tensor *inputs[]{confidence};
     auto *node = ggml_custom_4d(c, GGML_TYPE_I32, 1, 1, 1, 1, inputs, 1, require_cuda, 1, nullptr);
     std::memcpy(node->op_params + 6, &threshold, sizeof(threshold));
-    slave_cuda_attach(node, launch_prefix, nullptr);
+    qwenedge_cuda_attach(node, launch_prefix, nullptr);
     ggml_set_name(node, "draft_live_rows");
     return node;
 }
@@ -846,7 +846,7 @@ ggml_tensor *round_mask(ggml_context *c, ggml_tensor *positions, int width, int 
     node->op_params[6] = sliding;
     node->op_params[7] = bidirectional;
     ggml_set_name(node, "round_mask");
-    slave_cuda_attach(node, launch, nullptr);
+    qwenedge_cuda_attach(node, launch, nullptr);
     return node;
 }
-} // namespace slave::native
+} // namespace qwenedge::native

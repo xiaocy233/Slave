@@ -1,10 +1,10 @@
 // Port of the original PokeMoE cpu_quant_blocks kernels. These consume the
 // GGUF weight bytes directly, sharing activation loads between the two projections.
-SLAVE_WIDE inline float half_to_float(uint16_t bits) {
+QWENEDGE_WIDE inline float half_to_float(uint16_t bits) {
     return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(bits)));
 }
 template<int Blocks = 2>
-SLAVE_WIDE inline float raw_iq4_down(const block_iq4_xs *x, const block_q8_K *y) {
+QWENEDGE_WIDE inline float raw_iq4_down(const block_iq4_xs *x, const block_q8_K *y) {
     const __m128i table = _mm_setr_epi8(-127,-104,-83,-65,-49,-35,-22,-10,1,13,25,38,53,69,89,113);
     const __m512i lut = _mm512_broadcast_i32x4(table);
     const __m512i zeros = _mm512_setzero_si512();
@@ -42,7 +42,7 @@ struct Iq2Vector {
     __m512i magnitude, scales;
     __mmask64 signs;
 };
-SLAVE_WIDE inline Iq2Vector expert_iq2_decode(const block_iq2_s *w, int j) {
+QWENEDGE_WIDE inline Iq2Vector expert_iq2_decode(const block_iq2_s *w, int j) {
     const __m256i shift = _mm256_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14);
     const __m512i scshift = _mm512_setr_epi32(0,0,0,0,4,4,4,4,8,8,8,8,12,12,12,12);
     uint16_t high, scale;
@@ -58,25 +58,25 @@ SLAVE_WIDE inline Iq2Vector expert_iq2_decode(const block_iq2_s *w, int j) {
     scales = _mm512_add_epi32(_mm512_slli_epi32(scales,1),_mm512_set1_epi32(1));
     return {mag, scales, __mmask64(signs)};
 }
-SLAVE_WIDE inline __m512i expert_iq2_dot(const Iq2Vector &w, __m512i q8) {
+QWENEDGE_WIDE inline __m512i expert_iq2_dot(const Iq2Vector &w, __m512i q8) {
     const __m512i zero = _mm512_setzero_si512();
     const __m512i sy = _mm512_mask_sub_epi8(q8, w.signs, zero, q8);
     return _mm512_mullo_epi32(_mm512_dpbusd_epi32(zero, w.magnitude, sy), w.scales);
 }
-SLAVE_WIDE inline __m512i expert_iq2_partial(const block_iq2_s *w, int j, __m512i q8) {
+QWENEDGE_WIDE inline __m512i expert_iq2_partial(const block_iq2_s *w, int j, __m512i q8) {
     return expert_iq2_dot(expert_iq2_decode(w, j), q8);
 }
-SLAVE_WIDE inline __m256 expert_iq2_accumulate(__m512i integer, __m256 prior, float scale) {
+QWENEDGE_WIDE inline __m256 expert_iq2_accumulate(__m512i integer, __m256 prior, float scale) {
     const __m256i lanes = _mm256_add_epi32(_mm512_castsi512_si256(integer),_mm512_extracti64x4_epi64(integer,1));
     return _mm256_fmadd_ps(_mm256_set1_ps(scale),_mm256_cvtepi32_ps(lanes),prior);
 }
-SLAVE_WIDE inline float expert_iq2_finish(__m256 acc, float scale = 0.125f) {
+QWENEDGE_WIDE inline float expert_iq2_finish(__m256 acc, float scale = 0.125f) {
     __m128 sum = _mm_add_ps(_mm256_extractf128_ps(acc,1),_mm256_castps256_ps128(acc));
     sum = _mm_add_ps(sum,_mm_movehl_ps(sum,sum));
     sum = _mm_add_ss(sum,_mm_movehdup_ps(sum));
     return scale * _mm_cvtss_f32(sum);
 }
-SLAVE_WIDE inline void expert_gate_up_pair(const block_iq2_s *wg, const block_iq2_s *wu, const block_q8_K *y, float *gate, float *up) {
+QWENEDGE_WIDE inline void expert_gate_up_pair(const block_iq2_s *wg, const block_iq2_s *wu, const block_q8_K *y, float *gate, float *up) {
     __m256 ag = _mm256_setzero_ps(), au = _mm256_setzero_ps();
     for (int b=0; b<8; ++b) {
         __m512i sg = _mm512_setzero_si512(), su = _mm512_setzero_si512();
@@ -92,7 +92,7 @@ SLAVE_WIDE inline void expert_gate_up_pair(const block_iq2_s *wg, const block_iq
     *up = expert_iq2_finish(au);
 }
 
-SLAVE_WIDE void raw_gate_up_rows(const void *gate, const void *up, const void *input,
+QWENEDGE_WIDE void raw_gate_up_rows(const void *gate, const void *up, const void *input,
                                  float *out, int begin, int end) {
     const auto *g = static_cast<const block_iq2_s *>(gate);
     const auto *u = static_cast<const block_iq2_s *>(up);
@@ -104,14 +104,14 @@ SLAVE_WIDE void raw_gate_up_rows(const void *gate, const void *up, const void *i
     }
 }
 
-SLAVE_WIDE void raw_down_rows(const void *down, const void *input, float *out, int begin, int end) {
+QWENEDGE_WIDE void raw_down_rows(const void *down, const void *input, float *out, int begin, int end) {
     const auto *w = static_cast<const block_iq4_xs *>(down);
     const auto *x = static_cast<const block_q8_K *>(input);
     for (int row = begin; row < end; ++row)
         out[row] = raw_iq4_down(w + 2 * row, x);
 }
 
-SLAVE_WIDE void raw_iq4_gate_one(const void *gate, const void *up, const void *input,
+QWENEDGE_WIDE void raw_iq4_gate_one(const void *gate, const void *up, const void *input,
                                 float *out, int begin, int end) {
     const auto *g = static_cast<const block_iq4_xs *>(gate);
     const auto *u = static_cast<const block_iq4_xs *>(up);
@@ -123,7 +123,7 @@ SLAVE_WIDE void raw_iq4_gate_one(const void *gate, const void *up, const void *i
 }
 
 // Decode each weight group once for both tokens that reached this expert.
-SLAVE_WIDE void raw_gate_two_rows(const void *gate, const void *up, const void *const *inputs,
+QWENEDGE_WIDE void raw_gate_two_rows(const void *gate, const void *up, const void *const *inputs,
                                   float *const *out, int begin, int end) {
     const auto *g = static_cast<const block_iq2_s *>(gate);
     const auto *u = static_cast<const block_iq2_s *>(up);

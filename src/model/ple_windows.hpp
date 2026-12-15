@@ -19,7 +19,7 @@
 #include <thread>
 #include <vector>
 
-namespace slave::native {
+namespace qwenedge::native {
 // Read only the pages containing requested PLE rows. The bounded cache owns
 // row bytes, not mapped pages; OS file-cache eviction cannot invalidate it.
 class WindowsPleReader {

@@ -5,7 +5,7 @@
 #include <cmath>
 #include <stdexcept>
 
-namespace slave::native {
+namespace qwenedge::native {
 namespace {
 
 constexpr uint32_t kParameters = 1 + DFlashAcceptance::kPositions;

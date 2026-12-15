@@ -13,7 +13,7 @@ The GDN recurrence adapts src/ops/linear_attention/gated_delta_net/recurrence/rt
 and recurrence/rtx5090/plan.cpp (the stripe-width cost model). Per-key-head preparation follows
 recurrence/rtx5090/chunk_prepare.cuh. Licensed under the Apache License, Version 2.0.
 
-Slave modifications: strided FP32 inputs, graph-owned scratch, native state layout,
+QwenEdge modifications: strided FP32 inputs, graph-owned scratch, native state layout,
 separate input/output state, and snapshot-aware convolution history.
 
                                  Apache License

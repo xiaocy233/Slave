@@ -1,6 +1,6 @@
 # 自动性能策略
 
-Slave 通过 CLI 接收用户配置，按设备能力、矩阵形状、内存容量和负载选择实现。
+QwenEdge 通过 CLI 接收用户配置，按设备能力、矩阵形状、内存容量和负载选择实现。
 
 ## 草稿长度与截断
 
@@ -9,7 +9,7 @@ Slave 通过 CLI 接收用户配置，按设备能力、矩阵形状、内存容
 Qwen4 DFlash2 在 CUDA 上默认使用线性验证。`--dflash-strategy tree --draft-tokens N` 让树模式计算 N 个草稿位置并选择至多 N 个候选，所有选中的节点都参与验证。根节点额外占一行。详见 [DFlash2 的树验证与草稿格式](dflash2-qwen4.md)。
 
 ```text
-slave-cli generate --model TARGET.gguf --draft DFLASH.gguf --chat --prompt-file input.txt --tokens 256 --draft-tokens 7 --draft-min-p 0.57 --ubatch 2048
+qwenedge-cli generate --model TARGET.gguf --draft DFLASH.gguf --chat --prompt-file input.txt --tokens 256 --draft-tokens 7 --draft-min-p 0.57 --ubatch 2048
 ```
 
 ## 选择规则

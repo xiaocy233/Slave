@@ -1,7 +1,7 @@
 #include "offload/autotune.hpp"
 #include "graph/execution_limits.hpp"
 #include "ggml.h"
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
 #include <cuda_runtime.h>
 #endif
 #include <algorithm>
@@ -19,7 +19,7 @@
 #include <stdexcept>
 #include <thread>
 
-namespace slave::native {
+namespace qwenedge::native {
 
 double ShapeCostModel::get_demand_us() const {
     if (demand_copy_us.count > 0) return demand_copy_us.value;
@@ -231,7 +231,7 @@ HardwareOffloadPlan plan_hardware_offload(
     auto *dev = ggml_backend_get_device(devices.fast());
     ggml_backend_dev_memory(dev, &free_b, &total_b);
     plan.gpu_name = ggml_backend_dev_description(dev);
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
     cudaDeviceProp prop{};
     if (cudaGetDeviceProperties(&prop, 0) == cudaSuccess) {
         plan.gpu_name = prop.name;
@@ -1332,7 +1332,7 @@ EwmaStat read_stat(const JsonVal *v) {
 void save_tune_profile_json(const std::string &path, const SavedTuneProfile &p) {
     std::ostringstream os;
     os << "{\n";
-    os << "  \"tool\": \"slave-autotune (硬件感知调优)\",\n";
+    os << "  \"tool\": \"qwenedge-autotune (硬件感知调优)\",\n";
     os << "  \"version\": 1,\n";
     os << "  \"draft_truncation_enabled\": false,\n";
     os << "  \"selected_policy\": {\n";
@@ -1526,4 +1526,4 @@ bool load_tune_profile_json(const std::string &path, SavedTuneProfile &out, std:
     }
 }
 
-} // namespace slave::native
+} // namespace qwenedge::native

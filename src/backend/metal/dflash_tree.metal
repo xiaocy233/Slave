@@ -1,8 +1,8 @@
 inline bool stop_token(constant uint *stop_tokens, uint token) {
   bool stop = false;
-  for (uint place = 0; place < SLAVE_DFLASH_STOP_TOKENS; ++place)
+  for (uint place = 0; place < QWENEDGE_DFLASH_STOP_TOKENS; ++place)
     stop |= token == stop_tokens[place];
-  return stop && token != SLAVE_DFLASH_NO_TOKEN;
+  return stop && token != QWENEDGE_DFLASH_NO_TOKEN;
 }
 
 inline bool top_beats(float value, uint token, float other, uint other_token) {
@@ -49,7 +49,7 @@ kernel void draft_select_top16_sharded(
     uint thread_index [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]],
     uint simd_group [[simdgroup_index_in_threadgroup]]) {
-  constexpr uint K = SLAVE_DFLASH_CANDIDATES;
+  constexpr uint K = QWENEDGE_DFLASH_CANDIDATES;
   constexpr uint VectorTokens = 4, ChunkVectors = 16;
   const uint vocabulary = params.columns;
   const uint shards = params.shards;
@@ -159,8 +159,8 @@ inline void top16_merge_shards(device const uint *partial_ids,
                                device const float *partial_values,
                                uint row, uint shards, uint lane,
                                thread float &value, thread uint &token) {
-  constexpr uint K = SLAVE_DFLASH_CANDIDATES;
-  constexpr uint MostEntries = SLAVE_DFLASH_MAX_SHARDS * K / 32;
+  constexpr uint K = QWENEDGE_DFLASH_CANDIDATES;
+  constexpr uint MostEntries = QWENEDGE_DFLASH_MAX_SHARDS * K / 32;
   static_assert(K % MostEntries == 0, "a lane's entries are of one shard");
   const uint entries = shards * K / 32;
   const uint origin = row * shards * K + lane * entries;
@@ -198,10 +198,10 @@ kernel void draft_select_edges(
     uint threads [[threads_per_threadgroup]],
     uint lane [[thread_index_in_simdgroup]],
     uint simd_group [[simdgroup_index_in_threadgroup]]) {
-  constexpr uint Positions = SLAVE_DFLASH_PROPOSAL_TOKENS;
-  constexpr uint MostShards = SLAVE_DFLASH_MAX_SHARDS;
-  constexpr uint Candidates = SLAVE_DFLASH_CANDIDATES;
-  constexpr uint Rank = SLAVE_DFLASH_SELECTOR_RANK;
+  constexpr uint Positions = QWENEDGE_DFLASH_PROPOSAL_TOKENS;
+  constexpr uint MostShards = QWENEDGE_DFLASH_MAX_SHARDS;
+  constexpr uint Candidates = QWENEDGE_DFLASH_CANDIDATES;
+  constexpr uint Rank = QWENEDGE_DFLASH_SELECTOR_RANK;
   const uint position = row;
   threadgroup uint successors[Candidates];
   threadgroup uint predecessors[Candidates];
@@ -263,8 +263,8 @@ kernel void draft_select_edges(
   }
 }
 
-constant constexpr uint kTreeChildren = SLAVE_DFLASH_TREE_CHILDREN;
-constant constexpr uint kTreeRows = SLAVE_DFLASH_TARGET_VERIFY_ROWS;
+constant constexpr uint kTreeChildren = QWENEDGE_DFLASH_TREE_CHILDREN;
+constant constexpr uint kTreeRows = QWENEDGE_DFLASH_TARGET_VERIFY_ROWS;
 static_assert(kTreeRows <= 32, "a lane's rows fit its ancestors' masks");
 constant constexpr uint kTreeChain = 1u << 31;
 constant constexpr uint kTreeEntries = kTreeRows * (kTreeChildren + 1);
@@ -272,10 +272,10 @@ constant constexpr uchar kNoCandidate = 0xff;
 constant constexpr uint kNoChainToken = 0xffffffffu;
 
 struct TreeLattice {
-  uint ids[SLAVE_DFLASH_PROPOSAL_TOKENS][SLAVE_DFLASH_CANDIDATES];
-  float probability[SLAVE_DFLASH_PROPOSAL_TOKENS][SLAVE_DFLASH_CANDIDATES]
-                   [SLAVE_DFLASH_CANDIDATES];
-  uchar likeliest[SLAVE_DFLASH_PROPOSAL_TOKENS][SLAVE_DFLASH_CANDIDATES]
+  uint ids[QWENEDGE_DFLASH_PROPOSAL_TOKENS][QWENEDGE_DFLASH_CANDIDATES];
+  float probability[QWENEDGE_DFLASH_PROPOSAL_TOKENS][QWENEDGE_DFLASH_CANDIDATES]
+                   [QWENEDGE_DFLASH_CANDIDATES];
+  uchar likeliest[QWENEDGE_DFLASH_PROPOSAL_TOKENS][QWENEDGE_DFLASH_CANDIDATES]
                  [kTreeChildren];
 };
 
@@ -297,14 +297,14 @@ struct TreeRows {
   float cap[kTreeRows];
   uchar draw[kTreeRows][kTreeChildren];
   float left[kTreeRows][kTreeChildren];
-  float next[kTreeRows][SLAVE_DFLASH_CANDIDATES];
+  float next[kTreeRows][QWENEDGE_DFLASH_CANDIDATES];
   uint made;
 };
 
 inline void tree_row_clear(threadgroup TreeRows &rows, uint row, uint simd_lane) {
   if (simd_lane < kTreeChildren)
     rows.draw[row][simd_lane] = kNoCandidate;
-  if (simd_lane < SLAVE_DFLASH_CANDIDATES)
+  if (simd_lane < QWENEDGE_DFLASH_CANDIDATES)
     rows.next[row][simd_lane] = 0.0f;
 }
 
@@ -341,11 +341,11 @@ inline float tree_draft_estimate(constant DFlashTreeParams &params,
 
 inline uint tree_agreement(threadgroup TreeLattice &lattice, uint token,
                            uint depth) {
-  if (depth >= SLAVE_DFLASH_PROPOSAL_TOKENS)
+  if (depth >= QWENEDGE_DFLASH_PROPOSAL_TOKENS)
     return 3;
   if (token == lattice.ids[depth][0])
     return 0;
-  for (uint i = 1; i < SLAVE_DFLASH_CANDIDATES; ++i)
+  for (uint i = 1; i < QWENEDGE_DFLASH_CANDIDATES; ++i)
     if (token == lattice.ids[depth][i])
       return 1;
   return 2;
@@ -354,7 +354,7 @@ inline uint tree_agreement(threadgroup TreeLattice &lattice, uint token,
 inline float tree_chain_rate(threadgroup TreeLattice &lattice,
                              device const uint *chain,
                              device const float *rates, uint depth) {
-  return rates[depth * SLAVE_DFLASH_TREE_AGREEMENTS +
+  return rates[depth * QWENEDGE_DFLASH_TREE_AGREEMENTS +
                tree_agreement(lattice, chain[depth], depth)];
 }
 
@@ -364,7 +364,7 @@ inline void tree_expand(threadgroup TreeLattice &lattice,
                         uint children, uint row, uint position,
                         uint predecessor, float score, uint chain_token,
                         float chain_rate, uint simd_lane) {
-  constexpr uint Candidates = SLAVE_DFLASH_CANDIDATES;
+  constexpr uint Candidates = QWENEDGE_DFLASH_CANDIDATES;
   static_assert(Candidates <= 32, "a candidate a lane");
   threadgroup const float *q = lattice.probability[position][predecessor];
   const bool candidate = simd_lane < Candidates;
@@ -413,9 +413,9 @@ kernel void draft_select_tree(
     uint thread_index [[thread_index_in_threadgroup]],
     uint simd_lane [[thread_index_in_simdgroup]],
     uint simd_group [[simdgroup_index_in_threadgroup]]) {
-  constexpr uint Positions = SLAVE_DFLASH_PROPOSAL_TOKENS;
-  constexpr uint MostShards = SLAVE_DFLASH_MAX_SHARDS;
-  constexpr uint Candidates = SLAVE_DFLASH_CANDIDATES;
+  constexpr uint Positions = QWENEDGE_DFLASH_PROPOSAL_TOKENS;
+  constexpr uint MostShards = QWENEDGE_DFLASH_MAX_SHARDS;
+  constexpr uint Candidates = QWENEDGE_DFLASH_CANDIDATES;
   threadgroup TreeLattice lattice;
   threadgroup TreeEntries entries;
   threadgroup TreeRows rows;
@@ -461,7 +461,7 @@ kernel void draft_select_tree(
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  constexpr uint Rows = SLAVE_DFLASH_TARGET_VERIFY_ROWS;
+  constexpr uint Rows = QWENEDGE_DFLASH_TARGET_VERIFY_ROWS;
   static_assert(Rows <= 32, "a made row a lane");
   if (simd_group == 0) {
     device const uint *chain = chain_tokens;
@@ -474,7 +474,7 @@ kernel void draft_select_tree(
       rows.made = 1;
       rows.token[0] = params.anchor;
       rows.ancestors[0] = 1;
-      rows.parent[0] = SLAVE_DFLASH_TREE_ROOT;
+      rows.parent[0] = QWENEDGE_DFLASH_TREE_ROOT;
       rows.depth[0] = 0;
       rows.on_chain[0] = true;
       rows.q[0] = 1.0f;

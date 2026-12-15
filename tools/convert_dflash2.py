@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""Convert a local BF16 DFlash2 release to Slave GGUF without copying the target head."""
+"""Convert a local BF16 DFlash2 release to QwenEdge GGUF without copying the target head."""
 import argparse
 import hashlib
 import json
@@ -125,7 +125,7 @@ def main():
             for part in ('attention', 'mlp'):
                 add(src + part + '_conv.base_kernel', dst + part + '_conv.base_kernel')
                 add(src + part + '_conv.kernel_projection.weight', dst + part + '_conv.weight', True)
-            # Adjacent Q/K/V and gate/up enable Slave's fused projection aliases.
+            # Adjacent Q/K/V and gate/up enable QwenEdge's fused projection aliases.
             for key in ('q', 'k', 'v'):
                 add(src + f'self_attn.{key}_proj.weight', dst + f'attn_{key}.weight', True)
             for key in ('q', 'k'):

@@ -7,7 +7,7 @@
 #include <sys/file.h>
 #include <unistd.h>
 
-namespace slave::native::expert_planes {
+namespace qwenedge::native::expert_planes {
 namespace {
 struct File {
     int fd;
@@ -123,4 +123,4 @@ void prepare_cache(const std::string &source) {
     cleanup.path.clear();
     std::fprintf(stderr, "Expert planes ready: %s\n", destination.c_str());
 }
-} // namespace slave::native::expert_planes
+} // namespace qwenedge::native::expert_planes

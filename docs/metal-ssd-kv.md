@@ -16,9 +16,9 @@ QSA 快速路径要求头宽 256、GQA 8、索引维度 128、预算 2048、压�
 以下命令将主模型的常驻 KV 热缓存限制在 502 MiB，另外为 DFlash2 的环形 KV 预留 10 MiB。
 
 ```sh
-./build-kv/slave-cli generate \
+./build-kv/qwenedge-cli generate \
   --model /path/to/target-00001-of-00002.gguf \
-  --draft /path/to/slave-dflash2-bf16-v1.gguf \
+  --draft /path/to/qwenedge-dflash2-bf16-v1.gguf \
   --draft-tokens 4 --dflash-strategy tree --greedy 1 \
   --prompt-file /path/to/prompt.txt --chat --reasoning-effort high \
   --ctx 209920 --ubatch 4096 --tokens 1024 \

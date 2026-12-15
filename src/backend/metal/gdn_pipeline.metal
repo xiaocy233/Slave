@@ -1,4 +1,4 @@
-// Two-stage Metal implementation of Slave's CUDA GDN prefill equations.
+// Two-stage Metal implementation of QwenEdge's CUDA GDN prefill equations.
 // CUDA attribution: Basalt 7240c5f1 (Jesus Gulfo, MIT), Infernix and ninfer
 // (Apache-2.0). See cmake/LICENSE.basalt.txt and LICENSE.gdn-dependencies.txt.
 // Inputs have already passed convolution and normalization. Parallel packet preparation is followed by the recurrent state update.

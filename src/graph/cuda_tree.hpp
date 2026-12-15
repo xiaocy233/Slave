@@ -9,17 +9,17 @@
 #include <span>
 #include <stdexcept>
 
-namespace slave::native {
+namespace qwenedge::native {
 inline size_t cuda_lattice_words(unsigned positions) {
-    constexpr size_t top = SLAVE_DFLASH_CANDIDATES;
-    if (positions < 1 || positions > SLAVE_DFLASH_PROPOSAL_TOKENS)
+    constexpr size_t top = QWENEDGE_DFLASH_CANDIDATES;
+    if (positions < 1 || positions > QWENEDGE_DFLASH_PROPOSAL_TOKENS)
         throw std::invalid_argument("Invalid CUDA DFlash2 proposal count");
     return (positions + 1 + (positions - 1) * top) * top;
 }
 
 inline DFlashTreeResult cuda_select_tree(std::span<const int> data, const DFlashTreeRequest &request) {
-    constexpr unsigned top = SLAVE_DFLASH_CANDIDATES;
-    constexpr unsigned capacity = SLAVE_DFLASH_QUERY_ROWS;
+    constexpr unsigned top = QWENEDGE_DFLASH_CANDIDATES;
+    constexpr unsigned capacity = QWENEDGE_DFLASH_QUERY_ROWS;
     const auto &p = request.tree;
     const unsigned positions = p.depth;
     if (p.chain > positions || data.size() != cuda_lattice_words(positions))
@@ -32,17 +32,17 @@ inline DFlashTreeResult cuda_select_tree(std::span<const int> data, const DFlash
         float score, q, cap;
         int index;
     };
-    std::array<Edge, capacity * (SLAVE_DFLASH_TREE_CHILDREN + 1)> queue;
+    std::array<Edge, capacity * (QWENEDGE_DFLASH_TREE_CHILDREN + 1)> queue;
     unsigned pending = 0;
     const auto push = [&](Edge e) {
         if (pending >= queue.size()) throw std::runtime_error("Invalid DFlash tree frontier");
-        if (e.score >= 0 && e.token != SLAVE_DFLASH_NO_TOKEN &&
+        if (e.score >= 0 && e.token != QWENEDGE_DFLASH_NO_TOKEN &&
             std::find(std::begin(p.stop_tokens), std::end(p.stop_tokens), e.token) == std::end(p.stop_tokens))
             queue[pending++] = e;
     };
     auto rate = [&](unsigned depth) {
         auto agreement = lookupAgreement(request.chain[depth], depth, result.candidates);
-        return request.chain_rates[depth * SLAVE_DFLASH_TREE_AGREEMENTS + unsigned(agreement)];
+        return request.chain_rates[depth * QWENEDGE_DFLASH_TREE_AGREEMENTS + unsigned(agreement)];
     };
     bool on_chain[capacity]{true};
     auto expand = [&](unsigned row, int previous, float score) {
@@ -62,7 +62,7 @@ inline DFlashTreeResult cuda_select_tree(std::span<const int> data, const DFlash
         float mass = 0;
         for (unsigned k = 0; k < top; ++k) mass += prob[k] = std::exp(edges[k] - max_score);
         float left = 1.f - reserved, bound = score;
-        for (unsigned c = 0; c < std::min(SLAVE_DFLASH_TREE_CHILDREN, p.children); ++c) {
+        for (unsigned c = 0; c < std::min(QWENEDGE_DFLASH_TREE_CHILDREN, p.children); ++c) {
             const int k = int(std::max_element(prob.begin(), prob.end()) - prob.begin());
             if (!(prob[k] > 0)) break;
             const float q = prob[k] / mass;
@@ -79,7 +79,7 @@ inline DFlashTreeResult cuda_select_tree(std::span<const int> data, const DFlash
             push({row, token, bound, q, cap, k});
         }
     };
-    result.tree_rows[0] = {1, SLAVE_DFLASH_TREE_ROOT, 0};
+    result.tree_rows[0] = {1, QWENEDGE_DFLASH_TREE_ROOT, 0};
     result.tree_tokens[0] = p.anchor;
     result.scores[0] = result.scores[1] = result.caps[0] = 1.f;
     result.size = 1;

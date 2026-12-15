@@ -39,7 +39,7 @@ SOFTWARE.
 #include <cfenv>
 #endif
 
-namespace slave::native {
+namespace qwenedge::native {
 inline void quantize_q8_k_exact(const float *input, void *output, int64_t count) {
     const auto reference = ggml_get_type_traits_cpu(GGML_TYPE_Q8_K)->from_float;
 #if defined(__AVX2__) || defined(_M_AVX2)
@@ -174,4 +174,4 @@ inline void quantize_q8_k_exact(const float *input, void *output, int64_t count)
     reference(input, output, count);
 #endif
 }
-} // namespace slave::native
+} // namespace qwenedge::native

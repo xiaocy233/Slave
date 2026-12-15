@@ -4,7 +4,7 @@
 #include <cfloat>
 #include <climits>
 
-namespace slave::native {
+namespace qwenedge::native {
 namespace {
 constexpr int threads = 256;
 struct Winner {
@@ -150,12 +150,12 @@ ggml_tensor *draft_top(ggml_context *c, ggml_tensor *x, bool scored, ggml_tensor
     ggml_tensor *args[]{x};
     auto *p = ggml_custom_4d(c, GGML_TYPE_F32, 3 * parts, x->ne[1], 1, 1, args, 1, invalid, 1, nullptr);
     ggml_set_name(p, "draft_top_partials");
-    slave_cuda_attach(p, launch_max, nullptr);
+    qwenedge_cuda_attach(p, launch_max, nullptr);
     ggml_tensor *args2[]{x, p};
     auto *result =
         ggml_custom_4d(c, GGML_TYPE_I32, x->ne[1], scored ? 2 : 1, 1, 1, args2, 2, invalid, 1, nullptr);
     ggml_set_name(result, "draft_top_result");
-    slave_cuda_attach(result, launch_result, nullptr);
+    qwenedge_cuda_attach(result, launch_result, nullptr);
     ids = ggml_view_1d(c, result, x->ne[1], 0);
     if (scored) {
         confidence = ggml_view_1d(c, result, x->ne[1], x->ne[1] * sizeof(float));
@@ -163,4 +163,4 @@ ggml_tensor *draft_top(ggml_context *c, ggml_tensor *x, bool scored, ggml_tensor
     }
     return result;
 }
-} // namespace slave::native
+} // namespace qwenedge::native

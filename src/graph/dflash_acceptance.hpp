@@ -8,11 +8,11 @@
 #include <span>
 #include <vector>
 
-namespace slave::native {
+namespace qwenedge::native {
 
 class DFlashAcceptance final {
 public:
-  static constexpr uint32_t kPositions = SLAVE_DFLASH_PROPOSAL_TOKENS;
+  static constexpr uint32_t kPositions = QWENEDGE_DFLASH_PROPOSAL_TOKENS;
   static constexpr uint32_t kRefitCycles = 64;
   static constexpr uint32_t kLabels = 4096;
   static constexpr double kSlopePrecision = 50.0;

@@ -1,6 +1,6 @@
 #include "graph.hpp"
 #include "dflash_ops.hpp"
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
 #include "backend/cuda/linear/dense.hpp"
 #include "backend/cuda/round.hpp"
 #include "backend/cuda/tree.hpp"
@@ -10,14 +10,14 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
-#ifdef SLAVE_HAS_METAL
+#ifdef QWENEDGE_HAS_METAL
 #include "backend/metal/operators.hpp"
 #endif
 
-namespace slave::native {
+namespace qwenedge::native {
 void Plan::commit_tree() {
-#if defined(SLAVE_HAS_METAL) || defined(SLAVE_HAS_CUDA)
-#ifdef SLAVE_HAS_METAL
+#if defined(QWENEDGE_HAS_METAL) || defined(QWENEDGE_HAS_CUDA)
+#ifdef QWENEDGE_HAS_METAL
     tree_commit_control = input(GGML_TYPE_I32, 4 + n);
 #endif
     const bool batched = mem.fast_buffer && !mem.host_buffer;
@@ -36,7 +36,7 @@ void Plan::commit_tree() {
             }
             return;
         }
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
         throw std::runtime_error("CUDA tree commit requires a common device state buffer");
 #else
         auto *node = metal_tree_commit(c, storage, tree_commit_control, kind, columns, start, slots);
@@ -59,7 +59,7 @@ void Plan::commit_tree() {
         auto *storage=ggml_new_tensor_1d(c,GGML_TYPE_I8,state_bytes);
         storage->buffer=mem.fast_buffer.get();storage->data=state_base;
         tree_commit_table=input(GGML_TYPE_I32,8,int(tree_commit_descriptors.size()/8));
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
         // Keep the immutable descriptor input live across graph replays.
         ggml_set_output(tree_commit_table);
         auto *node=cuda_tree_commit(c,storage,tree_commit_control,tree_commit_table);
@@ -70,7 +70,7 @@ void Plan::commit_tree() {
         ggml_backend_sched_set_tensor_backend(sched,node,devices.fast());
         expand(node);
     }
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
     if (mem.tree_tile_peaks) {
         auto *path = ggml_view_1d(c, tree_commit_control, n, 4 * sizeof(int));
         auto *peaks = cuda_tree_path_peaks(c, mem.tree_tile_peaks, path);
@@ -84,7 +84,7 @@ void Plan::commit_tree() {
         if (l.tree_index_keys) {
             auto *path = ggml_view_1d(c, tree_commit_control, n, 4 * sizeof(int));
             auto *raw = ggml_get_rows(c, l.tree_index_keys, path);
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
             auto *update = qsa_cuda_update_index_keys(c, raw, l.index_keys, l.pooled_index_keys,
 #else
             auto *update = metal_qsa_update_index_keys(c, raw, l.index_keys, l.pooled_index_keys,
@@ -106,7 +106,7 @@ void Runner::commit_tree(int pos, std::span<const int> path, Runner *draft) {
             memory.tree_result.rows[path[i]].parent != path[i-1])
             throw std::invalid_argument("Acceptance path is not a connected tree path");
     run(Pass::CommitTree, pos, 0, path, nullptr, draft);
-#if defined(SLAVE_HAS_METAL) || defined(SLAVE_HAS_CUDA)
+#if defined(QWENEDGE_HAS_METAL) || defined(QWENEDGE_HAS_CUDA)
     memory.update_rows = int(path.size());
 #endif
     for (size_t i = 0; i < path.size() && !memory.token_history.empty(); ++i)
@@ -127,7 +127,7 @@ void Plan::dflash2() {
         auto *base = weight(i, "attention_conv.base_kernel");
         auto *input = dflash_conv(c, normed, dynamic, base, x, false);
         bool vector_gather = false;
-#ifdef SLAVE_HAS_METAL
+#ifdef QWENEDGE_HAS_METAL
         vector_gather = devices.gpu && n == 5 && !tree_proposal && source && source->metal_batch &&
                      s.window == 2048 && s.head_dim == 128 &&
                      s.heads == 16 && s.kv_heads == 2;
@@ -145,7 +145,7 @@ void Plan::dflash2() {
         auto *k = rope(norm(heads("attn_k.weight", s.kv_heads), weight(i, "attn_k_norm.weight")));
         auto *v = project(i, "attn_v.weight", input, !strided);
         Tensor *attn = nullptr;
-#ifdef SLAVE_HAS_METAL
+#ifdef QWENEDGE_HAS_METAL
         if (devices.gpu && s.draft_causal && s.window == 2048) {
             attn = metal_dflash_attention(c, q, k, v, mem.layers[i].k, mem.layers[i].v, positions);
             if (attn) ggml_backend_sched_set_tensor_backend(sched, attn->view_src, devices.fast());
@@ -182,7 +182,7 @@ void Plan::dflash2() {
     Tensor *logits = nullptr;
     Tensor *candidate_ids = nullptr;
     int candidate_count = model.number("dflash2.vocab_size");
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
     if (auto *tiles = source ? source->proposal_tiles : nullptr) {
         // Use the target's latest MTP vocabulary tiles, refreshed after prefill
         // and verification. Expand on device on every replay, never on the host.
@@ -206,9 +206,9 @@ void Plan::dflash2() {
         logits = mm(head, x);
     }
     auto *hidden = mm(model.get("selector.weight"), x);
-#ifndef SLAVE_HAS_CUDA
+#ifndef QWENEDGE_HAS_CUDA
     if (tree_proposal) {
-        GGML_ASSERT(n >= 2 && n <= int(SLAVE_DFLASH_QUERY_ROWS));
+        GGML_ASSERT(n >= 2 && n <= int(QWENEDGE_DFLASH_QUERY_ROWS));
         tree_config = input(GGML_TYPE_I32, sizeof(DFlashTreeRequest) / 4);
         auto *selected = dflash_tree(c, logits, hidden, model.get("selector.predecessor"),
                                      model.get("selector.successor"), tree_config);
@@ -223,14 +223,14 @@ void Plan::dflash2() {
     auto *selected = dflash_select(c, partial, hidden, model.get("selector.predecessor"), model.get("selector.successor"),
         ids, model.number("dflash2.vocab_size"), model.real("dflash2.logit_softcap", 0), picks, confidence,
         model.mapped_dflash_codebooks.get());
-#ifdef SLAVE_HAS_METAL
+#ifdef QWENEDGE_HAS_METAL
     // The GPU selector reserves seven independent position lists.
     const bool parallel_select = source && source->metal_batch && n >= 2 && n <= 8;
     partial->op_params[12] = selected->op_params[12] = int(parallel_select);
 #endif
-#ifdef SLAVE_HAS_CUDA
+#ifdef QWENEDGE_HAS_CUDA
     if (tree_proposal) {
-        GGML_ASSERT(n >= 2 && n <= int(SLAVE_DFLASH_QUERY_ROWS));
+        GGML_ASSERT(n >= 2 && n <= int(QWENEDGE_DFLASH_QUERY_ROWS));
         // The device scratch ends with the top IDs and transition scores.
         selected->op_params[14] = 1;
         const size_t words = cuda_lattice_words(n - 1);
@@ -240,7 +240,7 @@ void Plan::dflash2() {
     } else if (mem.sampler && mem.sampler->rejection) {
         // Preserve the conditional edge logits. A sampled walk replaces
         // selector_walk and writes the exact per-step proposal law on device.
-        static_assert(proposal_support == SLAVE_DFLASH_CANDIDATES);
+        static_assert(proposal_support == QWENEDGE_DFLASH_CANDIDATES);
         selected->op_params[14] = 1;
         auto *sampled = cuda_sample_dflash(c, selected, sampling_input(), mem.sampler->probabilities, n - 1);
         ggml_backend_sched_set_tensor_backend(sched, sampled, devices.fast());
@@ -254,4 +254,4 @@ void Plan::dflash2() {
     ggml_set_output(picks);
     expand(picks);
 }
-} // namespace slave::native
+} // namespace qwenedge::native

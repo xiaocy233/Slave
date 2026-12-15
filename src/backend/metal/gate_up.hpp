@@ -3,7 +3,7 @@
 #include "ggml-metal-device.h"
 #include "ggml.h"
 #include <cstdio>
-static void slave_gate_up(ggml_metal_library_t lib, ggml_metal_encoder_t enc, const ggml_tensor *t,
+static void qwenedge_gate_up(ggml_metal_library_t lib, ggml_metal_encoder_t enc, const ggml_tensor *t,
                           const ggml_metal_buffer_id *buffers) {
     char name[64];
     constexpr int lanes = 8;

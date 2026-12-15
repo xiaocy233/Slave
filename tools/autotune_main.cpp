@@ -15,14 +15,14 @@ static int run_autotune_main(int argc, char **argv) {
     try {
         if (argc < 2) {
             const char *help_argv[] = {argv[0], "--help", nullptr};
-            return slave::autotune_command(2, const_cast<char **>(help_argv), 1);
+            return qwenedge::autotune_command(2, const_cast<char **>(help_argv), 1);
         }
         const std::string_view first(argv[1]);
         if (first == "version" && argc == 2) {
-            std::cout << "slave-autotune 0.1.0 (硬件感知调优)\n";
+            std::cout << "qwenedge-autotune 0.1.0 (硬件感知调优)\n";
             return 0;
         }
-        return slave::autotune_command(argc, argv, 1);
+        return qwenedge::autotune_command(argc, argv, 1);
     } catch (const std::exception &e) {
         std::cerr << "硬件感知调优失败: " << e.what() << '\n';
         return 1;

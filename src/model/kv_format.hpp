@@ -1,7 +1,7 @@
 #pragma once
 #include <cstddef>
 
-namespace slave {
+namespace qwenedge {
 enum class QsaKvFormat { F16, Q8 };
 
 // Q8 uses one FP32 scale for each token/head, separately for K and V.

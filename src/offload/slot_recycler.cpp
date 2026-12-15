@@ -4,7 +4,7 @@
 #include <bit>
 #include <stdexcept>
 
-namespace slave::native {
+namespace qwenedge::native {
 namespace {
 
 constexpr uint32_t kNone = UINT32_MAX;
