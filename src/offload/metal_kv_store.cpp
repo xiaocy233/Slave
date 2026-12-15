@@ -25,7 +25,7 @@ struct QsaSsdStore::Metal {
     std::exception_ptr error;
     std::thread worker;
     int pos = 0, rows = 0, width = 0;
-    uint8_t *banks[2]{};
+    const Tensor *banks[2]{};
     std::vector<int32_t> indices;
     std::vector<uint32_t> pages, misses;
     std::vector<uint32_t> masks;
@@ -105,7 +105,8 @@ struct QsaSsdStore::Metal {
 
     void read_layer(unsigned i) {
         Layer &l = *order[i];
-        uint8_t *dst = banks[i % 2];
+        const auto *bank = banks[i % 2];
+        auto *dst = static_cast<uint8_t *>(bank->data);
         // Full pages are contiguous and in the same interleaved K,V layout
         // as the two Metal tensor views. Leave current rows for SET_ROWS.
         const size_t full = size_t(pos) / 4;
@@ -138,12 +139,19 @@ struct QsaSsdStore::Metal {
             else
                 l.file.transfer(false, off, dst + off, l.stride);
         }
+        // Sparse attention loads a whole quartet. Even a masked value can
+        // propagate NaN through 0 * V when the graph reuses a scratch bank.
+        const size_t end = size_t(pos) + rows;
+        if (end % 4) {
+            const size_t limit = std::min<size_t>(bank->ne[1], round_up(end, 4));
+            std::memset(dst + end * l.cell_bytes, 0, (limit - end) * l.cell_bytes);
+        }
         sm_kv_ready(sync.get(), i);
     }
 
     void store_layer(unsigned i) {
         Layer &l = *order[i];
-        auto *data = banks[i % 2];
+        auto *data = static_cast<uint8_t *>(banks[i % 2]->data);
         const uint32_t first = pos / 4, end = (pos + rows) / 4;
         l.tail_id = -1;
         l.tail_dirty = false;
@@ -405,8 +413,8 @@ void QsaSsdStore::start_metal(int pos, int rows, Tensor *a, Tensor *b, int width
     m.grouped = grouped;
     m.rows = rows;
     m.width = width;
-    m.banks[0] = a ? static_cast<uint8_t *>(a->data) : nullptr;
-    m.banks[1] = b ? static_cast<uint8_t *>(b->data) : nullptr;
+    m.banks[0] = a;
+    m.banks[1] = b;
     m.error = nullptr;
     if (!a && !width) {
         // Before the first eviction the CLOCK slots form an identity map.
