@@ -179,7 +179,10 @@ Plan &Runner::acquire_plan(Pass p, int pos, int rows, Runner *draft) {
     if (p == Pass::Prefill && memory.metal_batch.active()) {
         // Preserve the resident kernel's reduction order without allocating
         // the final prompt window on every earlier chunk.
-        layout.dense_first = pos == 0 && shape.index_budget == 2048 && memory.metal_batch.chunk_rows >= 2048;
+        const auto &batch = memory.metal_batch;
+        layout.dense_first = batch.fp16_kernels && pos == 0 && shape.index_budget == 2048 && batch.chunk_rows >= 2048;
+        if (batch.grouped_q8() && rows > batch.chunk_rows && pos + batch.chunk_rows <= shape.index_budget)
+            layout.dense_start = pos;
         layout.long_prompt = prefill_window_hint > 16384;
         // The two banks have to grow to the last bucket anyway. Give the
         // repeated groups a stable arena without widening the selection
@@ -189,7 +192,7 @@ Plan &Runner::acquire_plan(Pass p, int pos, int rows, Runner *draft) {
             layout.bank_rows = kv_window(memory.capacity, std::min(memory.capacity, prefill_window_hint));
         // A full last group may have exactly the same shape as an earlier
         // group but must retain all expert routes for Decode seeding.
-        if (pos && layout.long_prompt && split && shape.layers > 0 &&
+        if (batch.fp16_kernels && pos && layout.long_prompt && split && shape.layers > 0 &&
             model.architecture.graph == BlockGraph::HyperConnection &&
             rows == memory.metal_batch.group_rows)
             layout.final_layer_kv_only_prefix = split->can_skip_prefix_routes(shape.layers - 1);

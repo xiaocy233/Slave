@@ -199,7 +199,7 @@ int gguf_command(int argc, char **argv) {
                    "  --memory-report        log Metal allocations at startup and during generation\n"
                    "  --kv-q8 0|1           QSA KV format: 0 FP16 (default), 1 INT8 with FP32 scales (CUDA/Metal)\n"
                    "  --tokens N --ctx N     generation limit and context capacity (defaults: 32, 512)\n"
-                   "  --ubatch N             prompt rows per physical batch (1..2048, Metal FP16 QSA also 4096)\n"
+                   "  --ubatch N             prompt rows per physical batch (1..2048, grouped Metal QSA also 4096)\n"
                    "  --thinking             enable reasoning in the chat template\n"
                    "  --reasoning-effort L   set chat reasoning effort: off, low, medium, high, xhigh\n"
                    "  --tools JSON           inline JSON tool schema array or function object\n"
@@ -379,7 +379,7 @@ int gguf_command(int argc, char **argv) {
     }
     o.sampling.greedy = o.sampling.temperature == 0 || greedy.value_or(!sampling_requested);
     if (o.prefill_rows > 2048 && o.prefill_rows != 4096)
-        throw std::invalid_argument("--ubatch above 2048 requires 4096 with Metal FP16 QSA");
+        throw std::invalid_argument("--ubatch above 2048 requires 4096 with Metal QSA");
     o.require_metal_batch = o.prefill_rows == 4096;
     if (o.available_memory && o.resident >= 0)
         throw std::invalid_argument("--available-memory-gib and --gpu-experts cannot be used together");

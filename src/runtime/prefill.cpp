@@ -75,9 +75,11 @@ int Session::State::prefill(int prompt, int limit, const RoundModes &modes) {
     }
 #endif
     int group_rows = 0;
+    bool grouped_q8 = false;
 #ifdef QWENEDGE_HAS_METAL
     const auto &batch = target->memory.metal_batch;
     group_rows = batch.group_rows;
+    grouped_q8 = batch.grouped_q8();
     // Fetch less PLE data before the first GPU submission. A full-width
     // group is more efficient afterwards, but an extra group would have
     // to stage all the cold experts again. Shorten the prefix only when
@@ -89,12 +91,15 @@ int Session::State::prefill(int prompt, int limit, const RoundModes &modes) {
 #else
     constexpr bool short_prefix = false;
 #endif
-    const PrefillSchedule schedule{prompt,
-                                   o.prefill_rows,
-                                   group_rows,
-                                   std::max(kDualPrefillThreshold, draft ? draft->shape.window - 1 : 0),
-                                   bool(kv_ssd) || group_rows != 0,
-                                   short_prefix};
+    const int suffix = draft ? draft->shape.window - 1 : 0;
+    const PrefillSchedule schedule{
+        .prompt = prompt,
+        .chunk_rows = o.prefill_rows,
+        .group_rows = group_rows,
+        .minimum_tail = grouped_q8 ? kDualPrefillThreshold : std::max(kDualPrefillThreshold, suffix),
+        .dense_prefix = bool(kv_ssd) || (group_rows != 0 && !grouped_q8),
+        .short_prefix = short_prefix,
+        .draft_suffix = grouped_q8 ? suffix : 0};
     if (position < prompt) {
         const int first_len = schedule.at(position).rows;
         target->prefetch_inputs(position, std::span<const int>(history).subspan(position, first_len));
@@ -134,7 +139,7 @@ int Session::State::prefill(int prompt, int limit, const RoundModes &modes) {
         // first-token result has returned, its activation arena can be reused.
         if (discard_stage) target->release_prefill_plans();
         if (draft) {
-            const int last_len = group.last_chunk();
+            const int last_len = grouped_q8 ? chunk_len : group.last_chunk();
             seed_draft(prompt, next_pos - last_len, chunk.last(last_len), discard_stage);
         }
         report_memory("prefill");

@@ -110,7 +110,10 @@ class Plan {
     Tensor *mtp_tokens(const DraftContext &draft, int steps);
     void mtp_verify(const DraftContext &draft);
     void qwen4();
-    Tensor *qwen4_layer(int i, Tensor *x, Tensor *ple_emb, Tensor *ple_pending, Tensor *&next_norm, bool capture);
+    struct FeatureSpan {
+        int rows, offset = 0;
+    };
+    Tensor *qwen4_layer(int i, Tensor *x, Tensor *ple_emb, Tensor *ple_pending, Tensor *&next_norm, FeatureSpan capture);
     Tensor *qsa(int, Tensor *);
     Tensor *qsa_head_scores(Tensor *raw, int groups, int heads, int rows);
     Tensor *qsa_select(int, Tensor *, Tensor *);

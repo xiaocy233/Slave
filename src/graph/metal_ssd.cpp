@@ -109,6 +109,8 @@ Tensor *Plan::grouped_prefill(Tensor *x, Tensor *ple_emb) {
     const bool hc = model.architecture.graph == BlockGraph::HyperConnection;
     Tensor *next_norm = nullptr;
     const int total = n, step = prefill_shape.dense_first ? s.index_budget : mem.metal_batch.chunk_rows;
+    const int group_window = window;
+    const bool q8 = mem.metal_batch.grouped_q8();
     chunk_count = (total + step - 1) / step;
     auto *all_pos = positions;
     auto *first_snapshot = snapshot_index();
@@ -118,7 +120,7 @@ Tensor *Plan::grouped_prefill(Tensor *x, Tensor *ple_emb) {
     auto *zero = ggml_view_1d(c, continuation, 1, 0);
     std::vector<Tensor *> states(chunk_count);
     PrefillExperts experts;
-    const bool batch_experts = hc && split && step == PrefillExperts::step &&
+    const bool batch_experts = !q8 && hc && split && step == PrefillExperts::step &&
                                chunk_count == PrefillExperts::blocks && total >= 3 * step + 2048;
     for (int i = 0; i < s.layers; ++i) {
         bool batch = batch_experts && split->stable_group_slots(i);
@@ -164,7 +166,16 @@ Tensor *Plan::grouped_prefill(Tensor *x, Tensor *ple_emb) {
                 }
                 continue;
             }
-            state = qwen4_layer(i, state, emb_chunk, nullptr, next_norm, chunk_index + 1 == chunk_count);
+            // Match the original Q8 attention window of each physical chunk.
+            // A group may cross the dense-to-sparse boundary.
+            if (prefill_shape.dense_start >= 0) {
+                const int end = prefill_shape.dense_start + first + n;
+                window = end <= s.index_budget ? kv_window(mem.capacity, std::max(end, target.minimum_graph_window))
+                                               : group_window;
+            }
+            const FeatureSpan capture = q8 ? FeatureSpan{total, first}
+                                           : FeatureSpan{chunk_index + 1 == chunk_count ? n : 0};
+            state = qwen4_layer(i, state, emb_chunk, nullptr, next_norm, capture);
             if (batch) {
                 if (auto *done = experts.collect(chunk_index, state, n)) {
                     // Consume the event before the next use of this layer's
@@ -193,6 +204,7 @@ Tensor *Plan::grouped_prefill(Tensor *x, Tensor *ple_emb) {
         layer_planes.clear();
     }
     positions = all_pos;
+    window = group_window;
     snapshot = first_snapshot;
     n = total;
     return states.back();

@@ -305,7 +305,7 @@ void Plan::qwen4() {
     else
 #endif
         for (int i = 0; i < s.layers; ++i)
-            x = qwen4_layer(i, x, ple_emb, ple_pending, next_norm, true);
+            x = qwen4_layer(i, x, ple_emb, ple_pending, next_norm, {n});
     if (auto *f = mem.final_hidden)
         expand(ggml_cpy(c, x, ggml_view_2d(c, f, s.hidden * s.hc, n, f->nb[1], 0)));
     // Feature taps and MTP history above still see the complete prompt.
@@ -322,16 +322,28 @@ void Plan::qwen4() {
     expand(picks);
 }
 
-Tensor *Plan::qwen4_layer(int i, Tensor *x, Tensor *ple_emb, Tensor *ple_pending, Tensor *&next_norm, bool capture) {
+Tensor *Plan::qwen4_layer(int i, Tensor *x, Tensor *ple_emb, Tensor *ple_pending, Tensor *&next_norm, FeatureSpan capture) {
     if (i == s.ple_layer)
         x = ple(i, x, ple_emb ? ple_emb : ple_embedding(x, ple_pending));
     Tensor *inj = nullptr;
     auto *a = mix(x, i, "hc_attn", &inj, next_norm);
     // Qwen4 DFlash2 was trained on the next layer's normalized HC attention mix.
-    if (capture && i > 0 && mem.layers[i - 1].feature) {
+    if (capture.rows && i > 0 && mem.layers[i - 1].feature) {
         auto *f = mem.layers[i - 1].feature;
-        if (!captured_features.empty()) captured_features[i - 1] = a;
-        else if (n > f->ne[1]) {
+        if (!captured_features.empty()) {
+            captured_features[i - 1] = a;
+        } else if (capture.rows > n) {
+            // Keep the group's suffix in the existing tap buffer. Each
+            // physical chunk contributes only its intersection with it.
+            const int first = feature_row_start(capture.rows, int(f->ne[1]));
+            const int begin = std::max(first, capture.offset);
+            const int count = capture.offset + n - begin;
+            if (count > 0) {
+                auto *src = ggml_view_2d(c, a, s.hidden, count, a->nb[1], size_t(begin - capture.offset) * a->nb[1]);
+                auto *dst = ggml_view_2d(c, f, s.hidden, count, f->nb[1], size_t(begin - first) * f->nb[1]);
+                expand(ggml_cpy(c, src, dst));
+            }
+        } else if (n > f->ne[1]) {
             GGML_ASSERT(pass == Pass::Prefill);
             const int first = feature_row_start(n, int(f->ne[1]));
             auto *tail = ggml_view_2d(c, a, s.hidden, n - first, a->nb[1], size_t(first) * a->nb[1]);

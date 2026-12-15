@@ -125,7 +125,7 @@ void Session::State::configure_target() {
     if ((wide_ssd || o.require_metal_batch) &&
         (o.prefill_rows != 4096 || model.architecture.graph != BlockGraph::HyperConnection || !devices.gpu ||
          o.cpu_kv || cb.place || cb.host_kv))
-        throw std::invalid_argument("--ubatch above 2048 requires 4096 with Metal FP16 QSA");
+        throw std::invalid_argument("--ubatch above 2048 requires 4096 with Metal QSA");
 #ifndef QWENEDGE_HAS_METAL
     if (wide_ssd || o.require_metal_batch) throw std::invalid_argument("--ubatch above 2048 requires Metal QSA");
 #endif
@@ -335,8 +335,10 @@ void Session::State::allocate_sampler(const Weights *draft_weights) {
 #ifdef QWENEDGE_HAS_METAL
 void Session::State::configure_metal_batch(bool measure_growth, bool auto_slots, std::span<const int> taps) {
     const bool wide_ssd = o.prefill_rows > 2048 && bool(kv_ssd);
+    const bool resident_q8 = o.kv_format == QsaKvFormat::Q8 && mixed && o.resident < target->shape.experts;
     const bool resident_qsa =
-        !kv_ssd && model.architecture.graph == BlockGraph::HyperConnection && o.kv_format == QsaKvFormat::F16 &&
+        !kv_ssd && model.architecture.graph == BlockGraph::HyperConnection &&
+        (o.kv_format == QsaKvFormat::F16 || resident_q8) &&
         o.context > target->shape.index_budget && o.prefill_rows <= 4096 &&
         std::none_of(target_host_kv.begin(), target_host_kv.end(), [](auto host) { return host; });
     if ((resident_qsa || (kv_ssd && !measure_growth)) && devices.gpu && !target->memory.host_buffer && !mtp &&
@@ -355,8 +357,10 @@ void Session::State::configure_metal_batch(bool measure_growth, bool auto_slots,
         if (supported) {
             const int step = std::min(o.context, o.prefill_rows);
             int chunks = 1;
-            if (step >= kDualPrefillThreshold && step <= 4096 && (!draft || step >= draft->shape.window - 1) &&
-                (kv_ssd || step >= s.index_budget)) {
+            // The FP16 graph captures the last block only. Resident Q8 can
+            // collect draft features and handle dense attention across blocks.
+            const bool fits_last_block = (!draft || step >= draft->shape.window - 1) && (kv_ssd || step >= s.index_budget);
+            if (step >= kDualPrefillThreshold && step <= 4096 && (resident_q8 || fits_last_block)) {
                 size_t allowance = expert_budget.limit ? expert_budget.limit : o.available_memory.value_or(0);
                 if (!allowance) {
                     size_t physical = 0;
@@ -377,7 +381,10 @@ void Session::State::configure_metal_batch(bool measure_growth, bool auto_slots,
                                                                                     : 1);
                 if (step > 2048 && allowance < 14'000'000'000ull) chunks = std::min(chunks, 2);
             }
-            target->memory.metal_batch = {.chunk_rows = step, .group_rows = step * chunks, .fp16_kernels = true};
+            if (!resident_q8 || chunks > 1)
+                target->memory.metal_batch = {.chunk_rows = step,
+                                              .group_rows = step * chunks,
+                                              .fp16_kernels = !resident_q8};
             if (kv_ssd) kv_ssd->enable_metal(devices, width + 1);
             // Shared hot buffers are already charged to Metal. Reserve
             // writeback, host staging and the grouped graph's CPU metadata.
@@ -399,7 +406,8 @@ void Session::State::configure_metal_batch(bool measure_growth, bool auto_slots,
     if (tree_dflash && kv_ssd && !kv_ssd->metal())
         throw std::invalid_argument("DFlash tree requires the Metal QSA SSD graph");
     if ((wide_ssd || o.require_metal_batch) && !target->memory.metal_batch.active())
-        throw std::invalid_argument("Wide prefill requires the Metal FP16 QSA graph with DFlash2 or no draft");
+        throw std::invalid_argument("Wide prefill requires Metal QSA with DFlash2 or no draft. "
+                                    "Resident Q8 also requires expert offload and room for two chunks.");
 }
 #endif
 
