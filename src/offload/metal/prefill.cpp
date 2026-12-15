@@ -220,14 +220,14 @@ void MetalExperts::begin_prefill(int total_new_rows) {
 }
 
 void MetalExperts::begin_prefill_chunk(int chunk_rows, bool seed_decode_cache) {
-    const bool after_seed = seed_decode_chunk && group_chunks > 1;
+    // A single staged chunk can swap experts in place too. A direct
+    // tail reads the GPU slot table before end_prefill() publishes it.
+    const bool publish_seed = seed_decode_chunk && (group_chunks > 1 || direct_rows(chunk_rows));
     last_stage_ord = -1;
     group_chunks = 1;
     seed_decode_chunk = seed_decode_cache;
     wait_stage_idle();
-    if (after_seed) {
-        // A final tail shorter than the staging threshold can use the
-        // direct GPU lookup before end_prefill() publishes it.
+    if (publish_seed) {
         for (auto &l : layers) if (l->dynamic_cache) l->sync_gpu_lookup();
     }
     {
