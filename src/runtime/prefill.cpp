@@ -1,0 +1,165 @@
+#include "session_state.hpp"
+#include "prefill_schedule.hpp"
+#include <climits>
+
+namespace qwenedge {
+using namespace native;
+
+void Session::State::seed_draft(int prompt, int pos, std::span<const int> chunk, bool discard_stage) {
+    if (drafter && drafter->architecture.dflash2()) {
+        const int off = std::clamp(prompt - (draft->shape.window - 1) - pos, 0, int(chunk.size()));
+        if (off < int(chunk.size())) {
+            const auto *feature = target->memory.layers.at(draft->shape.taps.at(0)).feature;
+            if (!feature) throw std::runtime_error("DFlash2 prompt features missing");
+            const int first = feature_row_start(int(chunk.size()), int(feature->ne[1]));
+            if (off < first) throw std::runtime_error("DFlash2 prompt features outside captured window");
+            draft->run(Pass::Inject, pos + off, 0, chunk.subspan(off), nullptr, nullptr, off - first);
+        }
+    } else if (mtp && int(chunk.size()) > kMtpSeedSliceRows) {
+        for (int off = 0; off < int(chunk.size());) {
+            const int rem = int(chunk.size()) - off;
+            int slen = std::min(kMtpSeedSliceRows, rem);
+            if (rem > slen && rem - slen <= 8) slen = rem / 2;
+            draft->run(Pass::MtpSeed, pos + off, 0, chunk.subspan(off, slen), nullptr, nullptr, off);
+            off += slen;
+        }
+    } else {
+        draft->run(mtp ? Pass::MtpSeed : Pass::Inject, pos, 0, chunk);
+    }
+    report_memory("prefill-seed");
+    if (discard_stage) {
+        ggml_backend_synchronize(devices.fast());
+        draft->release_prefill_plans();
+    }
+}
+
+int Session::State::prefill(int prompt, int limit, const RoundModes &modes) {
+    target->set_prefill_window_hint(prompt);
+    if (draft) draft->set_prefill_window_hint(prompt);
+    inject_committed();
+    if (split) {
+        split->live_rows(INT_MAX);
+        split->place(cb, 0);
+    }
+    int next = -1;
+    const int serial_prefill = serial_prefill_rows(bool(split), modes.q4_graph, true);
+    const int total_new_rows = prompt - position;
+#if defined(QWENEDGE_HAS_CUDA) || defined(QWENEDGE_HAS_METAL)
+    struct DualPrefillGuard {
+        Experts *ex = nullptr;
+        ggml_backend_t dev = nullptr;
+        ~DualPrefillGuard() { finish(); }
+        void finish() {
+            if (!ex) return;
+            auto *e = ex;
+            ex = nullptr;
+            if (dev) ggml_backend_synchronize(dev);
+            e->end_prefill();
+        }
+    } dual_guard;
+    if (split && devices.gpu && total_new_rows >= kDualPrefillThreshold) {
+        ggml_backend_synchronize(devices.fast());
+#ifdef QWENEDGE_HAS_METAL
+        release_plans();
+        split->shrink_for_prefill();
+#else
+        target->release_prefill_plans();
+        if (draft) draft->release_prefill_plans();
+        if (split->shrink_for_prefill()) {
+            release_plans();
+        }
+#endif
+        split->begin_prefill(total_new_rows);
+        dual_guard.ex = split.get();
+        dual_guard.dev = devices.fast();
+    }
+#endif
+    int group_rows = 0;
+#ifdef QWENEDGE_HAS_METAL
+    const auto &batch = target->memory.metal_batch;
+    group_rows = batch.group_rows;
+    // Fetch less PLE data before the first GPU submission. A full-width
+    // group is more efficient afterwards, but an extra group would have
+    // to stage all the cold experts again. Shorten the prefix only when
+    // the remaining rows still fit in the same number of later groups.
+    const bool short_prefix = position == 0 && batch && target->shape.ple_layer >= 0 &&
+                              target->shape.index_budget == 2048 && o.prefill_rows == 4096 &&
+                              batch.group_rows == 4 * o.prefill_rows && prompt > batch.group_rows &&
+                              prompt % batch.group_rows != 0 && prompt % batch.group_rows <= o.prefill_rows;
+#else
+    constexpr bool short_prefix = false;
+#endif
+    const PrefillSchedule schedule{prompt,
+                                   o.prefill_rows,
+                                   group_rows,
+                                   std::max(kDualPrefillThreshold, draft ? draft->shape.window - 1 : 0),
+                                   bool(kv_ssd) || group_rows != 0,
+                                   short_prefix};
+    if (position < prompt) {
+        const int first_len = schedule.at(position).rows;
+        target->prefetch_inputs(position, std::span<const int>(history).subspan(position, first_len));
+    }
+    while (position < prompt) {
+        const auto group = schedule.at(position);
+        const auto [chunk_len, step] = group;
+        auto chunk = std::span<const int>(history).subspan(position, chunk_len);
+#if defined(QWENEDGE_HAS_CUDA) || defined(QWENEDGE_HAS_METAL)
+        if (dual_guard.ex) {
+            const int rem_after = prompt - (position + chunk_len);
+            const bool seed_decode_cache = chunk_len >= kDualPrefillThreshold && rem_after < kDualPrefillThreshold;
+            if (chunk_len > step)
+                dual_guard.ex->begin_prefill_group(step, group.chunks(), seed_decode_cache);
+            else
+                dual_guard.ex->begin_prefill_chunk(chunk_len, seed_decode_cache);
+        }
+#endif
+        const int next_pos = position + chunk_len;
+        if (next_pos < prompt) {
+            const int next_len = schedule.at(next_pos).rows;
+            target->queue_ple_prefetch(next_pos, std::span<const int>(history).subspan(next_pos, next_len));
+        }
+        const bool last_chunk = position + int(chunk.size()) == prompt;
+        const bool discard_stage = serial_prefill && int(chunk.size()) >= serial_prefill;
+        if (position > 0 && int(chunk.size()) < o.prefill_rows) {
+            target->recycle_prefill_plans();
+        }
+#ifdef QWENEDGE_HAS_CUDA
+        if (sampling_buffer)
+            sampler.prepare_target(device_sampler.input, std::span<const int>(history).first(next_pos), {}, 0);
+#endif
+        next = target->run(Pass::Prefill, position, rollback, chunk).at(0);
+        if (last_chunk && o.sampling.needs_logits()) next = sample_row(0, next);
+        report_memory("prefill-target");
+        // The target conditioning states live in Memory. Once the target's
+        // first-token result has returned, its activation arena can be reused.
+        if (discard_stage) target->release_prefill_plans();
+        if (draft) {
+            const int last_len = group.last_chunk();
+            seed_draft(prompt, next_pos - last_len, chunk.last(last_len), discard_stage);
+        }
+        report_memory("prefill");
+        position += int(chunk.size());
+        rollback = 0;
+    }
+    target->set_prefill_window_hint(0);
+    if (draft) draft->set_prefill_window_hint(0);
+    if (devices.gpu) {
+        target->release_prefill_plans();
+        if (draft) draft->release_prefill_plans();
+    }
+#if defined(QWENEDGE_HAS_CUDA) || defined(QWENEDGE_HAS_METAL)
+    dual_guard.finish();
+#endif
+#ifdef QWENEDGE_HAS_CUDA
+    if (devices.gpu && draft && drafter && drafter->architecture.dflash2() && limit > 1 && !kv_ssd) {
+        trim_expert_workspace();
+        const int end = std::min(o.context, prompt + limit);
+        target->set_decode_window_hint(end);
+        draft->set_decode_window_hint(end);
+        // Plans are built and cached by Runner::run only when their shape is used.
+    }
+#endif
+    return next;
+}
+
+} // namespace qwenedge

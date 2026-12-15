@@ -33,7 +33,13 @@ endif()
 
 add_library(qwenedge_inference STATIC
     src/runtime/api.cpp
+    src/runtime/session_setup.cpp
+    src/runtime/workspace.cpp
     src/runtime/generate.cpp
+    src/runtime/prefill.cpp
+    src/runtime/decode.cpp
+    src/runtime/tree_decode.cpp
+    src/runtime/tune.cpp
     src/model/model.cpp
     src/model/architecture.cpp
     src/offload/autotune.cpp

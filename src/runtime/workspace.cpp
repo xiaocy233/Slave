@@ -1,0 +1,290 @@
+#include "session_state.hpp"
+#ifdef QWENEDGE_HAS_CUDA
+#include "backend/cuda/moe/gpu_moe.hpp"
+#endif
+#include "graph/execution_limits.hpp"
+#include <algorithm>
+#include <climits>
+
+namespace qwenedge {
+using namespace native;
+
+int Session::State::serial_prefill_rows(bool split_active, bool q4_graph, bool query_free) const {
+#ifdef QWENEDGE_HAS_METAL
+    if (!split_active || (expert_budget.limit > 0 && expert_budget.limit < (size_t{7} << 30))) return 512;
+#elif defined(QWENEDGE_HAS_CUDA)
+    if (split_active && q4_graph && draft) {
+        if (grow_q4_context || (compact_q4 && drafter && drafter->architecture.dflash2())) return 512;
+        if (kv_ssd && query_free) {
+            size_t available = 0, total = 0;
+            ggml_backend_dev_memory(ggml_backend_get_device(devices.fast()), &available, &total);
+            if (available < (768ull << 20)) return 512;
+        }
+    }
+#endif
+    return 0;
+}
+
+#ifdef QWENEDGE_HAS_CUDA
+bool Session::State::releases_mtp_cache(int new_rows) const {
+    return new_rows >= kDualPrefillThreshold && (grow_q4_context || kv_ssd) && mtp && model.mtp_cache;
+}
+#endif
+
+ExpertWorkspace Session::State::measure_expert_graphs(Experts *ex,
+                                                      std::map<std::pair<Pass, int>, size_t> &draft_sizes) {
+    const int rows = std::min(o.prefill_rows, o.context);
+    auto draft_bytes = [&](Pass p, int n) {
+        const auto key = std::pair{p, n};
+        if (auto it = draft_sizes.find(key); it != draft_sizes.end()) return it->second;
+        return draft_sizes.emplace(key, draft->measure_graph(p, n)).first->second;
+    };
+    ExpertWorkspace bytes;
+    bytes.weights = model.allocated_device_bytes() + (drafter ? drafter->allocated_device_bytes() : 0);
+    const auto modes = round_modes(ex);
+    auto prefill_graph = [&](int n) {
+        const size_t target_bytes = target->measure_graph(Pass::Prefill, n, ex);
+        if (!draft) return target_bytes;
+        const auto seed = mtp ? Pass::MtpSeed : Pass::Inject;
+        const auto seed_bytes = draft_bytes(seed, mtp ? std::min(n, kMtpSeedSliceRows) : n);
+        const int serial = serial_prefill_rows(ex != nullptr, modes.q4_graph, false);
+        if (serial && n >= serial) {
+            // A short final chunk can retain both arenas even when full chunks release each in turn.
+            auto tail = target->measure_graph(Pass::Prefill, serial - 1, ex) + draft_bytes(seed, serial - 1);
+            return std::max({target_bytes, seed_bytes, tail});
+        }
+        return add_bytes(target_bytes, seed_bytes);
+    };
+    bytes.prefill = prefill_graph(rows);
+#ifdef QWENEDGE_HAS_METAL
+    const auto &batch = target->memory.metal_batch;
+    if (batch.group_rows > rows) {
+        size_t grouped = target->measure_graph(Pass::Prefill, batch.group_rows, ex);
+        if (draft && !serial_prefill_rows(ex != nullptr, modes.q4_graph, false))
+            grouped = add_bytes(grouped, draft_bytes(Pass::Inject, rows));
+        bytes.prefill = std::max(bytes.prefill, grouped);
+    }
+#endif
+    // Runner caches one plan per pass and physical row count within a KV window.
+    const int verify_rows = std::min(width + 1, o.context);
+    size_t cached_seed = 0;
+    for (int n = 1; n <= verify_rows; ++n) {
+        if (tree_dflash) {
+            // Short tails use smaller trees. Only the final anchor can
+            // reach normal verification without a proposal.
+            bytes.decode += target->measure_graph(Pass::VerifyTree, n, ex);
+            bytes.decode += target->measure_graph(Pass::CommitTree, n, nullptr, tree_commit_draft());
+            // A single final anchor can still be injected on the next turn.
+            if (!tree_commit_draft() || n == 1) cached_seed += draft_bytes(Pass::Inject, n);
+            if (n == 1) bytes.decode += target->measure_graph(Pass::Verify, 1, ex);
+            continue;
+        }
+        if (modes.split_proposal && n > 1) {
+            bytes.decode += target->measure_graph(Pass::MtpPropose, n, ex, draft.get());
+            bytes.decode += target->measure_graph(Pass::VerifyKnown, n, ex, draft.get());
+        } else {
+            auto *joined = modes.joined_round && n > 1 ? draft.get() : nullptr;
+            bytes.decode += target->measure_graph(Pass::Verify, n, ex, joined);
+        }
+        if (draft) cached_seed += draft_bytes(mtp ? Pass::MtpSeed : Pass::Inject, n);
+    }
+    bytes.decode += cached_seed;
+    if (mtp && !modes.joined_round) {
+        bytes.decode += draft_bytes(Pass::MtpFirst, 1);
+        if (width > 1) bytes.decode += draft_bytes(Pass::MtpNext, 1);
+#ifdef QWENEDGE_HAS_METAL
+        for (int n = 2; n <= width; ++n)
+            if (uses_mtp_chain(n)) bytes.decode += draft_bytes(Pass::MtpChain, n);
+#endif
+    } else if (draft && !mtp && !modes.joined_round) {
+        for (int n = 2; n <= verify_rows; ++n) {
+            const Pass proposal_pass = tree_dflash                     ? Pass::ProposeTree
+                                       : !cb.keep && o.draft_min_p > 0 ? Pass::ProposeScored
+                                                                       : Pass::Propose;
+            size_t proposal = draft_bytes(proposal_pass, n);
+            if (use_static_draft_subset())
+                proposal =
+                    std::max(proposal, draft_bytes(tree_dflash ? Pass::ProposeTreeSubset : Pass::ProposeSubset, n));
+            bytes.decode += proposal;
+        }
+    }
+#ifdef QWENEDGE_HAS_CUDA
+    if (releases_mtp_cache(o.context)) {
+        bytes.mtp_released = model.mtp_cache->releasable_bytes();
+        const int short_rows = std::min(rows, kDualPrefillThreshold - 1);
+        bytes.short_prefill = add_bytes(short_rows == rows ? bytes.prefill : prefill_graph(short_rows), bytes.decode);
+        // Releasing the draft weights clears old decode plans. Injecting deferred
+        // rows and processing a short tail can still leave small seed plans alive.
+        bytes.prefill += cached_seed;
+    } else
+#elif defined(QWENEDGE_HAS_METAL)
+    if (o.context >= kDualPrefillThreshold) {
+        const int short_rows = std::min(rows, kDualPrefillThreshold - 1);
+        bytes.short_prefill = add_bytes(prefill_graph(short_rows), bytes.decode);
+    } else
+#endif
+    {
+        bytes.prefill += bytes.decode;
+    }
+    auto count_state = [&](const Memory &m) {
+        bytes.unallocated_state += m.planned_fast_bytes;
+        bytes.state += m.planned_fast_bytes ? m.planned_fast_bytes
+                                            : (m.fast_buffer ? ggml_backend_buffer_get_size(m.fast_buffer.get()) : 0);
+    };
+    count_state(target->memory);
+    if (draft) count_state(draft->memory);
+    // Context growth copies the live prefix before retiring the previous runners.
+    if (grow_q4_context) bytes.context_growth = bytes.state;
+    return bytes;
+}
+
+void Session::State::reserve_q4_context(int required, int prefill) {
+    const int old = target->memory.capacity;
+    const int rows = std::min(o.prefill_rows, ((prefill + 63) / 64) * 64);
+    if (required <= old && rows <= allocated_prefill) {
+        if (split && rows > expert_workspace_rows) {
+            // Captured graphs hold concrete scratch addresses.
+            ggml_backend_synchronize(devices.fast());
+            release_plans();
+#ifdef QWENEDGE_HAS_METAL
+            split->shrink_for_prefill();
+#endif
+            split->reserve_rows(rows);
+            expert_workspace_rows = rows;
+        }
+        return;
+    }
+    const int cap = std::min(o.context, std::max(old, ((required + 255) / 256) * 256));
+    const int next_rows = std::max(rows, allocated_prefill);
+    const bool has_draft = bool(draft);
+    release_plans();
+    if (split && devices.gpu) {
+        ggml_backend_synchronize(devices.fast());
+        split->shrink_for_prefill();
+    }
+#ifdef QWENEDGE_HAS_METAL
+    const auto batch = target->memory.metal_batch;
+#endif
+    if (history.empty()) {
+        draft.reset();
+        target.reset();
+    }
+    auto replacement = std::make_unique<Runner>(devices, model, model, cap, width, false, cb, std::span<const int>{},
+                                                nullptr, split.get(), mtp, next_rows, true, nullptr, false, false,
+                                                o.kv_format, false, target_host_kv);
+#ifdef QWENEDGE_HAS_METAL
+    replacement->memory.metal_batch = batch;
+#endif
+    std::unique_ptr<Runner> proposal;
+    if (has_draft)
+        proposal = std::make_unique<Runner>(devices, model, model, cap, 0, false, cb, std::span<const int>{},
+                                            &replacement->memory, nullptr, false, next_rows, true, nullptr, false,
+                                            false, o.kv_format, false, draft_host_kv);
+    bind_sampler(*replacement, proposal.get());
+    if (!history.empty()) {
+        target->memory.copy_to(replacement->memory, position);
+        if (draft) draft->memory.copy_to(proposal->memory, position);
+    }
+    draft = std::move(proposal);
+    target = std::move(replacement);
+    if (split) {
+        expert_workspace_rows = std::max(trim_experts_above ? rows : next_rows, width + 1);
+        split->reserve_rows(expert_workspace_rows);
+    }
+    allocated_prefill = next_rows;
+}
+
+void Session::State::release_plans() {
+    target->release_plans();
+    if (draft) draft->release_plans();
+}
+
+bool Session::State::trim_expert_workspace() {
+    if (!split || !trim_experts_above || expert_workspace_rows <= trim_experts_above) return false;
+    ggml_backend_synchronize(devices.fast());
+    release_plans();
+    expert_workspace_rows = std::max(width + 1, std::min(128, trim_experts_above));
+    split->reserve_rows(expert_workspace_rows, true);
+    return true;
+}
+
+int Session::State::prepare_prefill(int prompt, int limit) {
+    int resume_draft_slots = 0;
+    if (split) split->decode_io(false);
+#if defined(QWENEDGE_HAS_CUDA) || defined(QWENEDGE_HAS_METAL)
+    const int total_new_rows = prompt - position;
+    last_prefill_small = total_new_rows <= 64;
+#ifdef QWENEDGE_HAS_METAL
+    // A reset need not repack the expert pool until the next prompt needs
+    // more than the small-row workspace reserved by the decoder.
+    if (split && reuse_small_expert_pool() && total_new_rows > 64) {
+        release_plans();
+        split->shrink_for_prefill();
+    }
+#endif
+#endif
+#ifdef QWENEDGE_HAS_CUDA
+    if (split && releases_mtp_cache(total_new_rows)) {
+        // Prompt processing seeds the draft KV without invoking its routed FFN.
+        ggml_backend_synchronize(devices.fast());
+        release_plans();
+        resume_draft_slots = model.mtp_cache->capacity();
+        model.mtp_cache->resize(0);
+    }
+#endif
+    if (grow_q4_context)
+        reserve_q4_context(std::min(o.context, prompt + limit + width), prompt - position);
+    else if (split && trim_experts_above) {
+        const int rows = std::min(o.prefill_rows, prompt - position);
+        if (rows > expert_workspace_rows) {
+            // A prior append may have released its large prefill workspace.
+            // Retire captured pointers before restoring it for the new input.
+            ggml_backend_synchronize(devices.fast());
+            release_plans();
+            split->reserve_rows(rows);
+            expert_workspace_rows = rows;
+        }
+    }
+    return resume_draft_slots;
+}
+
+void Session::State::prepare_decode(int end, const RoundModes &modes, int resume_draft_slots) {
+    if (!trim_expert_workspace() && modes.q4_proposal && split && (grow_q4_context || kv_ssd)) {
+        target->release_prefill_plans();
+        if (draft) draft->release_prefill_plans();
+    }
+#ifdef QWENEDGE_HAS_METAL
+    if (split && devices.gpu) {
+        size_t extra_state_bytes = 0;
+        if (grow_q4_context && target->memory.capacity > 0 && target->memory.capacity < o.context) {
+            const int needed_ctx = std::min(o.context, end + width);
+            if (needed_ctx > target->memory.capacity) {
+                const size_t cur_state =
+                    (target->memory.fast_buffer ? ggml_backend_buffer_get_size(target->memory.fast_buffer.get()) : 0) +
+                    (draft && draft->memory.fast_buffer ? ggml_backend_buffer_get_size(draft->memory.fast_buffer.get())
+                                                        : 0);
+                const int next_cap = std::min(o.context, ((needed_ctx + 255) / 256) * 256);
+                extra_state_bytes = (cur_state * size_t(next_cap - target->memory.capacity)) /
+                                    size_t(std::max(1, target->memory.capacity));
+            }
+        }
+        if (kv_ssd && kv_ssd->metal() && expert_budget.limit) {
+            const size_t io_headroom = std::min(kv_ssd->decode_io_headroom(), expert_budget.limit / 10);
+            extra_state_bytes = native::add_bytes(extra_state_bytes, io_headroom);
+        }
+        if (split->expand_for_decode(extra_state_bytes)) {
+            release_plans();
+        }
+    }
+#endif
+#ifdef QWENEDGE_HAS_CUDA
+    if (resume_draft_slots) {
+        ggml_backend_synchronize(devices.fast());
+        target->release_prefill_plans();
+        draft->release_prefill_plans();
+        model.mtp_cache->resize(resume_draft_slots);
+    }
+#endif
+}
+
+} // namespace qwenedge
