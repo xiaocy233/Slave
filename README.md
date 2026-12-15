@@ -2,6 +2,8 @@
 
 QwenEdge 是面向单用户、单序列的 Qwen GGUF 推理框架。C++20 执行器支持 DFlash 和 MTP 投机解码、CPU 专家计算、分层 KV 放置，以及 CUDA Graph 和 Metal 间接命令缓冲区重放。提供命令行和可复用的 C 会话接口，运行时无需 Python 或 PyTorch。
 
+[执行路径与扩展指南](docs/architecture.md)介绍模型接入、图计划复用、KV 归档和专家调度的修改位置。
+
 ## 源码目录
 
 | 目录 | 职责 |
@@ -12,12 +14,12 @@ QwenEdge 是面向单用户、单序列的 Qwen GGUF 推理框架。C++20 执行
 | [src/runtime/](src/runtime/) | C 接口实现、单用户会话、预填与生成循环、投机接受和回滚决策 |
 | [src/model/](src/model/) | GGUF 权重映射、架构与形状解析、分词和聊天模板 |
 | [src/graph/](src/graph/) | 目标与草稿计算图、KV 与递归状态、计划缓存与 GPU 命令重放 |
-| [src/offload/](src/offload/) | 专家槽位与路由、图内 CPU 任务分派和 GPU 汇合 |
+| [src/offload/](src/offload/) | SSD 页归档、异步读写、专家槽位与路由、图内 CPU 任务分派和 GPU 汇合 |
 | [src/backend/cpu/](src/backend/cpu/) | CPU 专家线程池、权重打包和量化计算 |
 | [src/backend/metal/](src/backend/metal/) | Apple GPU 投机、量化专家和 GDN 算子，间接命令重放与共享事件 |
 | [src/backend/cuda/](src/backend/cuda/) | CUDA 算子注册、GDN 与投机算子。`linear/` 放稠密投影与预填算子，`moe/` 放驻 GPU 专家和路由算子 |
 
-跟一次 MTP 请求可以从会话的 `append` 看草稿宽度、接受和提交，再到计算图的 `mtp_verify` 看设备上的草稿与验证如何衔接。[会话执行](src/runtime/generate.cpp) · [MTP 计算图](src/graph/mtp.cpp)
+跟踪 MTP 请求时，从[会话入口](src/runtime/generate.cpp)进入[解码循环](src/runtime/decode.cpp)，再看[设备上的 MTP 提议与验证](src/graph/mtp.cpp)。
 
 ## 构建
 
@@ -169,9 +171,16 @@ cmake --build build\release --target qwenedge-autotune qwenedge-cli
 
 ## C 接口
 
-公开入口在 [inference.h](include/qwenedge/inference.h)。用 `qwenedge_default_options()` 初始化参数，通过 `qwenedge_session_open` 打开模型，连续调用 `qwenedge_session_append` 可以复用已提交的 KV、递归状态和计算图，最后调用 `qwenedge_session_close`。token 回调同时提供 ID 和 UTF-8 字节，放置和草稿截断策略通过回调接入。只生成一次可调用 `qwenedge_generate`。CMake 链接目标为 `qwenedge_inference`。
+公开入口在 [inference.h](include/qwenedge/inference.h)。用 `qwenedge_default_options()` 初始化参数，通过 `qwenedge_session_open` 打开模型，连续调用 `qwenedge_session_append` 可以复用已提交的 KV、递归状态和计算图，最后调用 `qwenedge_session_close`。token 回调同时提供 ID 和 UTF-8 字节，放置和草稿截断策略通过回调接入。只生成一次可调用 `qwenedge_generate`。使用 CMake 的项目可以按以下方式链接，在 C 或 C++ 源文件中包含 `<qwenedge/inference.h>`。
 
-从开发版迁移时，CLI 的 `--cpu-experts` 和 C 配置的 `cpu_experts` 分别改为 `--gpu-experts 0` 和 `gpu_experts = 0`。
+```cmake
+add_subdirectory(path/to/QwenEdge qwenedge)
+target_link_libraries(my_app PRIVATE QwenEdge::inference)
+```
+
+切换到本分支时请使用新的构建目录，并更新命令、头文件、`qwenedge_` 函数和 `QWENEDGE_` 配置项。已有目标与草稿 GGUF 可以沿用原路径。需要 Metal 专家缓存时，引擎会在模型分片旁的 `.qwenedge-expert-planes-v1` 目录中按需生成缓存。首次运行需预留写入时间和磁盘空间。
+
+C 调用方请使用新头文件重新编译。扩展配置用 `qwenedge_default_runtime_options()` 初始化，显式设置 `gpu_experts = 0` 即可关闭 GPU 专家常驻。
 
 ## 第三方代码与许可
 
