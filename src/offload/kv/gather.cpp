@@ -73,7 +73,6 @@ void Archive::LayerArchive::prefetch_chunk_ssd(const Tensor *all_sel, const Tens
     owner->clear_chunk_ssd();
     if (!all_sel || !all_pos || persisted_pages == 0)
         return;
-    const auto t0 = SteadyClock::now();
     if (owner->writeback)
         owner->writeback->collect();
 
@@ -119,14 +118,9 @@ void Archive::LayerArchive::prefetch_chunk_ssd(const Tensor *all_sel, const Tens
     owner->chunk_ssd_buf.reserve(phys_pages * stride);
     const size_t workers = owner->io_pool.worker_count();
     const size_t chunk_step = std::clamp<size_t>((runs.size() + workers - 1) / workers, 1, 16);
-    const auto rt = SteadyClock::now();
     owner->io_pool.run_chunks(runs.size(), chunk_step, [&](size_t b, size_t e) {
         file.read_runs_batch(runs.data(), b, e, owner->chunk_ssd_buf.data, stride, [](size_t) {});
     });
-    read_us += elapsed_us(rt);
-    read_ops += runs.size();
-    read_bytes += phys_pages * stride;
-    page_misses += cold_pages.size();
 
     owner->chunk_ssd_layer = il;
     seen_pages.reserve(cold_pages.size());
@@ -145,12 +139,10 @@ void Archive::LayerArchive::prefetch_chunk_ssd(const Tensor *all_sel, const Tens
         if (host_slots > 0 && idx >= skip)
             keep(p, owner->chunk_ssd_buf.data + st_slot * stride, true);
     }
-    gather_us += elapsed_us(t0);
 }
 
 void Archive::LayerArchive::gather_host(const Tensor *sel_tile, const Tensor *tile_positions, int cap,
                  int next_prefill_layer, bool last_tile, bool cuda_assemble) {
-    const auto t0 = SteadyClock::now();
     if (owner->writeback)
         owner->writeback->collect();
     if (next_prefill_layer >= 0)
@@ -241,8 +233,6 @@ void Archive::LayerArchive::gather_host(const Tensor *sel_tile, const Tensor *ti
         }
 
         const int num_misses = int(miss_cells.size());
-        gpu_hits += uint64_t(active - num_misses);
-        gpu_misses += uint64_t(num_misses);
 
         auto &promote = owner->scratch_promote;
         bool any_promoted = false;
@@ -322,10 +312,6 @@ void Archive::LayerArchive::gather_host(const Tensor *sel_tile, const Tensor *ti
         }
 
         owner->upload.upload(total_upload);
-        h2d_bytes += total_upload;
-
-        gather_us += elapsed_us(t0);
-        ++gathers;
         return;
     }
 #endif
@@ -364,8 +350,6 @@ void Archive::LayerArchive::gather_host(const Tensor *sel_tile, const Tensor *ti
         if (owner->chunk_ssd_layer == il)
             owner->clear_chunk_ssd();
     }
-    gather_us += elapsed_us(t0);
-    ++gathers;
 }
 
 void Archive::LayerArchive::commit_deferred_keep() {
@@ -418,33 +402,19 @@ void Archive::LayerArchive::fetch_cells_to_buffers(const std::vector<uint32_t> &
 
         const uint8_t *hit = cached(page, true);
         bool from_win = false;
-        bool from_chunk_or_last = false;
-        if (!hit) {
+        if (!hit)
             hit = owner->find_chunk_ssd(il, page, stride);
-            from_chunk_or_last = (hit != nullptr);
-        }
         if (!hit && rotated) {
             hit = rotated->get(page);
             from_win = (hit != nullptr);
         }
-        if (!hit && owner->host_budget > 0) {
+        if (!hit && owner->host_budget > 0)
             hit = owner->find_last_ssd(il, page, stride);
-            from_chunk_or_last = (hit != nullptr);
-        }
         if (!hit) {
             missing.push_back(page);
             miss_acc_indices.push_back(access.size());
         } else {
             hit_acc_indices.push_back(access.size());
-            if (from_win) {
-                ++window_hits;
-            } else if (from_chunk_or_last) {
-                ++staging_hits;
-            } else if (owner->writeback && owner->writeback->lookup(uint32_t(il), page)) {
-                ++dirty_hits;
-            } else {
-                ++host_hits;
-            }
         }
         access.push_back({page, i, end, hit, 0, from_win});
         i = end;
@@ -503,7 +473,6 @@ void Archive::LayerArchive::fetch_cells_to_buffers(const std::vector<uint32_t> &
         stage.reserve(phys_pages * stride);
         const size_t workers = owner->io_pool.worker_count();
         const size_t chunk_step = std::clamp<size_t>((runs.size() + workers - 1) / workers, 1, 16);
-        const auto rt = SteadyClock::now();
         owner->io_pool.run_chunks(runs.size(), chunk_step, [&](size_t b, size_t e) {
             file.read_runs_batch(runs.data(), b, e, stage.data, stride, [&](size_t ri) {
                 for (size_t k = run_acc_begin[ri]; k < run_acc_end[ri]; ++k) {
@@ -520,10 +489,6 @@ void Archive::LayerArchive::fetch_cells_to_buffers(const std::vector<uint32_t> &
                 }
             });
         });
-        read_us += elapsed_us(rt);
-        read_ops += runs.size();
-        read_bytes += phys_pages * stride;
-        page_misses += missing.size();
 
         if (defer_host_keep) {
             owner->deferred_keep_pages.reserve(miss_acc_indices.size());

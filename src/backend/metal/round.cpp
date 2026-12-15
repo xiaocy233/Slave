@@ -331,10 +331,15 @@ ggml_tensor *metal_qsa_sparse_attn(ggml_context *c, ggml_tensor *q, ggml_tensor 
         std::memcpy(partial->op_params+7,&scale,sizeof(scale));partial->op_params[8]=splits;partial->op_params[9]=1;
         SmQsaGroupOffsets lay;lay.init(rows,k_cache->ne[2],k_cache->ne[1],8);
         partial->src[4]=ensure_prefill_scratch(c,scratch_slot,lay.scratch_bytes);
-        if(kv_scales){GGML_ASSERT(k_cache->type==GGML_TYPE_I8&&v_cache->type==GGML_TYPE_I8);partial->src[5]=kv_scales;partial->src[6]=cache_dependency;partial->op_params[10]=1;}
         auto*reduced=op(c,SM_QSA_SPARSE_ATTN_REDUCE,GGML_TYPE_F32,q->ne[0],q->ne[1],rows,{partial});
         reduced->op_params[7]=splits;
-        if(kv_scales){partial->op_params[11]=1;reduced->op_params[8]=1;}
+        if (kv_scales) {
+            GGML_ASSERT(k_cache->type == GGML_TYPE_I8 && v_cache->type == GGML_TYPE_I8);
+            partial->src[5] = kv_scales;
+            partial->src[6] = cache_dependency;
+            partial->op_params[10] = 1;
+            reduced->op_params[8] = 1; // Q8 splits always use the packed reduction layout.
+        }
         return reduced;
     }
     if (kv_scales) {
@@ -379,7 +384,6 @@ ggml_tensor *metal_qsa_sparse_attn(ggml_context *c, ggml_tensor *q, ggml_tensor 
         t->src[4] = ensure_prefill_scratch(c, scratch_slot, lay.scratch_bytes);
         t->op_params[8] = 1;
         t->op_params[9] = 0;
-        t->op_params[10] = query_group;
     }
     return t;
 }

@@ -2,12 +2,6 @@
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 using namespace metal;
 using namespace mpp::tensor_ops;
-#ifndef QSA_TILE_N
-#define QSA_TILE_N 32
-#endif
-#ifndef SM_QSA_PREFETCH
-#define SM_QSA_PREFETCH 0
-#endif
 
 // Grouped sparse attention for consecutive queries (GQA=8).
 // Union entries retain a bit for every query/token; no selected token is lost.
@@ -54,7 +48,7 @@ kernel void sm_qsa_group_queries_impl(device const float *q [[buffer(0)]],device
     ((device half4*)packed)[ulong(g.y)*QG*8*64+i]=half4(clamp(v,float4(-65504),float4(65504)));
 }
 
-template<typename Cache,uint QG,uint TN=QSA_TILE_N,uint SG=QG,bool Split=false,bool Packed=false>
+template<typename Cache,uint QG,uint TN=32,uint SG=QG,bool Split=false>
 kernel void sm_qsa_group_attention_impl(device float *out [[buffer(0)]],device half *query [[buffer(1)]],
                                  device const Cache *kc [[buffer(2)]],device const Cache *vc [[buffer(3)]],
                                  device const uint *lists [[buffer(4)]],constant uint *a [[buffer(5)]],
@@ -90,17 +84,6 @@ kernel void sm_qsa_group_attention_impl(device float *out [[buffer(0)]],device h
         uint per=((count+used-1)/used+7)/8*8;
         begin=min(count,g.z*per);end=min(count,begin+per);
     }
-    constexpr bool prefetch=quantized && SM_QSA_PREFETCH;
-    uint4 incoming[prefetch ? (TN*chunks+Threads-1)/Threads : 1];
-    auto load_ahead=[&](uint first,device const Cache *cache,uint stride,uint head_stride) {
-        if constexpr(prefetch)for(uint i=tid;i<TN*chunks;i+=Threads) {
-            uint token=i/chunks,d=i%chunks,entry=first+token/4;
-            uint mask=entry<end?list[2+entry*2]:0;
-            uint id=entry<end?list[1+entry*2]*4+token%4:0;
-            incoming[i/Threads]=mask&&id<a[11]?*(device const uint4*)(cache+ulong(id)*stride+ulong(kvhead)*head_stride+d*16):uint4(0);
-        }
-    };
-    if constexpr(prefetch)load_ahead(begin,kc,a[5],a[4]);
     for(uint first=begin;first<end;first+=TB){
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if(tid<TB){bool valid=first+tid<end;blocks[tid]=valid?list[1+(first+tid)*2]:0;masks[tid]=valid?list[2+(first+tid)*2]:0;}
@@ -110,14 +93,12 @@ kernel void sm_qsa_group_attention_impl(device float *out [[buffer(0)]],device h
             kv_scales[tid]=masks[tid/4]&&id<a[11]?scales[ulong(id)*a[9]+kvhead]:float2(0);}
         for(uint i=tid;i<TN*chunks;i+=Threads){
             uint token=i/chunks,d=i%chunks,id=blocks[token/4]*4+token%4;
-            if constexpr(prefetch)((threadgroup uint4*)kv)[i]=incoming[i/Threads];
-            else if constexpr(quantized)
-            ((threadgroup uint4*)kv)[i]=masks[token/4]&&id<a[11]?*(device const uint4*)(kc+ulong(id)*a[5]+ulong(kvhead)*a[4]+d*16):uint4(0);
+            if constexpr(quantized)
+                ((threadgroup uint4*)kv)[i]=masks[token/4]&&id<a[11]?*(device const uint4*)(kc+ulong(id)*a[5]+ulong(kvhead)*a[4]+d*16):uint4(0);
             else
-            ((threadgroup ulong2*)kv)[i]=masks[token/4]&&id<a[11]?*(device const ulong2*)(kc+ulong(id)*a[5]+ulong(kvhead)*a[4]+d*8):ulong2(0);
+                ((threadgroup ulong2*)kv)[i]=masks[token/4]&&id<a[11]?*(device const ulong2*)(kc+ulong(id)*a[5]+ulong(kvhead)*a[4]+d*8):ulong2(0);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if constexpr(prefetch)load_ahead(first,vc,a[7],a[6]);
         auto step_scores=qs.template get_destination_cooperative_tensor<decltype(qa),decltype(kb),float>();
         qs.run(qa,kb,step_scores);
         step_scores.store(scores);
@@ -125,11 +106,10 @@ kernel void sm_qsa_group_attention_impl(device float *out [[buffer(0)]],device h
         // Issue value reads before the independent softmax work.
         for(uint i=tid;i<TN*chunks;i+=Threads){
             uint token=i/chunks,d=i%chunks,id=blocks[token/4]*4+token%4;
-            if constexpr(prefetch)((threadgroup uint4*)kv)[i]=incoming[i/Threads];
-            else if constexpr(quantized)
-            ((threadgroup uint4*)kv)[i]=masks[token/4]&&id<a[11]?*(device const uint4*)(vc+ulong(id)*a[7]+ulong(kvhead)*a[6]+d*16):uint4(0);
+            if constexpr(quantized)
+                ((threadgroup uint4*)kv)[i]=masks[token/4]&&id<a[11]?*(device const uint4*)(vc+ulong(id)*a[7]+ulong(kvhead)*a[6]+d*16):uint4(0);
             else
-            ((threadgroup ulong2*)kv)[i]=masks[token/4]&&id<a[11]?*(device const ulong2*)(vc+ulong(id)*a[7]+ulong(kvhead)*a[6]+d*8):ulong2(0);
+                ((threadgroup ulong2*)kv)[i]=masks[token/4]&&id<a[11]?*(device const ulong2*)(vc+ulong(id)*a[7]+ulong(kvhead)*a[6]+d*8):ulong2(0);
         }
         for(uint sl=tid;sl<R*LP;sl+=Threads){
         uint h=sl/LP,col=(sl%LP)*8;float values[8],local=-INFINITY;
@@ -145,11 +125,10 @@ kernel void sm_qsa_group_attention_impl(device float *out [[buffer(0)]],device h
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if(atomic_load_explicit(&rescale,memory_order_relaxed))
             for(ushort i=0;i<acc.get_capacity();++i)if(acc.is_valid_element(i))acc[i]*=fac[acc.get_multidimensional_index(i)[1]];
-        if constexpr(prefetch)if(first+TB<end)load_ahead(first+TB,kc,a[5],a[4]);
         pv.run(p,kb,acc);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if constexpr(Packed){
+    if constexpr(Split && quantized){
         const uint slot=(group*a[9]+kvhead)*a[13]+g.z;
         const uint live_rows=min(QG,a[0]-group*QG)*8;
         auto target=tensor(out+ulong(slot)*live_rows*256,dextents<int,2>{256,int(live_rows)},array<int,2>{1,256});
@@ -181,6 +160,4 @@ template [[host_name("sm_qsa_decode_lists8")]] kernel decltype(sm_qsa_group_list
 template [[host_name("sm_qsa_decode_queries8")]] kernel decltype(sm_qsa_group_queries_impl<8>) sm_qsa_group_queries_impl<8>;
 template [[host_name("sm_qsa_decode_group8")]] kernel decltype(sm_qsa_group_attention_impl<half,8,32,8,true>) sm_qsa_group_attention_impl<half,8,32,8,true>;
 
-template [[host_name("sm_qsa_decode_group8q8")]] kernel decltype(sm_qsa_group_attention_impl<int8_t,8,32,8,true>) sm_qsa_group_attention_impl<int8_t,8,32,8,true>;
-
-template [[host_name("sm_qsa_decode_group8q8_packed")]] kernel decltype(sm_qsa_group_attention_impl<int8_t,8,32,8,true,true>) sm_qsa_group_attention_impl<int8_t,8,32,8,true,true>;
+template [[host_name("sm_qsa_decode_group8q8_packed")]] kernel decltype(sm_qsa_group_attention_impl<int8_t,8,32,8,true>) sm_qsa_group_attention_impl<int8_t,8,32,8,true>;

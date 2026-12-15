@@ -79,13 +79,6 @@ struct Archive {
 #endif
         std::vector<uint8_t> cpu_stage_bytes;
 
-        // Telemetry
-        uint64_t gpu_hits = 0, gpu_misses = 0, h2d_bytes = 0;
-        uint64_t host_hits = 0, dirty_hits = 0, window_hits = 0, staging_hits = 0, page_misses = 0;
-        uint64_t read_ops = 0, read_bytes = 0, read_us = 0;
-        uint64_t write_ops = 0, write_bytes = 0, write_us = 0;
-        uint64_t ingest_us = 0, gather_us = 0, gathers = 0;
-
         LayerArchive(Archive *o, int layer_id) : owner(o), il(layer_id) {}
         ~LayerArchive();
 

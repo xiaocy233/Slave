@@ -3,7 +3,6 @@
 namespace qwenedge::native::kv {
 
 void Archive::LayerArchive::gather_mailbox_host(const QsaMailboxSlot &slot) {
-    const auto t0 = SteadyClock::now();
     if (owner->writeback)
         owner->writeback->collect();
 
@@ -78,12 +77,10 @@ void Archive::LayerArchive::gather_mailbox_host(const QsaMailboxSlot &slot) {
     miss_cells.reserve(size_t(active));
 
     next_gpu_epoch();
-    int cur_direct = 0;
     for (int i = 0; i < active; ++i) {
         const uint32_t c = cells[i];
         if (c >= first_cell && c < end_cell) {
             src_ids[i] = -(kQsaDirectCurBase + int(c - first_cell));
-            ++cur_direct;
         } else if (gpu_slots > 0) {
             const int32_t gslot = gpu_loc[c];
             if (gslot > 0 && gpu_tag[gslot] == int32_t(c)) {
@@ -104,8 +101,6 @@ void Archive::LayerArchive::gather_mailbox_host(const QsaMailboxSlot &slot) {
     }
 
     const int num_misses = int(miss_cells.size());
-    gpu_hits += uint64_t(active - num_misses - cur_direct);
-    gpu_misses += uint64_t(num_misses);
 
     // Promote fresh cells directly on GPU first, then promote missed historical cells.
     int32_t cur_prom[kQsaMaxDecodeRows];
@@ -192,10 +187,6 @@ void Archive::LayerArchive::gather_mailbox_host(const QsaMailboxSlot &slot) {
 
     // Mapped zero-copy staging: GPU reads d_mapped directly without WDDM stream-sync deadlocks or API overhead.
     std::atomic_thread_fence(std::memory_order_release);
-    h2d_bytes += total_upload;
-
-    gather_us += elapsed_us(t0);
-    ++gathers;
 }
 
 void Archive::prepare_mailbox() {

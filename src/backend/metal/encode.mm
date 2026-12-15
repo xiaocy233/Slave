@@ -180,7 +180,8 @@ struct MppPipelines {
     id<MTLComputePipelineState> router_bf16_f32 = nil;
     id<MTLComputePipelineState> project_q6_planes=nil, project_q8_planes=nil, project_q8_column=nil, project_q8_planes_k4=nil,project_planes_reduce4=nil, hc_planes_mix=nil, unpack_q6_planes=nil, unpack_q8_planes=nil;
     id<MTLComputePipelineState> dflash_ring_pack = nil, dflash_ring_split = nil, dflash_ring_reduce = nil;
-    id<MTLComputePipelineState> qsa_decode_lists8=nil,qsa_decode_queries8=nil,qsa_decode_group8=nil,qsa_decode_group8q8=nil,qsa_decode_group8q8_packed=nil;
+    id<MTLComputePipelineState> qsa_decode_lists8=nil, qsa_decode_queries8=nil;
+    id<MTLComputePipelineState> qsa_decode_group8=nil, qsa_decode_group8q8_packed=nil;
     id<MTLComputePipelineState> moe_clear = nil;
     id<MTLComputePipelineState> moe_hist = nil;
     id<MTLComputePipelineState> moe_scan6 = nil;
@@ -335,7 +336,6 @@ static const MppPipelines &mpp_state(id<MTLDevice> dev_hint = nil) {
           m.qsa_decode_lists8=make_pso(@"sm_qsa_decode_lists8");
           m.qsa_decode_queries8=make_pso(@"sm_qsa_decode_queries8");
           m.qsa_decode_group8=make_pso(@"sm_qsa_decode_group8");
-          m.qsa_decode_group8q8=make_pso(@"sm_qsa_decode_group8q8");
           m.qsa_decode_group8q8_packed=make_pso(@"sm_qsa_decode_group8q8_packed");
           m.gdn_prepare = make_pso(@"sm_gdn_pipeline_prepare");
           m.gdn_recur = make_pso(@"sm_gdn_pipeline_recur");
@@ -650,8 +650,7 @@ extern "C" bool sm_device_has_mpp_k4(void) {
 extern "C" bool sm_device_has_qsa_group(void) {
     const auto &m = mpp_state();
     return m.qsa_group_lists && m.qsa_group_queries && m.qsa_group_attention && m.qsa_int8_wide &&
-           m.qsa_decode_lists8 && m.qsa_decode_queries8 && m.qsa_decode_group8 &&
-           m.qsa_decode_group8q8 && m.qsa_decode_group8q8_packed;
+           m.qsa_decode_lists8 && m.qsa_decode_queries8 && m.qsa_decode_group8 && m.qsa_decode_group8q8_packed;
 }
 extern "C" bool sm_device_has_dflash_mpp(void) {
     const auto &m = mpp_state();
@@ -1647,7 +1646,8 @@ extern "C" void qwenedge_metal_encode(ggml_metal_encoder_t encoder, const ggml_t
         uint32_t num_splits = uint32_t(t->op_params[8]);
         if(t->op_params[9]){
             const auto&m=mpp_state(enc.device);SmQsaGroupOffsets lay;lay.init(n_rows,k->ne[2],kv_heads,8);
-            const uint32_t unit=t->op_params[10]?1:2;
+            const bool quantized = t->op_params[10] != 0;
+            const uint32_t unit = quantized ? 1 : 2;
             uint32_t ca[]={n_rows,uint32_t(sel->ne[0]),uint32_t(q->nb[1]/4),uint32_t(q->nb[2]/4),
                 uint32_t(k->nb[1]/unit),uint32_t(k->nb[2]/unit),uint32_t(v->nb[1]/unit),uint32_t(v->nb[2]/unit),
                 uint32_t(t->op_params[7]),kv_heads,gqa,uint32_t(k->ne[2]),lay.list_stride,num_splits};
@@ -1665,12 +1665,12 @@ extern "C" void qwenedge_metal_encode(ggml_metal_encoder_t encoder, const ggml_t
             [enc setBuffer:(id<MTLBuffer>)b[1].metal offset:b[1].offs atIndex:0];[enc setBuffer:scratch offset:off+lay.off_queries atIndex:1];
             [enc dispatchThreads:MTLSizeMake(8*512,lay.groups*kv_heads,1) threadsPerThreadgroup:MTLSizeMake(256,1,1)];
             [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-            [enc setComputePipelineState:t->op_params[11]?m.qsa_decode_group8q8_packed:t->op_params[10]?m.qsa_decode_group8q8:m.qsa_decode_group8];
+            [enc setComputePipelineState:quantized ? m.qsa_decode_group8q8_packed : m.qsa_decode_group8];
             for(int i=0;i<4;++i)[enc setBuffer:(id<MTLBuffer>)b[i].metal offset:b[i].offs atIndex:i];
             [enc setBuffer:scratch offset:off+lay.off_queries atIndex:1];
             if (mapped_list) [enc setBuffer:(id<MTLBuffer>)b[4].metal offset:b[4].offs atIndex:4];
             else [enc setBuffer:scratch offset:off atIndex:4];
-            if(t->op_params[10])[enc setBuffer:(id<MTLBuffer>)b[6].metal offset:b[6].offs atIndex:6];
+            if(quantized)[enc setBuffer:(id<MTLBuffer>)b[6].metal offset:b[6].offs atIndex:6];
             else [enc setBuffer:scratch offset:off atIndex:6];[enc setBytes:ca length:sizeof(ca) atIndex:5];
             [enc dispatchThreadgroups:MTLSizeMake(kv_heads,lay.groups,num_splits) threadsPerThreadgroup:MTLSizeMake(256,1,1)];
             return;

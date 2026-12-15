@@ -144,8 +144,10 @@ struct SsdFile {
     int fd = -1;
 #endif
     bool unbuffered = false;
-    std::atomic<uint64_t> phys_read_bytes{0}, phys_read_ops{0};
-    std::atomic<uint64_t> phys_write_bytes{0}, phys_write_ops{0};
+
+    SsdFile() = default;
+    SsdFile(const SsdFile &) = delete;
+    SsdFile &operator=(const SsdFile &) = delete;
 
     ~SsdFile() {
 #ifdef _WIN32
@@ -227,13 +229,6 @@ struct SsdFile {
             }
             if (done == 0 || (unbuffered && (done % kSectorAlign != 0)))
                 throw std::runtime_error(writing ? "Short QSA SSD write" : "Short QSA SSD read");
-            if (writing) {
-                phys_write_bytes.fetch_add(done, std::memory_order_relaxed);
-                phys_write_ops.fetch_add(1, std::memory_order_relaxed);
-            } else {
-                phys_read_bytes.fetch_add(done, std::memory_order_relaxed);
-                phys_read_ops.fetch_add(1, std::memory_order_relaxed);
-            }
             offset += done;
             data += done;
             size -= done;
@@ -246,13 +241,6 @@ struct SsdFile {
                 continue;
             if (got <= 0)
                 throw std::runtime_error(writing ? "QSA SSD pwrite failed" : "QSA SSD pread failed");
-            if (writing) {
-                phys_write_bytes.fetch_add(size_t(got), std::memory_order_relaxed);
-                phys_write_ops.fetch_add(1, std::memory_order_relaxed);
-            } else {
-                phys_read_bytes.fetch_add(size_t(got), std::memory_order_relaxed);
-                phys_read_ops.fetch_add(1, std::memory_order_relaxed);
-            }
             offset += size_t(got);
             data += got;
             size -= size_t(got);
@@ -290,8 +278,6 @@ struct SsdFile {
 
         for (size_t base = begin_idx; base < end_idx; base += kBatch) {
             const size_t cnt = std::min<size_t>(kBatch, end_idx - base);
-            uint64_t batch_bytes = 0;
-            uint64_t batch_ops = 0;
             DWORD submit_err = ERROR_SUCCESS;
             size_t submitted = 0;
 
@@ -346,14 +332,8 @@ struct SsdFile {
                     short_read = true;
                     continue;
                 }
-                batch_bytes += done[k];
-                ++batch_ops;
                 if (!submit_err && !wait_err && !short_read)
                     on_complete(base + k);
-            }
-            if (batch_ops) {
-                phys_read_bytes.fetch_add(batch_bytes, std::memory_order_relaxed);
-                phys_read_ops.fetch_add(batch_ops, std::memory_order_relaxed);
             }
             if (submit_err)
                 throw std::runtime_error("QSA SSD ReadFile error " + std::to_string(submit_err));

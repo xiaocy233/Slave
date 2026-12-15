@@ -136,7 +136,6 @@ void Archive::LayerArchive::write_pages(uint32_t first, size_t count, uint8_t *p
     if (auto *w = owner->find_window(il))
         w->invalidate(first, uint64_t(first) + count);
     owner->invalidate_last_ssd(il, first, uint32_t(first + count));
-    const auto t0 = SteadyClock::now();
     if (owner->writeback && owner->writeback->fits(stride)) {
         const size_t max_units = std::max<size_t>(1, owner->writeback->capacity() / stride);
         for (size_t i = 0; i < count; i += max_units) {
@@ -153,9 +152,6 @@ void Archive::LayerArchive::write_pages(uint32_t first, size_t count, uint8_t *p
         file.transfer(true, uint64_t(first) * stride, ptr, count * stride);
     }
     persisted_pages = std::max(persisted_pages, size_t(first) + count);
-    write_us += elapsed_us(t0);
-    ++write_ops;
-    write_bytes += count * stride;
 }
 
 void Archive::LayerArchive::flush_tail() {
@@ -169,7 +165,6 @@ void Archive::LayerArchive::flush_tail() {
 
 void Archive::LayerArchive::ingest_raw(const uint8_t *keys, const uint8_t *vals, const int32_t *pos, int n,
                 size_t k_row_stride, size_t v_row_stride, bool preserve_gpu_cur) {
-    const auto t0 = SteadyClock::now();
     if (owner->writeback)
         owner->writeback->collect();
     if (n <= 0)
@@ -215,11 +210,7 @@ void Archive::LayerArchive::ingest_raw(const uint8_t *keys, const uint8_t *vals,
             if (const uint8_t *old = cached(page)) {
                 std::memcpy(dst, old, stride);
             } else {
-                const auto rt = SteadyClock::now();
                 file.transfer(false, uint64_t(page) * stride, dst, stride);
-                read_us += elapsed_us(rt);
-                ++read_ops;
-                read_bytes += stride;
             }
         } else {
             std::memset(dst, 0, stride);
@@ -251,7 +242,6 @@ void Archive::LayerArchive::ingest_raw(const uint8_t *keys, const uint8_t *vals,
         tail_id = -1;
         tail_dirty = false;
     }
-    ingest_us += elapsed_us(t0);
 }
 
 void Archive::LayerArchive::ingest(const Tensor *k, const Tensor *v, const Tensor *positions) {
