@@ -269,6 +269,12 @@ target_sources(qwenedge_inference PRIVATE
     src/graph/metal_ssd.cpp
     "${metal_ext}/round.cpp"
     src/offload/metal_experts.cpp
+    src/offload/metal/layout.cpp
+    src/offload/metal/prefill.cpp
+    src/offload/metal/capacity.cpp
+    src/offload/metal/cache.cpp
+    src/offload/metal/jobs.cpp
+    src/offload/metal/bindings.cpp
     src/offload/metal_kv_store.cpp
     src/offload/slot_recycler.cpp
     src/model/expert_planes.cpp
