@@ -24,7 +24,7 @@ Tensor *Plan::token_rows(Tensor *w) {
         embedding_source=w;
         embedding_rows=input(w->type,int(w->ne[0]),n);
         embedding_indices=input(GGML_TYPE_I32,n);
-        if (pass != Pass::Prefill || !mem.metal_batch)
+        if (pass != Pass::Prefill || !mem.metal_batch.active())
             embedding_values.resize(size_t(n)*w->nb[1]);
         ggml_backend_sched_set_tensor_backend(sched,embedding_rows,devices.fast());
         ggml_backend_sched_set_tensor_backend(sched,embedding_indices,devices.fast());

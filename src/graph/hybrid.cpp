@@ -25,7 +25,7 @@ void Plan::hybrid() {
     auto *x = token_rows(target.get("token_embd.weight"));
     Tensor *next_norm = nullptr;
 #ifdef QWENEDGE_HAS_METAL
-    if (pass == Pass::Prefill && mem.metal_batch && n > mem.metal_batch.chunk_rows)
+    if (pass == Pass::Prefill && mem.metal_batch.active() && n > mem.metal_batch.chunk_rows)
         x = grouped_prefill(x, nullptr);
     else
 #endif

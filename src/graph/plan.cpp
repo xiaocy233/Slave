@@ -30,7 +30,7 @@ int Plan::graph_capacity(const Shape &shape, const DraftContext *draft, Pass pas
     const int per_layer = (shape.hc > 1 ? 240 : 160) + (pass == Pass::Verify ? 8 * rows : 0) + prefill_tiles;
     int64_t nodes = 512 + layers * per_layer;
 #ifdef QWENEDGE_HAS_METAL
-    if (memory.metal_batch && pass == Pass::Prefill) {
+    if (memory.metal_batch.active() && pass == Pass::Prefill) {
         const int batch = memory.metal_batch.chunk_rows;
         const int step = rows > 8192 ? batch : std::min(batch, 2048);
         const int chunks = (rows + step - 1) / step;
@@ -229,7 +229,7 @@ Plan::Plan(Devices &d, const Weights &m, const Weights &t, const Shape &shape, M
     if (prefill_scratch)
         ggml_backend_sched_set_tensor_backend(sched, prefill_scratch, devices.fast());
 #ifdef QWENEDGE_HAS_METAL
-    const bool metal_prefill = pass == Pass::Prefill && mem.metal_batch;
+    const bool metal_prefill = pass == Pass::Prefill && mem.metal_batch.fp16_kernels;
     if (metal_prefill && chunk_count > 1) metal_pack_ssd_gdn_inputs(graph);
     for(int j=0;j<ggml_graph_n_nodes(graph);++j){auto*t=ggml_graph_node(graph,j);
         if(qwenedge_metal_handles(t) && t->op_params[6]==SM_DENSE_PROJECT_PLANES && t->src[3])

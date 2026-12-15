@@ -82,7 +82,7 @@ int Session::State::prefill(int prompt, int limit, const RoundModes &modes) {
     // group is more efficient afterwards, but an extra group would have
     // to stage all the cold experts again. Shorten the prefix only when
     // the remaining rows still fit in the same number of later groups.
-    const bool short_prefix = position == 0 && batch && target->shape.ple_layer >= 0 &&
+    const bool short_prefix = position == 0 && batch.fp16_kernels && target->shape.ple_layer >= 0 &&
                               target->shape.index_budget == 2048 && o.prefill_rows == 4096 &&
                               batch.group_rows == 4 * o.prefill_rows && prompt > batch.group_rows &&
                               prompt % batch.group_rows != 0 && prompt % batch.group_rows <= o.prefill_rows;

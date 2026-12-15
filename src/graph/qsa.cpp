@@ -234,7 +234,7 @@ Tensor *Plan::qsa_select(int i, Tensor *x, Tensor *index_dep) {
     // also needs the per-branch correction below and is not monotonic.
     const bool linear_five = pass == Pass::Verify && !tree_verification && n == 5;
     const bool fast_index = ((pass == Pass::Prefill && n >= 16) || linear_five) &&
-                            mem.metal_batch &&
+                            mem.metal_batch.fp16_kernels &&
                             d == 128 && heads == 4 && top == 512 && r == 4 &&
                             groups % 64 == 0 && groups <= 65536 && q->type == GGML_TYPE_F32 &&
                             ggml_is_contiguous(q) && sm_device_has_mpp() && sm_device_has_ssd_qsa();
@@ -273,7 +273,7 @@ Tensor *Plan::qsa_select(int i, Tensor *x, Tensor *index_dep) {
         if (devices.gpu && !mem.host_buffer && groups > 0 && s.index_budget >= r) {
             // Keep the small-row score reduction used by verification, but
             // use the parallel cutoff and stable compaction for both layouts.
-            const bool parallel_verify = pass == Pass::Verify && mem.metal_batch &&
+            const bool parallel_verify = pass == Pass::Verify && mem.metal_batch.fp16_kernels &&
                                     r == 4 && top == 512 && groups <= 65536 && ggml_is_contiguous(total) &&
                                     sm_device_has_mpp() && sm_device_has_ssd_qsa();
             auto *sel = metal_qsa_select_cells(c, total, pos_tile, n_sel, r, top, index_dep, parallel_verify);
@@ -360,7 +360,7 @@ Tensor *Plan::attention_qsa(int i, Tensor *x) {
 #endif
     Tensor *sel = select ? qsa_select(i, x, idx_dep) : nullptr;
 #ifdef QWENEDGE_HAS_METAL
-    const bool metal_qsa = mem.metal_batch && (pass == Pass::Prefill || pass == Pass::Verify);
+    const bool metal_qsa = mem.metal_batch.fp16_kernels && (pass == Pass::Prefill || pass == Pass::Verify);
     if (metal_qsa && mem.kv_ssd && pass == Pass::Verify) {
         if (!sel) sel = metal_qsa_dense_cells(c, positions, tree_rows, window);
         ggml_backend_sched_set_tensor_backend(sched, sel, devices.fast());

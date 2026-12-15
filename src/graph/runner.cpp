@@ -109,7 +109,7 @@ int Runner::graph_window(Pass p, int pos, int rows) const {
                              decoding ? decode_window_hint : 0});
     int win = kv_window(memory.capacity, end);
 #ifdef QWENEDGE_HAS_METAL
-    if (p == Pass::Prefill && memory.metal_batch)
+    if (p == Pass::Prefill && memory.metal_batch.fp16_kernels)
         win = kv_window(memory.capacity, pos + rows);
 #endif
     // A tree's accepted-path commit/injection may have fewer rows than its
@@ -128,7 +128,7 @@ Plan &Runner::acquire_plan(Pass p, int pos, int rows, Runner *draft) {
     const int win = graph_window(p, pos, rows);
     if (win != bucket) {
 #ifdef QWENEDGE_HAS_METAL
-        if (p == Pass::Prefill && memory.metal_batch &&
+        if (p == Pass::Prefill && memory.metal_batch.active() &&
             plans.contains({p, rows}))
             recycle_prefill_plans(); // also synchronizes before detaching the scheduler
         else
@@ -139,7 +139,7 @@ Plan &Runner::acquire_plan(Pass p, int pos, int rows, Runner *draft) {
     }
     if ((target.minimum_graph_window
 #ifdef QWENEDGE_HAS_METAL
-        || memory.metal_batch
+        || memory.metal_batch.active()
 #endif
         ) && !draft &&
         (p == Pass::Prefill || (p == Pass::MtpSeed && rows > 8))) {
@@ -176,7 +176,7 @@ Plan &Runner::acquire_plan(Pass p, int pos, int rows, Runner *draft) {
     }
     PrefillShape layout;
 #ifdef QWENEDGE_HAS_METAL
-    if (p == Pass::Prefill && memory.metal_batch) {
+    if (p == Pass::Prefill && memory.metal_batch.active()) {
         // Preserve the resident kernel's reduction order without allocating
         // the final prompt window on every earlier chunk.
         layout.dense_first = pos == 0 && shape.index_budget == 2048 && memory.metal_batch.chunk_rows >= 2048;

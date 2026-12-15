@@ -70,7 +70,11 @@ struct Memory {
     // live in kv_ssd only when the target actually has an archive.
     struct MetalBatch {
         int chunk_rows = 0, group_rows = 0;
-        explicit operator bool() const { return chunk_rows > 0; }
+        // Layer-major scheduling is independent of the FP16 graph's kernel
+        // selection. In particular, a Q8 group must not change verification.
+        bool fp16_kernels = false;
+        bool active() const { return chunk_rows > 0; }
+        bool grouped_q8() const { return active() && !fp16_kernels; }
     } metal_batch;
     // One host embedding batch for the next Metal prefill group.
     std::vector<int> embedding_tokens;

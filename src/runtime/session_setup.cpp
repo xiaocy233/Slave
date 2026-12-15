@@ -377,7 +377,7 @@ void Session::State::configure_metal_batch(bool measure_growth, bool auto_slots,
                                                                                     : 1);
                 if (step > 2048 && allowance < 14'000'000'000ull) chunks = std::min(chunks, 2);
             }
-            target->memory.metal_batch = {step, step * chunks};
+            target->memory.metal_batch = {.chunk_rows = step, .group_rows = step * chunks, .fp16_kernels = true};
             if (kv_ssd) kv_ssd->enable_metal(devices, width + 1);
             // Shared hot buffers are already charged to Metal. Reserve
             // writeback, host staging and the grouped graph's CPU metadata.
@@ -398,7 +398,7 @@ void Session::State::configure_metal_batch(bool measure_growth, bool auto_slots,
     }
     if (tree_dflash && kv_ssd && !kv_ssd->metal())
         throw std::invalid_argument("DFlash tree requires the Metal QSA SSD graph");
-    if ((wide_ssd || o.require_metal_batch) && !target->memory.metal_batch)
+    if ((wide_ssd || o.require_metal_batch) && !target->memory.metal_batch.active())
         throw std::invalid_argument("Wide prefill requires the Metal FP16 QSA graph with DFlash2 or no draft");
 }
 #endif

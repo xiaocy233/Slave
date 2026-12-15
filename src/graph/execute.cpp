@@ -71,7 +71,7 @@ void Runner::prefetch_inputs(int pos, std::span<const int> tokens) {
     advise_ple(pos, tokens);
 #ifdef QWENEDGE_HAS_METAL
     auto *table = target.host_token_embedding;
-    if (memory.metal_batch && table && ggml_is_contiguous(table) && tokens.size() >= 256) {
+    if (memory.metal_batch.active() && table && ggml_is_contiguous(table) && tokens.size() >= 256) {
         memory.embedding_tokens.assign(tokens.begin(), tokens.end());
         memory.pending_embeddings = std::async(std::launch::async, [table, batch = memory.embedding_tokens] {
             std::vector<char> values;
@@ -113,7 +113,7 @@ std::vector<int> Plan::run(int pos, int back, std::span<const int> tokens, std::
         if (tokens.size()!=size_t(n)) throw std::runtime_error("Host embedding token count mismatch");
         bool prefetched = false;
 #ifdef QWENEDGE_HAS_METAL
-        const bool streamed = pass == Pass::Prefill && mem.metal_batch;
+        const bool streamed = pass == Pass::Prefill && mem.metal_batch.active();
         if (streamed && mem.pending_embeddings.valid()) {
             auto values = mem.pending_embeddings.get();
             if (std::equal(tokens.begin(), tokens.end(), mem.embedding_tokens.begin(), mem.embedding_tokens.end()) &&

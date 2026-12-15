@@ -48,7 +48,7 @@ Tensor *Plan::cache_q8(int i, Tensor *k, Tensor *v) {
 Tensor *Plan::attention(int i, Tensor *x) {
     bool shared_qsa = bool(mem.kv_ssd);
 #ifdef QWENEDGE_HAS_METAL
-    shared_qsa |= mem.metal_batch && window > s.index_budget &&
+    shared_qsa |= mem.metal_batch.fp16_kernels && window > s.index_budget &&
                   (pass == Pass::Prefill || pass == Pass::Verify);
 #endif
     if (shared_qsa && mem.layers[i].pooled_index_keys)

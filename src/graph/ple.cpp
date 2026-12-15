@@ -207,7 +207,7 @@ void Runner::advise_ple(int pos, std::span<const int> tokens) {
 #if defined(__APPLE__) && defined(QWENEDGE_HAS_METAL)
     // The direct reader already gathers every requested row while warming
     // the row cache. Keep that result for this runner's next group.
-    if (memory.metal_batch && tokens.size() >= 256 &&
+    if (memory.metal_batch.active() && tokens.size() >= 256 &&
         table->type == GGML_TYPE_IQ4_NL && ggml_is_contiguous(table)) {
         auto &batch = memory.prefetched_ple;
         batch.table = nullptr;

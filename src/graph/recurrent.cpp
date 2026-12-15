@@ -57,12 +57,12 @@ Tensor *Plan::linear(int i, Tensor *x) {
     Tensor *mixed;
     bool conv_normalized = false;
 #ifdef QWENEDGE_HAS_METAL
-    const bool forward_tree = tree_rows && mem.metal_batch;
+    const bool forward_tree = tree_rows && mem.metal_batch.fp16_kernels;
     if (devices.gpu && ((pass == Pass::Verify && slots == n) || pass == Pass::Prefill || pass == Pass::WarmPrefill) &&
         history == 3 && kernel->type == GGML_TYPE_F32 &&
         kernel->buffer && !ggml_backend_buffer_is_host(kernel->buffer) && qkv->nb[0] == sizeof(float) &&
         ggml_is_contiguous(state.conv)) {
-        const bool linear_verify = pass == Pass::Verify && !tree_rows && mem.metal_batch &&
+        const bool linear_verify = pass == Pass::Verify && !tree_rows && mem.metal_batch.fp16_kernels &&
                                 n <= 8 && qkv->nb[1] % 16 == 0 &&
                                 qkv->view_offs % 16 == 0 && s.hc > 1 && sm_device_has_ssd_linear();
         conv_normalized = d == 128 && ((slots == 1 && n >= 32) || (tree_rows && !forward_tree) || linear_verify);
@@ -114,10 +114,10 @@ Tensor *Plan::linear(int i, Tensor *x) {
                            state.updates ? mem.slots : 0, chunked,
                            prefill_scratch, tree_rows, mem.tree_tape);
         if (forward_tree) attn->op_params[10] = 1;
-        if (pass == Pass::Verify && mem.metal_batch && !tree_rows &&
+        if (pass == Pass::Verify && mem.metal_batch.fp16_kernels && !tree_rows &&
             state.updates && hv == 32 && n <= 8 && sm_device_has_ssd_linear())
             attn->op_params[11] = 1;
-        if (chunked && pass == Pass::Prefill && mem.metal_batch && hv == 32)
+        if (chunked && pass == Pass::Prefill && mem.metal_batch.fp16_kernels && hv == 32)
             attn->op_params[11] = 1;
         ggml_backend_sched_set_tensor_backend(sched, attn, devices.fast());
     } else
@@ -204,7 +204,7 @@ Tensor *Plan::linear(int i, Tensor *x) {
         auto *ow = weight(i, "ssm_out.weight");
         // The prefill projection accepts the same saturated half input
         // for a planar weight, even though its original GGUF tensor is on CPU.
-        const bool planar = pass == Pass::Prefill && mem.metal_batch &&
+        const bool planar = pass == Pass::Prefill && mem.metal_batch.fp16_kernels &&
             target.dense_plane_weights.contains(ow) && !model.projections.contains(ow) &&
             (ow->type == GGML_TYPE_Q6_K || ow->type == GGML_TYPE_Q8_0);
         const bool packed = n >= 256 && sm_device_has_mpp() &&
@@ -212,7 +212,7 @@ Tensor *Plan::linear(int i, Tensor *x) {
             ggml_is_matrix(ow) && ggml_is_contiguous(ow) &&
             (planar || (ow->type == GGML_TYPE_Q8_0 && ow->buffer && !ggml_backend_buffer_is_host(ow->buffer)));
         auto *out = metal_gate_norm(c, attn, z, weight(i, "ssm_norm.weight"), s.eps, s.hc > 1, packed);
-        if (pass == Pass::Verify && mem.metal_batch && s.hc > 1 && !tree_rows &&
+        if (pass == Pass::Verify && mem.metal_batch.fp16_kernels && s.hc > 1 && !tree_rows &&
             n <= 8 && d == 128 && hv == 32 && target.dense_plane_weights.contains(ow))
             out->op_params[9] = 1; // May fold the following BF16 pack into this gate.
         ggml_backend_sched_set_tensor_backend(sched, out, devices.fast());

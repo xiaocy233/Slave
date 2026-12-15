@@ -42,7 +42,7 @@ Tensor *Plan::ffn(int i, Tensor *x, Tensor **shared, Tensor **shared_gate) {
     // Both routers consume the same activation. The model stores each
     // 256-way router and its shared gate as one matrix, in layer order.
     // When adjacent, expose one larger matrix to the unchanged BF16 op.
-    if (pass == Pass::Verify && mem.metal_batch &&
+    if (pass == Pass::Verify && mem.metal_batch.fp16_kernels &&
         split && devices.gpu && s.hc > 1 && s.experts == 256 && n >= 3 && n <= 8 &&
         i + 1 < s.layers && split->predicts(i + 1) && split->ranks_predictions(n)) {
         auto router = [&](int layer) -> Tensor * {

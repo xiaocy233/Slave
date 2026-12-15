@@ -129,7 +129,7 @@ void Plan::dflash2() {
         auto *input = dflash_conv(c, normed, dynamic, base, x, false);
         bool vector_gather = false;
 #ifdef QWENEDGE_HAS_METAL
-        vector_gather = devices.gpu && n == 5 && !tree_proposal && source && source->metal_batch &&
+        vector_gather = devices.gpu && n == 5 && !tree_proposal && source && source->metal_batch.fp16_kernels &&
                      s.window == 2048 && s.head_dim == 128 &&
                      s.heads == 16 && s.kv_heads == 2;
 #endif
@@ -226,7 +226,7 @@ void Plan::dflash2() {
         model.mapped_dflash_codebooks.get());
 #ifdef QWENEDGE_HAS_METAL
     // The GPU selector reserves seven independent position lists.
-    const bool parallel_select = source && source->metal_batch && n >= 2 && n <= 8;
+    const bool parallel_select = source && source->metal_batch.fp16_kernels && n >= 2 && n <= 8;
     partial->op_params[12] = selected->op_params[12] = int(parallel_select);
 #endif
 #ifdef QWENEDGE_HAS_CUDA

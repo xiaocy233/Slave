@@ -299,7 +299,7 @@ void Plan::qwen4() {
 #endif
     Tensor *next_norm = nullptr;
 #ifdef QWENEDGE_HAS_METAL
-    if (pass == Pass::Prefill && mem.metal_batch &&
+    if (pass == Pass::Prefill && mem.metal_batch.active() &&
         n > (prefill_shape.dense_first ? s.index_budget : mem.metal_batch.chunk_rows))
         x = grouped_prefill(x, ple_emb);
     else
