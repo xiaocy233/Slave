@@ -1,8 +1,16 @@
-// Included in kv_ssd.cpp after LayerArchive. The worker exclusively owns
-// page metadata while the GPU graph runs. Writeback owns its own copies.
+#include "kv/archive.hpp"
+#include "backend/metal/dispatch.h"
+#include "ggml-alloc.h"
+#include <numeric>
+
+namespace qwenedge::native {
+
+using namespace kv;
+
+// Only the worker changes page metadata during GPU execution.
 struct QsaSsdStore::Metal {
-    using Layer = Impl::LayerArchive;
-    Impl &store;
+    using Layer = kv::Archive::LayerArchive;
+    kv::Archive &store;
     std::unique_ptr<sm_kv_events, decltype(&sm_kv_free)> sync{sm_kv_create(), sm_kv_free};
     Arena arena_;
     Buffer allocation;
@@ -26,7 +34,7 @@ struct QsaSsdStore::Metal {
     std::vector<PageRun> runs;
     std::unique_ptr<IoPool> sparse_readers, large_readers;
 
-    Metal(Impl &s, Devices &dev, int verify)
+    Metal(kv::Archive &s, Devices &dev, int verify)
         : store(s), arena_(arena((4 * s.qsa_layers + 8) * ggml_tensor_overhead())), views(s.layers.size()),
           verify_rows(verify) {
         if (!sync) throw std::runtime_error("Metal KV shared events unavailable");
@@ -342,8 +350,10 @@ struct QsaSsdStore::Metal {
     }
 };
 
+void QsaSsdStore::MetalDeleter::operator()(Metal *m) const { delete m; }
+
 void QsaSsdStore::enable_metal(Devices &d, int verify) {
-    metal_ = std::make_unique<Metal>(*impl_, d, verify);
+    metal_.reset(new Metal(*impl_, d, verify));
 }
 
 size_t QsaSsdStore::decode_io_headroom() const {
@@ -444,3 +454,5 @@ void QsaSsdStore::commit_verified(int pos, int count, std::span<const int> path)
     }
     m.rows = 0;
 }
+
+} // namespace qwenedge::native

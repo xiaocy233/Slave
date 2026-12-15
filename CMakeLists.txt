@@ -44,6 +44,9 @@ add_library(qwenedge_inference STATIC
     src/model/architecture.cpp
     src/offload/autotune.cpp
     src/offload/kv_ssd.cpp
+    src/offload/kv/archive.cpp
+    src/offload/kv/layer.cpp
+    src/offload/kv/gather.cpp
     src/graph/memory.cpp
     src/graph/plan.cpp
     src/graph/runner.cpp

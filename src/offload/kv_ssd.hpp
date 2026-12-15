@@ -20,9 +20,10 @@ struct QsaTileKv {
     int cap = 0;
 };
 
+namespace kv { struct Archive; }
+
 class QsaSsdStore {
   public:
-    struct Impl;
     QsaSsdStore(Devices &devices, const std::string &dir, int max_cells, int qsa_layers,
                 int total_layers, int gpu_mb, int host_mb, int max_batch_rows);
     ~QsaSsdStore();
@@ -84,13 +85,13 @@ class QsaSsdStore {
                           Tensor *k_cur, Tensor *v_cur, Tensor *all_positions, Tensor *written_dep,
                           Tensor *sel_tile, Tensor *tile_positions, int next_prefill_layer, bool last_tile);
 
-    Impl *impl() const { return impl_.get(); }
 
   private:
-    std::unique_ptr<Impl> impl_;
+    std::unique_ptr<kv::Archive> impl_;
 #ifdef QWENEDGE_HAS_METAL
     struct Metal;
-    std::unique_ptr<Metal> metal_;
+    struct MetalDeleter { void operator()(Metal *) const; };
+    std::unique_ptr<Metal, MetalDeleter> metal_;
 #endif
 };
 
