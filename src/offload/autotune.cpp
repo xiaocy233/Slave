@@ -145,14 +145,14 @@ uint64_t estimate_single_memory_vram(const Weights &w, const Shape &s, int cap, 
             const int ratio = !s.ratios.empty() ? s.ratios[global_layer] : 0;
             if (use_kv_ssd && ratio > 0) {
                 const int ring_cap = ((std::max(prefill_rows, std::max(slots, 16)) + 32 + 63) / 64) * 64;
-                const int max_groups = (cap + ratio - 1) / ratio;
-                bytes += uint64_t(s.index_dim) * uint64_t(ring_cap + max_groups) * 2ull;
+                const uint64_t max_groups = (uint64_t(cap) + uint64_t(ratio) - 1) / uint64_t(ratio);
+                bytes += uint64_t(s.index_dim) * (uint64_t(ring_cap) + max_groups) * 2ull;
             } else {
                 bytes += 2ull * uint64_t(s.kv_heads * s.head_dim) * uint64_t(cap) * 2ull;
                 if (ratio > 0) {
                     const int ring_cap = std::max(2112, ((std::max(prefill_rows, std::max(slots, 16)) + 32 + 63) / 64) * 64);
-                    const int max_groups = (cap + ratio - 1) / ratio;
-                    bytes += uint64_t(s.index_dim) * uint64_t(ring_cap + max_groups) * 2ull;
+                    const uint64_t max_groups = (uint64_t(cap) + uint64_t(ratio) - 1) / uint64_t(ratio);
+                    bytes += uint64_t(s.index_dim) * (uint64_t(ring_cap) + max_groups) * 2ull;
                 }
             }
         }

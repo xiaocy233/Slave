@@ -14,7 +14,7 @@ inline int kv_window(int capacity, int end) {
     end = std::min(end, capacity);
     int window = std::min(256, capacity);
     while (window < end)
-        window = std::min(capacity, window * 2);
+        window = window > capacity / 2 ? capacity : window * 2;
     return window;
 }
 } // namespace qwenedge::native

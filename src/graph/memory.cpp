@@ -113,7 +113,7 @@ Memory::Memory(Devices &d, const Weights &w, const Shape &s, const qwenedge_call
             } else if (kv_ssd && ratio > 0) {
                 kv_ssd->init_layer(global_layer, s.head_dim, s.kv_heads, s.index_budget);
                 const int ring_cap = ((std::max(cfg.prefill_rows, std::max(slots, 16)) + 32 + 63) / 64) * 64;
-                const int max_groups = (cap + ratio - 1) / ratio;
+                const int64_t max_groups = (int64_t(cap) + ratio - 1) / ratio;
                 l.index_keys = ggml_new_tensor_2d(a, GGML_TYPE_F16, s.index_dim, ring_cap);
                 l.pooled_index_keys = ggml_new_tensor_2d(a, GGML_TYPE_F16, s.index_dim, max_groups);
             } else {
@@ -130,14 +130,14 @@ Memory::Memory(Devices &d, const Weights &w, const Shape &s, const qwenedge_call
 #if defined(QWENEDGE_HAS_CUDA) || defined(QWENEDGE_HAS_METAL)
                     if (d.gpu && !any_host) {
                         const int ring_cap = std::max(2112, ((std::max(cfg.prefill_rows, std::max(slots, 16)) + 32 + 63) / 64) * 64);
-                        const int max_groups = (cap + ratio - 1) / ratio;
+                        const int64_t max_groups = (int64_t(cap) + ratio - 1) / ratio;
                         l.index_keys = ggml_new_tensor_2d(a, GGML_TYPE_F16, s.index_dim, ring_cap);
                         l.pooled_index_keys = ggml_new_tensor_2d(a, GGML_TYPE_F16, s.index_dim, max_groups);
                     } else
 #endif
                     {
                         l.index_keys =
-                            ggml_new_tensor_2d(a, GGML_TYPE_F16, s.index_dim, (cap + ratio - 1) / ratio * ratio);
+                            ggml_new_tensor_2d(a, GGML_TYPE_F16, s.index_dim, ((int64_t(cap) + ratio - 1) / ratio) * ratio);
                     }
                 }
             }

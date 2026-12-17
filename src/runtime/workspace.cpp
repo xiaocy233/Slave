@@ -154,7 +154,7 @@ void Session::State::reserve_q4_context(int required, int prefill) {
         }
         return;
     }
-    const int cap = std::min(o.context, std::max(old, ((required + 255) / 256) * 256));
+    const int cap = int(std::min<int64_t>(o.context, std::max<int64_t>(old, ((int64_t(required) + 255) / 256) * 256)));
     const int next_rows = std::max(rows, allocated_prefill);
     const bool has_draft = bool(draft);
     release_plans();
@@ -244,7 +244,7 @@ int Session::State::prepare_prefill(int prompt, int limit) {
     }
 #endif
     if (grow_q4_context)
-        reserve_q4_context(std::min(o.context, prompt + limit + width), prompt - position);
+        reserve_q4_context(int(std::min<int64_t>(o.context, int64_t(prompt) + limit + width)), prompt - position);
     else if (split && trim_experts_above) {
         const int rows = std::min(o.prefill_rows, prompt - position);
         if (rows > expert_workspace_rows) {
@@ -268,13 +268,13 @@ void Session::State::prepare_decode(int end, const RoundModes &modes, int resume
     if (split && devices.gpu) {
         size_t extra_state_bytes = 0;
         if (grow_q4_context && target->memory.capacity > 0 && target->memory.capacity < o.context) {
-            const int needed_ctx = std::min(o.context, end + width);
+            const int needed_ctx = int(std::min<int64_t>(o.context, int64_t(end) + width));
             if (needed_ctx > target->memory.capacity) {
                 const size_t cur_state =
                     (target->memory.fast_buffer ? ggml_backend_buffer_get_size(target->memory.fast_buffer.get()) : 0) +
                     (draft && draft->memory.fast_buffer ? ggml_backend_buffer_get_size(draft->memory.fast_buffer.get())
                                                         : 0);
-                const int next_cap = std::min(o.context, ((needed_ctx + 255) / 256) * 256);
+                const int next_cap = int(std::min<int64_t>(o.context, ((int64_t(needed_ctx) + 255) / 256) * 256));
                 extra_state_bytes = (cur_state * size_t(next_cap - target->memory.capacity)) /
                                     size_t(std::max(1, target->memory.capacity));
             }

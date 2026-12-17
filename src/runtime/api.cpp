@@ -32,7 +32,7 @@ template <class Work> int checked(char *error, size_t capacity, Work work) {
     return 1;
 }
 qwenedge::GenerationOptions options(const qwenedge_options *p, const qwenedge_runtime_options *runtime) {
-    if (!p || !p->model || !*p->model || p->context < 16 || p->context > 262144 || p->threads < 1 ||
+    if (!p || !p->model || !*p->model || p->context < 16 || p->threads < 1 ||
         p->threads > 1024 || p->draft_tokens < -1 || p->draft_tokens > 15 || p->gpu_layers < -1 ||
         p->gpu_layers > 1000 || p->gpu_experts < -1 || p->gpu_experts > 1024 ||
         (!p->draft_tokens && p->draft && *p->draft))
@@ -54,7 +54,7 @@ qwenedge::GenerationOptions options(const qwenedge_options *p, const qwenedge_ru
         if (runtime->struct_size < sizeof(qwenedge_runtime_options) || runtime->expert_prefetch < 0 ||
             runtime->expert_prefetch > 1024 || runtime->cpu_expert_cap < 0 || runtime->cpu_expert_cap > 1024 ||
             runtime->expert_threads < 0 || runtime->expert_threads > 1024 || runtime->prefill_rows < 1 ||
-            runtime->prefill_rows > 262144 || runtime->mtp_vocab_tiles < -1 || runtime->mtp_vocab_tiles > 2048)
+            runtime->mtp_vocab_tiles < -1 || runtime->mtp_vocab_tiles > 2048)
             throw std::invalid_argument("Invalid extended runtime options");
         o.prefetch = runtime->expert_prefetch;
         o.cpu_expert_cap = runtime->cpu_expert_cap;

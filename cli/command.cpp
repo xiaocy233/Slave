@@ -330,9 +330,9 @@ int gguf_command(int argc, char **argv) {
             o.mtp_tiles_explicit = true;
         }
         else if (key == "--tokens")
-            o.tokens = integer(v, 1, 262144);
+            o.tokens = integer(v, 1, std::numeric_limits<int>::max());
         else if (key == "--ctx")
-            o.context = integer(v, 16, 262144);
+            o.context = integer(v, 16, std::numeric_limits<int>::max());
         else if (key == "--threads") {
             o.threads = integer(v, 1, 1024);
             o.threads_explicit = true;
@@ -532,7 +532,7 @@ int autotune_command(int argc, char **argv, int first_arg) {
             opts.base.prompt.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
         }
         else if (key == "--ctx")
-            opts.base.context = integer(v, 256, 262144);
+            opts.base.context = integer(v, 256, std::numeric_limits<int>::max());
         else if (key == "--ubatch")
             opts.base.prefill_rows = integer(v, 1, 2048);
         else if (key == "--tokens")
