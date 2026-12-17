@@ -249,11 +249,14 @@ ggml_tensor *metal_qsa_update_index_keys(ggml_context *c, ggml_tensor *k_raw, gg
 }
 ggml_tensor *metal_ssd_qsa_scores(ggml_context *c, ggml_tensor *pool, ggml_tensor *queries,
                                   ggml_tensor *positions, ggml_tensor *dependency) {
+    GGML_ASSERT(queries->ne[0] == 128 && queries->ne[1] == 4 * positions->ne[0]);
     if (positions->ne[0] < 16) {
-        GGML_ASSERT(queries->ne[0] == 128 && queries->ne[1] == 4 * positions->ne[0]);
+        GGML_ASSERT(queries->type == GGML_TYPE_F32);
         queries = ggml_pad(c, queries, 0, 64 - int(queries->ne[1]), 0, 0);
     }
-    return op(c, SM_SSD_QSA_SCORES, GGML_TYPE_F32, pool->ne[1], positions->ne[0], 1,
+    if (queries->type != GGML_TYPE_F16)
+        queries = ggml_cast(c, queries, GGML_TYPE_F16);
+    return op(c, SM_SSD_QSA_SCORES, GGML_TYPE_F16, pool->ne[1], positions->ne[0], 1,
               {pool, queries, positions, dependency});
 }
 ggml_tensor *metal_qsa_relu_sum(ggml_context *c, ggml_tensor *scores, int groups, int heads, int rows) {
@@ -271,7 +274,7 @@ ggml_tensor *metal_qsa_select_cells(ggml_context *c, ggml_tensor *scores, ggml_t
     t->op_params[8] = top;
     t->op_params[9] = ssd_index;
     GGML_ASSERT(!ssd_index || (n_sel == 2080 && pool == 4 && top == 512 &&
-                scores->ne[0] <= 65536 && ggml_is_contiguous(scores)));
+                ggml_is_contiguous(scores)));
     return t;
 }
 // The verification mailbox has one writer and is consumed only after its
@@ -292,15 +295,21 @@ ggml_tensor *metal_ssd_publish_selection(ggml_context *c, ggml_tensor *selection
 static ggml_tensor *ensure_prefill_scratch(ggml_context *, ggml_tensor *&, size_t);
 ggml_tensor *metal_ssd_qsa_tiled(ggml_context *c, ggml_tensor *pool, ggml_tensor *queries,
                                   ggml_tensor *positions, ggml_tensor *dependency, ggml_tensor *&scratch) {
-    constexpr int tile = 256;
     const auto n = positions->ne[0], blocks = pool->ne[1];
+    // Cap FP16 score scratch at 64 MiB while keeping power-of-2 row tiles >= 16.
+    int tile = 256;
+    constexpr int64_t kMaxScoreBytes = 64ll << 20;
+    while (tile > 16 && int64_t(tile) * blocks * int64_t(sizeof(ggml_fp16_t)) > kMaxScoreBytes)
+        tile /= 2;
     // Short final tiles may use GGML's vector reduction in the previous graph.
-    if (n <= tile || (n % tile != 0 && n % tile < 16) || blocks <= 256 || blocks > 65536 ||
+    if (n <= tile || (n % tile != 0 && n % tile < 16) || blocks <= 256 ||
         blocks % 64 || pool->type != GGML_TYPE_F16 || pool->ne[0] != 128 || !ggml_is_contiguous(pool) ||
-        queries->type != GGML_TYPE_F32 || queries->ne[0] != 128 || queries->ne[1] != n * 4 ||
+        queries->type != GGML_TYPE_F16 || queries->ne[0] != 128 || queries->ne[1] != n * 4 ||
         !ggml_is_contiguous(queries) || positions->type != GGML_TYPE_I32 || !ggml_is_contiguous(positions) ||
         !sm_device_has_ssd_qsa()) return nullptr;
-    auto *scores = ensure_prefill_scratch(c, scratch, blocks * tile * sizeof(float));
+    const size_t score_bytes = size_t(blocks) * size_t(tile) * sizeof(ggml_fp16_t);
+    const size_t cmax_bytes = size_t(blocks / 64) * size_t(tile) * sizeof(ggml_fp16_t);
+    auto *scores = ensure_prefill_scratch(c, scratch, score_bytes + cmax_bytes);
     auto *t = op(c, SM_SSD_QSA_TILED, GGML_TYPE_I32, 2080, n, 1,
                  {pool, queries, positions, scores, dependency});
     t->op_params[7] = tile;

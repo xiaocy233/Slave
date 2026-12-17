@@ -197,6 +197,7 @@ void MetalExperts::handle_job(const sm_dispatched_job &dj) {
         int miss_slots[64];
         uint32_t miss_masks[64];
         int num_miss = 0;
+        bool need_prefetch_wait = false;
         if (raw_stage1_misses > 0) {
             for (int r = 0; r < active_map_rows; ++r) {
                 for (int k = 0; k < 8; ++k) {
@@ -204,8 +205,11 @@ void MetalExperts::handle_job(const sm_dispatched_job &dj) {
                     if (stage1_hit[j]) continue;
                     const int slot = l.lookup[ids[j]];
                     dj.routed_out[j] = slot;
-                    if (slot >= 0)
+                    if (slot >= 0) {
+                        if (n_in_flight > 0 && has_slot(in_flight_ids, n_in_flight, slot))
+                            need_prefetch_wait = true;
                         pack_dedup_job(num_miss, miss_slots, miss_masks, slot, r, k, rows);
+                    }
                 }
             }
         }
@@ -221,30 +225,33 @@ void MetalExperts::handle_job(const sm_dispatched_job &dj) {
         Layer *deferred_pref = nullptr;
         if (!pref_in_flight && l.demand_transfers.empty()) {
             bool launched = false;
-            if (dj.pred_mode) {
-                if (Layer *nx = plan_next_prefetch(l, pred_ids, live, 2)) {
+            if (dj.pred_mode && prefetcher->is_idle()) {
+                if (Layer *nx = plan_next_prefetch(l, pred_ids, live, 1)) {
                     prefetcher->submit(*nx);
                     launched = true;
                 }
             }
             if (!launched && l.index + 2 < int(layers.size()))
-                warm_hot_layer_async(2, /*free_only=*/true, l.index + 2);
+                warm_hot_layer_async(6, /*free_only=*/true, l.index + 2);
+            sm_storage_signal_done(storage.get(), dj.seq);
         } else {
             if (!l.demand_transfers.empty()) {
                 DemandLoadCtx dctx{shard_files, l};
                 pool.run(l.demand_transfers.size() * 3, load_demand_matrix, &dctx);
                 l.finish_demand_gpu_map();
             }
-            if (pref_in_flight) {
+            if (pref_in_flight && need_prefetch_wait) {
                 l.finish_prefetch_gpu_map();
             }
-            if (dj.pred_mode)
-                deferred_pref = plan_next_prefetch(l, pred_ids, live, 2);
+            sm_storage_signal_done(storage.get(), dj.seq);
+            if (dj.pred_mode && l.demand_transfers.empty() && prefetcher->is_idle()) {
+                if (!l.is_prefetch_busy() && !l.prefetch_transfers.empty())
+                    l.finish_prefetch_gpu_map();
+                deferred_pref = plan_next_prefetch(l, pred_ids, live, 1);
+                if (deferred_pref)
+                    prefetcher->submit(*deferred_pref);
+            }
         }
-
-        sm_storage_signal_done(storage.get(), dj.seq);
-        if (deferred_pref)
-            prefetcher->submit(*deferred_pref);
         return;
     }
 

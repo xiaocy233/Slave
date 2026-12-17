@@ -32,6 +32,10 @@ struct QsaSsdStore::Metal {
     std::vector<int32_t> mapping;
     std::vector<uint8_t> pinned;
     std::vector<PageRun> runs;
+    struct MissSlot { uint32_t page, slot; };
+    struct CoalescedRun { uint32_t begin, count, first_item, num_items; bool direct; };
+    std::vector<MissSlot> miss_slots;
+    std::vector<CoalescedRun> cruns;
     std::unique_ptr<IoPool> sparse_readers, large_readers;
 
     Metal(kv::Archive &s, Devices &dev, int verify)
@@ -70,6 +74,8 @@ struct QsaSsdStore::Metal {
         pages.reserve(bound);
         misses.reserve(bound);
         runs.reserve(bound);
+        miss_slots.reserve(bound);
+        cruns.reserve(bound);
         allocation.reset(ggml_backend_alloc_ctx_tensors(arena_.get(), dev.fast()));
         if (!allocation) throw std::bad_alloc();
         ggml_backend_buffer_clear(allocation.get(), 0);
@@ -196,7 +202,8 @@ struct QsaSsdStore::Metal {
         std::iota(target, target + rows, base + pos - first);
         pages.clear();
         misses.clear();
-        runs.clear();
+        miss_slots.clear();
+        cruns.clear();
         // A one-off selection should not evict pages used on many
         // consecutive rounds. Earn up to three CLOCK passes on real reuse.
         constexpr uint8_t max_credit = 3;
@@ -260,16 +267,32 @@ struct QsaSsdStore::Metal {
                 std::memcpy(l.hot_data + slot * l.stride, pending, l.stride);
                 continue;
             }
-            if (!runs.empty() && runs.back().begin + runs.back().count == page &&
-                runs.back().staging + runs.back().count == slot)
-                ++runs.back().count;
-            else
-                runs.push_back({page, 1, slot});
+            miss_slots.push_back({page, uint32_t(slot)});
+        }
+        // Coalesce adjacent and near-adjacent disk pages even when CLOCK
+        // assigns non-contiguous hot slots, reducing small random preads.
+        const uint32_t max_gap = std::min<uint32_t>(uint32_t(store.gap_pages), 4u);
+        constexpr uint32_t max_span = 32;
+        for (size_t k = 0; k < miss_slots.size(); ++k) {
+            const auto &ms = miss_slots[k];
+            if (!cruns.empty()) {
+                auto &r = cruns.back();
+                const uint32_t prev_end = r.begin + r.count;
+                if (ms.page >= prev_end && ms.page - prev_end <= max_gap && (ms.page - r.begin + 1) <= max_span) {
+                    const uint32_t delta = ms.page - r.begin;
+                    r.direct = r.direct && (ms.page == prev_end) &&
+                               (ms.slot == miss_slots[r.first_item].slot + delta);
+                    r.count = delta + 1;
+                    ++r.num_items;
+                    continue;
+                }
+            }
+            cruns.push_back({ms.page, 1, uint32_t(k), 1, true});
         }
         // Slot assignment is complete. Translating addresses does not touch
         // the KV payload. Give this work to the first idle reader after all
         // file ranges have been claimed, while outstanding reads finish.
-        const bool map_in_pool = !grouped && runs.size() > 1;
+        const bool map_in_pool = !grouped && cruns.size() > 1;
         auto translate = [&] {
             for (int j = 0; j < rows * width; ++j) {
                 const int id = ids[j];
@@ -277,21 +300,33 @@ struct QsaSsdStore::Metal {
             }
             for (auto page : pages) mapping[page] = -1;
         };
-        if (!runs.empty()) {
-            // File reads have widely differing latency even for adjacent
-            // slots. Let each available reader claim a single run at a time.
-            // Extra readers only pay off on larger sparse batches. Leave
-            // sequential prefill and small jobs on the original pool.
-            const bool wide = runs.size() >= 32;
-            const bool large = runs.size() >= 128;
+        if (!cruns.empty()) {
+            // Preserve high NVMe queue depth on large sparse batches even after
+            // coalescing reduces cruns.size().
+            const bool wide = cruns.size() >= 16 || miss_slots.size() >= 32;
+            const bool large = cruns.size() >= 64 || miss_slots.size() >= 128;
             auto &pool = large ? large_readers : sparse_readers;
             if (wide && !pool) pool = std::make_unique<IoPool>(large ? 32 : 16, /*direct_wake=*/large);
             auto &readers = wide ? *pool : store.io_pool;
-            readers.run(runs.size() + size_t(map_in_pool), [&](size_t j) {
-                if (j == runs.size()) return translate();
-                const auto &r = runs[j];
-                l.file.transfer(false, uint64_t(r.begin) * l.stride, l.hot_data + r.staging * l.stride,
-                                r.count * l.stride);
+            readers.run(cruns.size() + size_t(map_in_pool), [&](size_t j) {
+                if (j == cruns.size()) return translate();
+                const auto &r = cruns[j];
+                if (r.direct) {
+                    const uint32_t dst_slot = miss_slots[r.first_item].slot;
+                    l.file.transfer(false, uint64_t(r.begin) * l.stride,
+                                    l.hot_data + size_t(dst_slot) * l.stride,
+                                    size_t(r.count) * l.stride);
+                } else {
+                    thread_local AlignedBytes tls_buf;
+                    const size_t bytes = size_t(r.count) * l.stride;
+                    tls_buf.reserve(bytes);
+                    l.file.transfer(false, uint64_t(r.begin) * l.stride, tls_buf.data, bytes);
+                    for (uint32_t idx = 0; idx < r.num_items; ++idx) {
+                        const auto &ms = miss_slots[r.first_item + idx];
+                        std::memcpy(l.hot_data + size_t(ms.slot) * l.stride,
+                                    tls_buf.data + size_t(ms.page - r.begin) * l.stride, l.stride);
+                    }
+                }
             });
         }
         if (grouped) {
@@ -374,9 +409,13 @@ size_t QsaSsdStore::decode_io_headroom() const {
         if (l->index_budget && full > l->host_slots)
             cold += (full - l->host_slots) * l->stride;
     }
-    // Leave room for the cold archive when it fits. The caller also
-    // caps this at 10% of its budget so long prompts retain expert slots.
-    return std::min(size_t(1536) << 20, cold);
+    // Leave room for the cold archive when it fits. When a large pinned hot KV
+    // cache is already configured (>= 1 GiB), reduce redundant OS-cache reserve
+    // so Decode retains high resident expert slots without idle memory headroom.
+    const size_t cap_headroom = metal_->store.host_budget >= (size_t(1536) << 20)
+                                    ? (size_t(512) << 20)
+                                    : (size_t(1536) << 20) - std::min(size_t(1024) << 20, metal_->store.host_budget / 2);
+    return std::min(cap_headroom, cold);
 }
 void *QsaSsdStore::events() const {
     return metal_->sync.get();

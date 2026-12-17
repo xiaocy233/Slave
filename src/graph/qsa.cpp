@@ -229,22 +229,29 @@ Tensor *Plan::qsa_select(int i, Tensor *x, Tensor *index_dep) {
 
     int rank_tile = groups > 16384 ? 32 : 64;
 #ifdef QWENEDGE_HAS_METAL
-    // Five linear rows have 20 index queries, using the same MM reduction
-    // geometry as prefill. Shorter verifies can dispatch MV instead. A tree
-    // also needs the per-branch correction below and is not monotonic.
-    const bool linear_five = pass == Pass::Verify && !tree_verification && n == 5;
-    const bool fast_index = ((pass == Pass::Prefill && n >= 16) || linear_five) &&
+    // Linear verify with 5..16 rows has 20..64 index queries, using the same MM
+    // reduction geometry as prefill. Shorter verifies can dispatch MV instead.
+    // A tree also needs the per-branch correction below and is not monotonic.
+    const bool linear_fast = pass == Pass::Verify && !tree_verification && n >= 5 && n <= 16;
+    const bool fast_index = ((pass == Pass::Prefill && n >= 16) || linear_fast) &&
                             mem.metal_batch.fp16_kernels &&
                             d == 128 && heads == 4 && top == 512 && r == 4 &&
-                            groups % 64 == 0 && groups <= 65536 && q->type == GGML_TYPE_F32 &&
+                            groups % 64 == 0 && q->type == GGML_TYPE_F32 &&
                             ggml_is_contiguous(q) && sm_device_has_mpp() && sm_device_has_ssd_qsa();
-    if (fast_index) rank_tile = 256;
+    if (fast_index) {
+        rank_tile = 256;
+        constexpr int64_t kMaxScoreBytes = 64ll << 20;
+        while (rank_tile > 16 && int64_t(rank_tile) * int64_t(groups) * int64_t(sizeof(ggml_fp16_t)) > kMaxScoreBytes)
+            rank_tile /= 2;
+    }
 #endif
     auto select_tile = [&](Tensor *q_flat, Tensor *pos_tile, int rows) -> Tensor * {
 #ifdef QWENEDGE_HAS_METAL
-        if (fast_index && (rows >= 16 || linear_five)) {
+        if (fast_index && (rows >= 16 || linear_fast || pass == Pass::Prefill)) {
             auto *scores = metal_ssd_qsa_scores(c, pooled, q_flat, pos_tile, index_dep);
-            if (linear_five) ggml_backend_sched_set_tensor_backend(sched, scores->src[1], devices.fast());
+            ggml_backend_sched_set_tensor_backend(sched, scores->src[1], devices.fast());
+            if (rows < 16 && scores->src[1]->src[0])
+                ggml_backend_sched_set_tensor_backend(sched, scores->src[1]->src[0], devices.fast());
             auto *sel = metal_qsa_select_cells(c, scores, pos_tile, n_sel, r, top, nullptr, true);
             ggml_backend_sched_set_tensor_backend(sched, scores, devices.fast());
             ggml_backend_sched_set_tensor_backend(sched, sel, devices.fast());
@@ -274,7 +281,7 @@ Tensor *Plan::qsa_select(int i, Tensor *x, Tensor *index_dep) {
             // Keep the small-row score reduction used by verification, but
             // use the parallel cutoff and stable compaction for both layouts.
             const bool parallel_verify = pass == Pass::Verify && mem.metal_batch.fp16_kernels &&
-                                    r == 4 && top == 512 && groups <= 65536 && ggml_is_contiguous(total) &&
+                                    r == 4 && top == 512 && ggml_is_contiguous(total) &&
                                     sm_device_has_mpp() && sm_device_has_ssd_qsa();
             auto *sel = metal_qsa_select_cells(c, total, pos_tile, n_sel, r, top, index_dep, parallel_verify);
             ggml_backend_sched_set_tensor_backend(sched, sel, devices.fast());
@@ -297,7 +304,9 @@ Tensor *Plan::qsa_select(int i, Tensor *x, Tensor *index_dep) {
         auto *q2 = ggml_reshape_2d(c, q, d, heads * n);
 #ifdef QWENEDGE_HAS_METAL
         if (fast_index && pass == Pass::Prefill) {
-            if (auto *sel = metal_ssd_qsa_tiled(c, pooled, q2, positions, index_dep, prefill_scratch)) {
+            auto *qf16 = ggml_cast(c, q2, GGML_TYPE_F16);
+            if (auto *sel = metal_ssd_qsa_tiled(c, pooled, qf16, positions, index_dep, prefill_scratch)) {
+                ggml_backend_sched_set_tensor_backend(sched, qf16, devices.fast());
                 ggml_backend_sched_set_tensor_backend(sched, sel, devices.fast());
                 return sel;
             }

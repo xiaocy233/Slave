@@ -491,7 +491,7 @@ static bool ssd_moe_transfer(id<MTLDevice> device) {
     });
     return ssd_scatter && ssd_combine;
 }
-static id<MTLComputePipelineState> ssd_scores, ssd_select, ssd_select_prefill, ssd_select_wide, ssd_gate_act;
+static id<MTLComputePipelineState> ssd_scores, ssd_scores_128, ssd_select, ssd_select_prefill, ssd_select_wide, ssd_select_wide_f16, ssd_gate_act;
 static id<MTLComputePipelineState> ssd_gate_bf16;
 extern "C" bool sm_device_has_ssd_qsa(void) {
     static dispatch_once_t once;
@@ -504,6 +504,9 @@ extern "C" bool sm_device_has_ssd_qsa(void) {
             id<MTLLibrary> lib = [device newLibraryWithSource:@(qwenedge_ssd_qsa) options:opts error:&err];
             id<MTLFunction> fn = [lib newFunctionWithName:@"sm_ssd_qsa_scores"];
             if (fn) ssd_scores = [device newComputePipelineStateWithFunction:fn error:&err];
+            id<MTLFunction> fn128 = [lib newFunctionWithName:@"sm_ssd_qsa_scores_128"];
+            if (fn128) ssd_scores_128 = [device newComputePipelineStateWithFunction:fn128 error:&err];
+            [fn128 release];
             id<MTLFunction> select = [lib newFunctionWithName:@"sm_ssd_qsa_select"];
             if (select) ssd_select = [device newComputePipelineStateWithFunction:select error:&err];
             if (!ssd_scores || !ssd_select)
@@ -520,6 +523,15 @@ extern "C" bool sm_device_has_ssd_qsa(void) {
                     [pso release];
             }
             [wide release];
+            id<MTLFunction> wide_f16 = [lib newFunctionWithName:@"sm_ssd_qsa_select_wide_f16"];
+            if (wide_f16) {
+                auto pso = [device newComputePipelineStateWithFunction:wide_f16 error:&err];
+                if (pso.threadExecutionWidth == 32 && pso.maxTotalThreadsPerThreadgroup >= 1024)
+                    ssd_select_wide_f16 = pso;
+                else
+                    [pso release];
+            }
+            [wide_f16 release];
             id<MTLFunction> gate = [lib newFunctionWithName:@"sm_ssd_gate_act"];
             if (gate) ssd_gate_act = [device newComputePipelineStateWithFunction:gate error:&err];
             [gate release];
@@ -533,7 +545,7 @@ extern "C" bool sm_device_has_ssd_qsa(void) {
             [device release];
         }
     });
-    return ssd_scores && ssd_select;
+    return ssd_scores && ssd_select && ssd_select_prefill;
 }
 extern "C" bool sm_device_has_ssd_gate(void) {
     return sm_device_has_ssd_qsa() && ssd_gate_act;
@@ -792,49 +804,58 @@ extern "C" void qwenedge_metal_encode(ggml_metal_encoder_t encoder, const ggml_t
         // writes straight to its final range, avoiding a tree of concatenations.
         const uint32_t tile = t->op_params[7], blocks = uint32_t(t->src[0]->ne[1]);
         const auto &scores = b[4];
+        const size_t cmax_offs = scores.offs + size_t(blocks) * size_t(tile) * sizeof(uint16_t);
         // Large Prefill batches already expose enough parallel rows at
         // short windows. Use the wide selector only on long score rows.
-        const bool wide = ssd_select_wide && blocks >= 32768;
+        const bool wide = ssd_select_wide_f16 && blocks >= 32768;
         for (uint32_t start = 0; start < t->ne[1]; start += tile) {
             const uint32_t rows = MIN(tile, uint32_t(t->ne[1]) - start);
-            const uint32_t size[] = {blocks, rows};
+            const uint32_t size[] = {blocks, rows, 1u, 0u};
+            const uint32_t sel_args[] = {blocks, 1u};
             const size_t pos = b[3].offs + start * sizeof(int32_t);
             if (start) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-            [enc setComputePipelineState:ssd_scores];
+            [enc setComputePipelineState:(ssd_scores_128 && rows >= 32) ? ssd_scores_128 : ssd_scores];
             [enc setBuffer:(id<MTLBuffer>)scores.metal offset:scores.offs atIndex:0];
             [enc setBuffer:(id<MTLBuffer>)b[1].metal offset:b[1].offs atIndex:1];
             [enc setBuffer:(id<MTLBuffer>)b[2].metal offset:b[2].offs + start * 4 * t->src[1]->nb[1] atIndex:2];
             [enc setBuffer:(id<MTLBuffer>)b[3].metal offset:pos atIndex:3];
-            [enc setBytes:size length:sizeof(size) atIndex:4];
-            [enc dispatchThreadgroups:MTLSizeMake(blocks/64, (rows+15)/16, 1)
+            [enc setBytes:size length:16 atIndex:4];
+            [enc setBuffer:(id<MTLBuffer>)scores.metal offset:cmax_offs atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake(blocks/64, (rows+63)/64, 1)
                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-            [enc setComputePipelineState:wide ? ssd_select_wide : (ssd_select_prefill ?: ssd_select)];
+            [enc setComputePipelineState:wide ? ssd_select_wide_f16 : ssd_select_prefill];
             [enc setBuffer:(id<MTLBuffer>)b[0].metal offset:b[0].offs + start * t->nb[1] atIndex:0];
             [enc setBuffer:(id<MTLBuffer>)scores.metal offset:scores.offs atIndex:1];
             [enc setBuffer:(id<MTLBuffer>)b[3].metal offset:pos atIndex:2];
-            [enc setBytes:&blocks length:sizeof(blocks) atIndex:3];
+            [enc setBytes:sel_args length:sizeof(sel_args) atIndex:3];
+            [enc setBuffer:(id<MTLBuffer>)scores.metal offset:cmax_offs atIndex:4];
             [enc dispatchThreadgroups:MTLSizeMake(rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(wide ? 1024 : 256, 1, 1)];
         }
         return;
     }
     if (op == SM_QSA_SELECT_CELLS && t->op_params[9]) {
         const uint32_t stride = uint32_t(t->src[0]->ne[0]);
-        const bool wide = ssd_select_wide && stride >= 32768;
-        [enc setComputePipelineState:wide ? ssd_select_wide : ssd_select];
+        const uint32_t sel_args[] = {stride, 0u};
+        const bool is_f16 = t->src[0]->type == GGML_TYPE_F16;
+        const bool wide = (is_f16 ? ssd_select_wide_f16 : ssd_select_wide) && stride >= 32768;
+        [enc setComputePipelineState:is_f16 ? (wide ? ssd_select_wide_f16 : ssd_select_prefill)
+                                            : (wide ? ssd_select_wide : ssd_select)];
         for (int i = 0; i < 3; ++i)
             [enc setBuffer:(id<MTLBuffer>)b[i].metal offset:b[i].offs atIndex:i];
-        [enc setBytes:&stride length:sizeof(stride) atIndex:3];
+        [enc setBytes:sel_args length:sizeof(sel_args) atIndex:3];
+        [enc setBuffer:(id<MTLBuffer>)b[1].metal offset:b[1].offs atIndex:4];
         [enc dispatchThreadgroups:MTLSizeMake(t->ne[1], 1, 1) threadsPerThreadgroup:MTLSizeMake(wide ? 1024 : 256, 1, 1)];
         return;
     }
     if (op == SM_SSD_QSA_SCORES) {
-        uint32_t size[] = {uint32_t(t->ne[0]), uint32_t(t->ne[1])};
+        const uint32_t size[] = {uint32_t(t->ne[0]), uint32_t(t->ne[1]), 0u, 0u};
         [enc setComputePipelineState:ssd_scores];
         for (int i = 0; i <= 3; ++i)
             [enc setBuffer:(id<MTLBuffer>)b[i].metal offset:b[i].offs atIndex:i];
-        [enc setBytes:size length:sizeof(size) atIndex:4];
-        [enc dispatchThreadgroups:MTLSizeMake(size[0]/64, (size[1]+15)/16, 1)
+        [enc setBytes:size length:16 atIndex:4];
+        [enc setBuffer:(id<MTLBuffer>)b[0].metal offset:b[0].offs atIndex:5];
+        [enc dispatchThreadgroups:MTLSizeMake(size[0]/64, (size[1]+63)/64, 1)
             threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         return;
     }

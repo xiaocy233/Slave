@@ -44,6 +44,8 @@ void MetalExperts::finish_seed(int bank) {
             l.pool_ref->owners[slot] = {int16_t(l.index), int16_t(cold[i])};
         }
     }
+    for (int e = 0; e < kSeedExperts && e < int(l.prefill_hits.size()); ++e)
+        l.prefill_hits[e] += hits[e];
     pending.layer = nullptr;
 }
 

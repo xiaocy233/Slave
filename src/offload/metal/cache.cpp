@@ -106,7 +106,7 @@ void MetalExperts::plan_layer_cache(Layer &l, const int *ids, int map_rows, int 
                 if(!tracked || *tracked!=uint32_t(slot))throw std::runtime_error("Expert ARC mapping mismatch: layer="+
                     std::to_string(l.index)+" expert="+std::to_string(e)+" actual="+std::to_string(slot)+
                     " tracked="+std::to_string(tracked?int(*tracked):-1)+" predict="+std::to_string(predict));
-                arc.touch(slot,serial,predict);
+                arc.touch(slot,serial,predict || credit[e]==0);
             }
         }
         for(int p=0;p<n_pinned;++p)if(pinned_list[p]>=0)arc.touch(pinned_list[p],serial,true);
@@ -117,8 +117,7 @@ void MetalExperts::plan_layer_cache(Layer &l, const int *ids, int map_rows, int 
         std::vector<int> missing;
         for(int ti=0;ti<n_touched;++ti){const int e=touched[ti];if(l.lookup[e]>=0)continue;
             const int rank=first[e]%top;
-            const bool recent=l.last_routed[e]>0 && l.last_routed[e]==l.epoch;
-            if(predict && !(votes[e]>=2 || rank<3 || (recent&&rank<4)))continue;
+            if(predict && !(votes[e]>=2 || (first[e]<2*top && rank<2)))continue;
             missing.push_back(e);
         }
         if(predict){
@@ -143,7 +142,8 @@ void MetalExperts::plan_layer_cache(Layer &l, const int *ids, int map_rows, int 
             for(int slot=0;slot<sp.slots_count;++slot)
                 available|=sp.owners[slot].layer<0 || !arc.pinned(slot,serial);
             if(!available && predict)break;
-            const int dst=int(arc.claim((uint64_t(l.index)<<32)|uint32_t(e),serial,predict));
+            const bool transient=predict || credit[e]==0;
+            const int dst=int(arc.claim((uint64_t(l.index)<<32)|uint32_t(e),serial,transient));
             const auto old=sp.owners[dst];
             if(old.layer>=0){auto&ol=*layers[old.layer];ol.lookup[old.expert]=-1;
                 if(ol.gpu_lookup)ol.gpu_lookup[old.expert]=-1;--ol.owned_slots;}
@@ -170,6 +170,18 @@ void MetalExperts::plan_layer_cache(Layer &l, const int *ids, int map_rows, int 
     int free_claimed = 0;
     for (int s = 0; s < sp.slots_count; ++s) {
         if (has_slot(pinned_list, n_pinned, s))
+            continue;
+        bool in_member_prefetch = false;
+        for (int li : sp.member_layers) {
+            for (const auto &tr : layers[li]->prefetch_transfers) {
+                if (tr.slot == s) {
+                    in_member_prefetch = true;
+                    break;
+                }
+            }
+            if (in_member_prefetch) break;
+        }
+        if (in_member_prefetch)
             continue;
         const SlotOwner ow = sp.owners[s];
         if (ow.layer < 0) {
@@ -218,7 +230,7 @@ void MetalExperts::plan_layer_cache(Layer &l, const int *ids, int map_rows, int 
         const bool recent = l.last_routed[e] > 0 && l.last_routed[e] == cur_epoch - 1;
         if (predict && cpu_cap == 0) {
             const int rank = first[e] % top;
-            if (!(used >= 2 || rank < 3 || (recent && rank < 4)))
+            if (!(used >= 2 || (first[e] < 2 * top && rank < 2)))
                 continue;
         }
         const bool high_rank_pred = predict && (first[e] % top) < 3;
