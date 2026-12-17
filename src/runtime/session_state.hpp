@@ -4,6 +4,9 @@
 #include "graph/runner.hpp"
 #include "graph/dflash_acceptance.hpp"
 #include "graph/dflash_lookup.hpp"
+#ifdef QWENEDGE_HAS_METAL
+#include "offload/metal/auto_plan.hpp"
+#endif
 #include <chrono>
 
 namespace qwenedge {
@@ -44,6 +47,11 @@ struct Session::State {
     bool mtp = false, started = false, faulted = false;
     bool last_prefill_small = false;
     bool grow_q4_context = false, compact_q4 = false;
+#ifdef QWENEDGE_HAS_METAL
+    bool kv_host_auto = false;
+    int solved_metal_chunks = 0;
+    uint64_t avg_dyn_expert_bytes = 0;
+#endif
     int allocated_prefill = 0, expert_workspace_rows = 0, trim_experts_above = 0;
     bool tree_dflash = false;
     std::optional<TreeHistory> tree_history;
@@ -85,7 +93,8 @@ struct Session::State {
     void create_experts(const native::MeasureExpertGraphs &, native::CodebookPlacement &);
 #endif
 #ifdef QWENEDGE_HAS_METAL
-    void configure_metal_batch(bool measure_growth, bool auto_slots, std::span<const int> taps);
+    native::MetalAutoPlan resolve_metal_auto_plan(const native::Weights *draft_weights);
+    void configure_metal_batch(bool measure_growth, bool auto_slots);
     bool uses_mtp_chain(int steps) const;
 #endif
 #ifdef QWENEDGE_HAS_CUDA

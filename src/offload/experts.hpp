@@ -25,6 +25,7 @@ class Experts {
   public:
     virtual ~Experts() = default;
     virtual int resident_slots() const = 0;
+    virtual int pinned_layers() const { return 0; }
     virtual Tensor *begin(ggml_context *, int layer, Tensor *x, Tensor *ids, Tensor *weights) = 0;
     virtual bool predicts(int) const { return false; }
     virtual bool ranks_predictions(int) const { return false; }
@@ -62,6 +63,7 @@ class Experts {
     virtual void end_prefill() {}
     virtual bool shrink_for_prefill() { return false; }
     virtual bool expand_for_decode(size_t /*extra_state_bytes*/ = 0) { return false; }
+    virtual size_t decode_expand_budget(size_t /*extra_state_bytes*/ = 0) const { return 0; }
     virtual int pause_for_prefill(int) { return 0; }
     virtual void resume_after_prefill(int, ggml_backend_t) {}
     virtual void check() const = 0;

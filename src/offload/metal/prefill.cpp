@@ -1,4 +1,5 @@
 #include "experts.hpp"
+#include "backend/metal/replay.h"
 
 namespace qwenedge::native::metal {
 
@@ -181,11 +182,9 @@ void MetalExperts::begin_prefill(int total_new_rows) {
     const size_t total2 = aligned_bytes(bank2_bytes[0], page) + aligned_bytes(bank2_bytes[1], page);
     // Borrowing between layers can change the cold set on a later append.
     if (total2 > staging_limit) {
-        size_t free_now=0, device_total=0;
-        ggml_backend_dev_memory(ggml_backend_get_device(saved_gpu), &free_now, &device_total);
-        const size_t committed=saved_budget.committed(free_now);
-        const size_t remaining=saved_budget.limit-std::min(saved_budget.limit,committed);
-        const size_t required=add_bytes(add_bytes(total2,prefill_graph_bytes),size_t{192}<<20);
+        const size_t committed = sm_backend_allocated_bytes(saved_gpu);
+        const size_t remaining = saved_budget.limit - std::min(saved_budget.limit, committed);
+        const size_t required = add_bytes(add_bytes(total2, prefill_graph_bytes), size_t{128} << 20);
         if(required>remaining) {
             std::fprintf(stderr,"Metal prefill staging disabled: need=%zu initial=%zu remaining=%zu graph=%zu (bytes)\n",
                          total2,staging_limit,remaining,prefill_graph_bytes);

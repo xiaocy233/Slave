@@ -41,6 +41,10 @@ class QsaSsdStore {
     };
     void enable_metal(Devices &, int verify_rows);
     bool metal() const { return bool(metal_); }
+    size_t metal_host_budget() const;
+    size_t metal_hot_bytes() const;
+    bool resize_metal_hot(Devices &, size_t new_host_budget);
+    bool shrink_metal_hot_for_prefill(Devices &);
     size_t decode_io_headroom() const;
     void *events() const;
     const MetalLayer &metal_layer(int layer) const;

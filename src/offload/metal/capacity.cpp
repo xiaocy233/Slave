@@ -1,4 +1,5 @@
 #include "experts.hpp"
+#include "backend/metal/replay.h"
 
 namespace qwenedge::native::metal {
 
@@ -78,42 +79,23 @@ void MetalExperts::resize_pool_matrix(Arena &ar, Buffer &buf, Tensor *&res, cons
     res = next;
 }
 
-bool MetalExperts::expand_for_decode(size_t extra_state_bytes) {
-    for(auto&sp:slot_pools)sp->recycling.reset();
-
-    if (manual_slots || slot_pools.empty() || !saved_gpu || cap <= 0 || cap >= total)
-        return false;
-    for (auto &l : layers)
-        l->finish_prefetch_gpu_map();
-
+size_t MetalExperts::decode_expand_budget(size_t extra_state_bytes) const {
+    if (manual_slots || !saved_gpu) return 0;
     size_t cur_pool_bytes = 0;
-    size_t per_slot_all_pools = 0;
-    size_t max_cap = size_t(total);
     for (const auto &sp_ptr : slot_pools) {
         const auto &sp = *sp_ptr;
         if (sp.gate_buf) cur_pool_bytes += ggml_backend_buffer_get_size(sp.gate_buf.get());
         if (sp.up_buf)   cur_pool_bytes += ggml_backend_buffer_get_size(sp.up_buf.get());
         if (sp.down_buf) cur_pool_bytes += ggml_backend_buffer_get_size(sp.down_buf.get());
-        const auto &l0 = *layers[sp.member_layers.front()];
-        const size_t sb = l0.gate.weight->nb[2] + l0.up.weight->nb[2] + l0.down.weight->nb[2];
-        per_slot_all_pools += sp.member_layers.size() * sb;
-        max_cap = std::min(max_cap, size_t{1024} / sp.member_layers.size());
     }
-    if (!per_slot_all_pools) return false;
-
     ggml_backend_synchronize(saved_gpu);
     const size_t page = getpagesize();
-    size_t free_now = 0, device_total = 0;
-    ggml_backend_dev_memory(ggml_backend_get_device(saved_gpu), &free_now, &device_total);
-    const size_t committed_total = saved_budget.committed(free_now);
+    const size_t committed_total = sm_backend_allocated_bytes(saved_gpu);
     const size_t committed_non_pool = committed_total > cur_pool_bytes ? (committed_total - cur_pool_bytes) : 0;
     const size_t limit_rem = saved_budget.limit > committed_non_pool ? (saved_budget.limit - committed_non_pool) : 0;
 
     size_t avail = limit_rem;
     if (!saved_budget.user_specified) {
-        // XNU reaps freed Prefill/staging IOGPU pages asynchronously, so querying vm.free_count
-        // immediately after end_prefill() transiently under-counts the ~1.25 GiB just released.
-        // Keep extra host daemon headroom on <=18 GiB unified-memory machines to avoid swap growth.
         size_t decode_ceiling = saved_budget.limit;
         if (startup_proven_limit) {
             if (saved_budget.physical <= (size_t{18} << 30)) {
@@ -130,11 +112,31 @@ bool MetalExperts::expand_for_decode(size_t extra_state_bytes) {
                                         ? proven_rem
                                         : add_bytes(metal_available(saved_gpu, page), cur_pool_bytes));
     }
+    const size_t reserve_decode = add_bytes(add_bytes(decode_graph_bytes, extra_state_bytes), size_t{64} << 20);
+    return avail > reserve_decode ? (avail - reserve_decode) : 0;
+}
 
-    // Reserve decode plans + future KV growth + 128 MiB allocator alignment cushion
-    const size_t reserve_decode = add_bytes(add_bytes(decode_graph_bytes, extra_state_bytes), size_t{128} << 20);
-    if (avail <= reserve_decode) return false;
-    const size_t pool_budget = avail - reserve_decode;
+bool MetalExperts::expand_for_decode(size_t extra_state_bytes) {
+    for(auto&sp:slot_pools)sp->recycling.reset();
+
+    if (manual_slots || slot_pools.empty() || !saved_gpu || cap <= 0 || cap >= total)
+        return false;
+    for (auto &l : layers)
+        l->finish_prefetch_gpu_map();
+
+    size_t per_slot_all_pools = 0;
+    size_t max_cap = size_t(total);
+    for (const auto &sp_ptr : slot_pools) {
+        const auto &sp = *sp_ptr;
+        const auto &l0 = *layers[sp.member_layers.front()];
+        const size_t sb = l0.gate.weight->nb[2] + l0.up.weight->nb[2] + l0.down.weight->nb[2];
+        per_slot_all_pools += sp.member_layers.size() * sb;
+        max_cap = std::min(max_cap, size_t{1024} / sp.member_layers.size());
+    }
+    if (!per_slot_all_pools) return false;
+
+    const size_t pool_budget = decode_expand_budget(extra_state_bytes);
+    if (!pool_budget) return false;
 
     const int target_cap = int(std::min(max_cap, pool_budget / per_slot_all_pools));
     // Hysteresis: only reallocate when gaining at least +6 slots/layer.

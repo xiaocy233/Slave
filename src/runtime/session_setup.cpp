@@ -4,6 +4,7 @@
 #include "graph/execution_limits.hpp"
 #ifdef QWENEDGE_HAS_METAL
 #include "backend/metal/replay.h"
+#include <unistd.h>
 #endif
 #ifdef QWENEDGE_HAS_CUDA
 #include "backend/cuda/moe/gpu_moe.hpp"
@@ -17,6 +18,24 @@ namespace qwenedge {
 using namespace native;
 
 namespace {
+#ifdef QWENEDGE_HAS_METAL
+bool supports_metal_qsa_batch(const Shape &s) {
+    if (s.head_dim != 256 || s.heads != s.kv_heads * 8 || s.index_dim != 128 || s.index_budget != 2048 ||
+        s.ratios.empty() || !s.swa.empty())
+        return false;
+    for (int i = 0; i < s.layers; ++i)
+        if (!s.recurrent[i] && s.qsa_ratio(i) != 4) return false;
+    return true;
+}
+
+void log_metal_info(const char *line) {
+    ggml_log_callback logger;
+    void *user;
+    ggml_log_get(&logger, &user);
+    if (logger) logger(GGML_LOG_LEVEL_INFO, line, user);
+}
+#endif
+
 GenerationOptions resolve_initial_options(GenerationOptions o, native::SavedTuneProfile *loaded_out,
                                           bool *has_loaded_out) {
     if (has_loaded_out) *has_loaded_out = false;
@@ -95,16 +114,17 @@ native::Vocab load_target(native::Devices &devices, native::Weights &model, cons
         Shape shape(model);
         shape.layers = shape.warmup_layers();
         int rows = std::min(o.context, warmup_rows);
+        const int warm_prefill = o.prefill_rows > 0 ? o.prefill_rows : 2048;
 #ifdef QWENEDGE_HAS_CUDA
         // Resolve the actual long-prompt kernel shapes before accepting input.
         // Only up to four layers run; routed host experts are skipped and this
         // scratch state is destroyed before allocating the user's context.
-        if (warm_hc) rows = std::min({o.context, o.prefill_rows, 2048});
+        if (warm_hc) rows = std::min({o.context, warm_prefill, 2048});
 #endif
         const int window = kv_window(o.context, rows);
         Runner::warmup(devices, model, shape, rows,
                        {.capacity = window,
-                        .prefill_rows = o.prefill_rows,
+                        .prefill_rows = warm_prefill,
                         .host_kv = o.cpu_kv || cb.host_kv != nullptr,
                         .kv_format = o.kv_format});
     } catch (const std::bad_alloc &) {
@@ -197,6 +217,143 @@ Weights *Session::State::load_draft(std::vector<int> &taps) {
         throw std::runtime_error("Invalid DFlash metadata");
     return draft_weights;
 }
+
+#ifdef QWENEDGE_HAS_METAL
+MetalAutoPlan Session::State::resolve_metal_auto_plan(const Weights *draft_weights) {
+    MetalAutoPlan plan{};
+    const bool want_ubatch = o.prefill_rows == 0;
+    const bool want_kv_host = o.kv_host_mb < 0;
+    if (!want_ubatch && !want_kv_host) {
+        plan.ubatch = o.prefill_rows;
+        plan.kv_host_mb = o.kv_host_mb;
+        return plan;
+    }
+
+    const bool use_metal_qsa_ssd =
+        !o.kv_ssd_dir.empty() && devices.gpu && model.architecture.graph == BlockGraph::HyperConnection &&
+        !o.cpu_kv && !cb.place && !cb.host_kv && o.resident < 0 && expert_budget.limit > 0;
+    if (use_metal_qsa_ssd) {
+        const Shape s(model);
+        const int n_layers = s.layers;
+        int qsa_count = 0;
+        for (int i = 0; i < n_layers; ++i) {
+            if (s.archives_kv(i, model.architecture.graph)) ++qsa_count;
+        }
+        if (qsa_count > 0) {
+            const size_t committed_now = sm_backend_allocated_bytes(devices.fast());
+            size_t rem = expert_budget.limit - std::min(expert_budget.limit, committed_now);
+            if (!expert_budget.user_specified) {
+                size_t free_now = 0, device_total = 0;
+                ggml_backend_dev_memory(ggml_backend_get_device(devices.fast()), &free_now, &device_total);
+                const size_t host_reclaim = metal_host_reclaimable_bytes(getpagesize());
+                const size_t dev_avail = host_reclaim != SIZE_MAX ? std::min(free_now, host_reclaim) : free_now;
+                rem = std::min(rem, dev_avail);
+            }
+
+            // Estimate non-KV runtime state (GDN compact recurrent + QSA index cache + PLE/draft).
+            const int slots = std::max(1, width + 1);
+            uint64_t state_est = 0;
+            for (int i = 0; i < n_layers; ++i) {
+                if (s.recurrent[i]) {
+                    auto *kernel = model.find("blk." + std::to_string(i) + ".ssm_conv1d.weight");
+                    if (kernel) state_est += uint64_t(kernel->ne[0] - 1) * uint64_t(kernel->ne[1]) * uint64_t(slots) * 4ull;
+                    const uint64_t state_sz = uint64_t(s.state_dim) * uint64_t(s.state_dim) * uint64_t(s.v_groups);
+                    const uint64_t rec_sz = uint64_t(s.v_groups) * uint64_t(2 * s.state_dim + 4);
+                    state_est += (state_sz + 2ull * uint64_t(slots) * rec_sz) * 4ull;
+                } else {
+                    const int ratio = s.qsa_ratio(i);
+                    if (ratio > 0 && s.index_dim > 0) {
+                        const uint64_t max_groups = (uint64_t(o.context) + uint64_t(ratio) - 1) / uint64_t(ratio);
+                        state_est += uint64_t(s.index_dim) * (max_groups + 4160ull) * 2ull;
+                    }
+                }
+            }
+            // Add PLE + draft state / allocator margin (~96 MiB, matching measured Metal state).
+            state_est += (uint64_t{96} << 20);
+            const bool is_df2 = draft_weights && draft_weights->architecture.dflash2();
+            if (is_df2) state_est += (uint64_t{32} << 20);
+
+            uint64_t layer0_exp_bytes = 0;
+            uint64_t dyn_exp_sum = 0;
+            uint64_t dyn_exp_max = 0;
+            int dyn_count = 0;
+            if (model.dimensions.used > 0 && model.architecture.routed) {
+                const auto &names = *model.architecture.routed;
+                for (int i = 0; i < n_layers; ++i) {
+                    const auto *g = model.get(model.layer_name(i, names.gate));
+                    const auto *u = model.get(model.layer_name(i, names.up));
+                    const auto *d = model.get(model.layer_name(i, names.down));
+                    const uint64_t eb = uint64_t(g->nb[2]) + uint64_t(u->nb[2]) + uint64_t(d->nb[2]);
+                    if (i == 0) {
+                        layer0_exp_bytes = eb * uint64_t(model.dimensions.experts);
+                    } else {
+                        dyn_exp_sum += eb;
+                        dyn_exp_max = std::max(dyn_exp_max, eb);
+                        ++dyn_count;
+                    }
+                }
+            }
+
+            const int draft_window = is_df2 ? Shape(*draft_weights).window : 0;
+            const bool supports_wide =
+                !mtp && width < 8 && (!draft_weights || is_df2) && o.kv_format == QsaKvFormat::F16 &&
+                supports_metal_qsa_batch(s);
+
+            MetalAutoPlanInput in{};
+            in.budget_limit_bytes = expert_budget.limit;
+            in.remaining_budget_bytes = rem;
+            in.state_bytes = state_est;
+            in.layer0_expert_bytes = layer0_exp_bytes;
+            in.avg_dyn_expert_bytes = dyn_count > 0 ? (dyn_exp_sum / uint64_t(dyn_count)) : 0;
+            avg_dyn_expert_bytes = in.avg_dyn_expert_bytes;
+            in.max_dyn_expert_bytes = dyn_exp_max;
+            in.kv_row_bytes = qsa_kv_row_bytes(s.head_dim, s.kv_heads, o.kv_format);
+            in.context = o.context;
+            in.total_layers = n_layers;
+            in.qsa_layers = qsa_count;
+            in.experts_per_layer = model.dimensions.used > 0 ? model.dimensions.experts : 0;
+            in.top_k = std::max(1, model.dimensions.used);
+            in.hidden = s.hidden;
+            in.hc = std::max(1, s.hc);
+            in.verify_rows = std::max(1, width + 1);
+            in.draft_window = draft_window;
+            in.draft_dflash2 = is_df2;
+            in.supports_wide_4096 = supports_wide;
+            in.dynamic_decode_kv = want_kv_host;
+            in.user_specified_budget = expert_budget.user_specified;
+            in.explicit_ubatch = want_ubatch ? 0 : o.prefill_rows;
+            in.explicit_kv_host_mb = want_kv_host ? -1 : o.kv_host_mb;
+            if (has_loaded_profile) {
+                in.ssd_seq_gbps = loaded_profile.hardware.ssd_seq_gbps;
+                in.ssd_rand_gbps = loaded_profile.hardware.ssd_rand_gbps;
+                in.gpu_prefill_tps = loaded_profile.hardware.gpu_prefill_tps;
+            }
+
+            plan = solve_metal_kv_ubatch(in);
+            if (want_ubatch) o.prefill_rows = plan.ubatch;
+            if (want_kv_host) {
+                o.kv_host_mb = plan.kv_host_mb;
+                kv_host_auto = true;
+            }
+            solved_metal_chunks = plan.est_chunks;
+            char line[192];
+            std::snprintf(line, sizeof(line),
+                          "Metal auto plan: ubatch=%d (%s) kv_host_mb=%d->%d (%s) est_chunks=%d "
+                          "est_pin=%d est_slots=%d->%d\n",
+                          o.prefill_rows, want_ubatch ? "auto" : "fixed", o.kv_host_mb,
+                          plan.est_decode_kv_host_mb, want_kv_host ? "auto" : "fixed", plan.est_chunks,
+                          int(plan.est_pin1), plan.est_prefill_slots, plan.est_decode_slots);
+            log_metal_info(line);
+            return plan;
+        }
+    }
+
+    if (want_ubatch) o.prefill_rows = 2048;
+    plan.ubatch = o.prefill_rows;
+    plan.kv_host_mb = o.kv_host_mb;
+    return plan;
+}
+#endif
 
 KvBudget Session::State::plan_kv(const Weights *draft_weights) {
     if (!devices.gpu && o.resident > 0) throw std::runtime_error("--gpu-experts requires a visible GPU");
@@ -333,7 +490,7 @@ void Session::State::allocate_sampler(const Weights *draft_weights) {
 #endif
 
 #ifdef QWENEDGE_HAS_METAL
-void Session::State::configure_metal_batch(bool measure_growth, bool auto_slots, std::span<const int> taps) {
+void Session::State::configure_metal_batch(bool measure_growth, bool auto_slots) {
     const bool wide_ssd = o.prefill_rows > 2048 && bool(kv_ssd);
     const bool resident_q8 = o.kv_format == QsaKvFormat::Q8 && mixed && o.resident < target->shape.experts;
     const bool resident_qsa =
@@ -344,10 +501,7 @@ void Session::State::configure_metal_batch(bool measure_growth, bool auto_slots,
     if ((resident_qsa || (kv_ssd && !measure_growth)) && devices.gpu && !target->memory.host_buffer && !mtp &&
         !cb.place && !o.cpu_kv && !cb.host_kv && width < 8 && (!draft || drafter->architecture.dflash2())) {
         const auto &s = target->shape;
-        bool supported = s.head_dim == 256 && s.heads == s.kv_heads * 8 && s.index_dim == 128 &&
-                         s.index_budget == 2048 && !s.ratios.empty() && s.swa.empty();
-        for (int i = 0; supported && i < s.layers; ++i)
-            if (!s.recurrent[i] && s.qsa_ratio(i) != 4) supported = false;
+        bool supported = supports_metal_qsa_batch(s);
         if (model.architecture.graph == BlockGraph::Hybrid) {
             if (s.head_dim != 256 || s.kv_heads % 2 || !s.swa.empty())
                 throw std::invalid_argument(
@@ -376,29 +530,25 @@ void Session::State::configure_metal_batch(bool measure_growth, bool auto_slots,
                                                                 : ggml_backend_buffer_get_size(mem.fast_buffer.get());
                     workspace -= std::min(workspace, state);
                 }
-                chunks = std::min(o.context / step, workspace >= 10'000'000'000ull  ? 4
-                                                    : workspace >= 6'000'000'000ull ? 2
-                                                                                    : 1);
-                if (step > 2048 && allowance < 14'000'000'000ull) chunks = std::min(chunks, 2);
+                if (solved_metal_chunks > 0 && kv_ssd) {
+                    chunks = std::max(1, std::min(o.context / step, solved_metal_chunks));
+                } else {
+                    chunks = std::min(o.context / step, workspace >= 10'000'000'000ull  ? 4
+                                                        : workspace >= 6'000'000'000ull ? 2
+                                                                                        : 1);
+                    if (step > 2048 && allowance < 14'000'000'000ull) chunks = std::min(chunks, 2);
+                }
             }
             if (!resident_q8 || chunks > 1)
                 target->memory.metal_batch = {.chunk_rows = step,
                                               .group_rows = step * chunks,
                                               .fp16_kernels = !resident_q8};
-            if (kv_ssd) kv_ssd->enable_metal(devices, width + 1);
-            // Shared hot buffers are already charged to Metal. Reserve
-            // writeback, host staging and the grouped graph's CPU metadata.
-            if (auto_slots && kv_ssd) {
-                size_t reserve = size_t(256) << 20;
-                // Leave the freed feature pages available to the filesystem.
-                // Do not grow either expert pool at the expense of KV reads.
-                if (wide_ssd && drafter && drafter->architecture.dflash2()) {
-                    const int rows = std::min(o.context, o.prefill_rows);
-                    for (int i : taps) {
-                        const auto *f = target->memory.layers.at(i).feature;
-                        reserve += size_t(feature_row_start(rows, int(f->ne[1]))) * f->nb[1];
-                    }
-                }
+            if (kv_ssd && !kv_ssd->metal()) kv_ssd->enable_metal(devices, width + 1);
+            // Shared hot buffers are already charged to Metal. When memory is auto-detected
+            // on unified RAM, keep a light 128 MiB writeback/staging buffer; explicit
+            // --available-memory-gib already carries its single unified reserve in ExpertBudget.
+            if (auto_slots && kv_ssd && !expert_budget.user_specified) {
+                constexpr size_t reserve = size_t(128) << 20;
                 expert_budget.limit -= std::min(expert_budget.limit, reserve);
             }
         }
@@ -421,6 +571,12 @@ Session::State::State(const GenerationOptions &options, const qwenedge_callbacks
     configure_target();
     std::vector<int> taps;
     auto *draft_weights = load_draft(taps);
+#ifdef QWENEDGE_HAS_METAL
+    const bool ubatch_auto = o.prefill_rows == 0;
+    const auto auto_plan = resolve_metal_auto_plan(draft_weights);
+#else
+    if (o.prefill_rows == 0) o.prefill_rows = 2048;
+#endif
     const auto kv_budget = plan_kv(draft_weights);
 #if defined(QWENEDGE_HAS_METAL) || defined(QWENEDGE_HAS_CUDA)
     CodebookPlacement codebooks;
@@ -490,34 +646,55 @@ Session::State::State(const GenerationOptions &options, const qwenedge_callbacks
         }
         bind_sampler(*target, draft.get());
     };
-    const bool measure_growth = auto_slots && (capacity != o.context || allocated_prefill != o.prefill_rows);
-    create_runners(auto_slots ? o.context : capacity, auto_slots ? o.prefill_rows : allocated_prefill, measure_growth);
 #ifdef QWENEDGE_HAS_METAL
-    configure_metal_batch(measure_growth, auto_slots, taps);
+    const size_t budget_before_metal_batch = expert_budget.limit;
+#endif
+    auto build_and_plan = [&]() {
+        const bool measure_growth = auto_slots && (capacity != o.context || allocated_prefill != o.prefill_rows);
+        create_runners(auto_slots ? o.context : capacity, auto_slots ? o.prefill_rows : allocated_prefill, measure_growth);
+#ifdef QWENEDGE_HAS_METAL
+        configure_metal_batch(measure_growth, auto_slots);
 #endif
 #if defined(QWENEDGE_HAS_METAL) || defined(QWENEDGE_HAS_CUDA)
-    if (auto_slots || (plan_codebooks && mixed && model.dimensions.used)) {
-        const size_t available = o.available_memory.value_or(expert_budget.initial_free);
-        std::fprintf(
-            stderr,
-            "Expert budget source=%s available=%zu reserve=%zu limit=%zu free_at_start=%zu physical=%zu (bytes)\n",
-            o.available_memory ? "cli" : "device", available, available - expert_budget.limit, expert_budget.limit,
-            expert_budget.initial_free, expert_budget.physical);
-        std::map<std::pair<Pass, int>, size_t> draft_sizes;
-        create_experts([&](Experts &ex) { return measure_expert_graphs(&ex, draft_sizes); }, codebooks);
-        if (measure_growth) {
+        if (auto_slots || (plan_codebooks && mixed && model.dimensions.used)) {
+            const size_t available = o.available_memory.value_or(expert_budget.initial_free);
+            std::fprintf(
+                stderr,
+                "Expert budget source=%s available=%zu reserve=%zu limit=%zu free_at_start=%zu physical=%zu (bytes)\n",
+                o.available_memory ? "cli" : "device", available, available - expert_budget.limit, expert_budget.limit,
+                expert_budget.initial_free, expert_budget.physical);
+            std::map<std::pair<Pass, int>, size_t> draft_sizes;
+            create_experts([&](Experts &ex) { return measure_expert_graphs(&ex, draft_sizes); }, codebooks);
+            if (measure_growth) {
 #ifdef QWENEDGE_HAS_METAL
-            const auto batch = target->memory.metal_batch;
+                const auto batch = target->memory.metal_batch;
 #endif
-            draft.reset();
-            target.reset();
-            create_runners(capacity, allocated_prefill);
+                draft.reset();
+                target.reset();
+                create_runners(capacity, allocated_prefill);
 #ifdef QWENEDGE_HAS_METAL
-            target->memory.metal_batch = batch;
+                target->memory.metal_batch = batch;
 #endif
-        } else {
-            target->set_experts(split.get());
+            } else {
+                target->set_experts(split.get());
+            }
         }
+#endif
+    };
+    build_and_plan();
+#ifdef QWENEDGE_HAS_METAL
+    if (ubatch_auto && auto_plan.est_pin1 && o.prefill_rows == 4096 && auto_slots && split &&
+        split->pinned_layers() == 0) {
+        log_metal_info(
+            "Metal auto plan validation: ubatch=4096 dropped Layer-0 pin=1; downgrading to ubatch=2048\n");
+        split.reset();
+        draft.reset();
+        target.reset();
+        expert_budget.limit = budget_before_metal_batch;
+        o.prefill_rows = 2048;
+        allocated_prefill = 2048;
+        solved_metal_chunks = 0;
+        build_and_plan();
     }
 #endif
 #ifdef QWENEDGE_HAS_CUDA

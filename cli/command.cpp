@@ -199,7 +199,7 @@ int gguf_command(int argc, char **argv) {
                    "  --memory-report        log Metal allocations at startup and during generation\n"
                    "  --kv-q8 0|1           QSA KV format: 0 FP16 (default), 1 INT8 with FP32 scales (CUDA/Metal)\n"
                    "  --tokens N --ctx N     generation limit and context capacity (defaults: 32, 512)\n"
-                   "  --ubatch N             prompt rows per physical batch (1..2048, default: 2048, grouped Metal QSA also 4096)\n"
+                   "  --ubatch N|auto        prompt rows per physical batch (auto, 1..2048, default: 2048, grouped Metal QSA also 4096)\n"
                    "  --thinking             enable reasoning in the chat template\n"
                    "  --reasoning-effort L   set chat reasoning effort: off, low, medium, high, xhigh\n"
                    "  --tools JSON           inline JSON tool schema array or function object\n"
@@ -218,7 +218,7 @@ int gguf_command(int argc, char **argv) {
                    "  --expert-threads N     CPU expert workers (auto for CUDA offload, else --threads)\n"
                    "  --kv-ssd-dir DIR       archive QSA KV or Metal target-only hybrid KV to SSD\n"
                    "  --kv-gpu-mb N          GPU KV budget in MiB (-1: auto, 0: host / SSD staging)\n"
-                   "  --kv-host-mb N         host KV budget in MiB (-1: auto, 0: off)\n"
+                   "  --kv-host-mb N|auto    host KV budget in MiB (-1|auto: auto, 0: off)\n"
                    "  --tune-profile FILE    load hardware-aware autotune JSON profile (硬件感知调优配置)\n"
                    "  --no-online-tune       disable default online (p, c) adaptation in dynamic cache mode\n"
                    "  --cpu-kv               keep attention KV and its attention computation on CPU\n"
@@ -324,7 +324,7 @@ int gguf_command(int argc, char **argv) {
         else if (key == "--output-json")
             output_json_path = v;
         else if (key == "--ubatch")
-            o.prefill_rows = integer(v, 1, 4096);
+            o.prefill_rows = std::string_view(v) == "auto" ? 0 : integer(v, 1, 4096);
         else if (key == "--mtp-vocab-tiles") {
             o.mtp_vocab_tiles = integer(v, 0, 2048);
             o.mtp_tiles_explicit = true;
@@ -371,7 +371,7 @@ int gguf_command(int argc, char **argv) {
         else if (key == "--kv-gpu-mb")
             o.kv_gpu_mb = integer(v, -1, 65536);
         else if (key == "--kv-host-mb")
-            o.kv_host_mb = integer(v, -1, 262144);
+            o.kv_host_mb = std::string_view(v) == "auto" ? -1 : integer(v, -1, 262144);
         else if (key == "--tune-profile")
             o.tune_profile = v;
         else

@@ -245,6 +245,7 @@ class MetalExperts final : public Experts {
                             PoolMapping *mapping = nullptr);
 
     bool expand_for_decode(size_t extra_state_bytes = 0) override;
+    size_t decode_expand_budget(size_t extra_state_bytes = 0) const override;
 
     bool shrink_for_prefill() override;
 
@@ -282,6 +283,7 @@ class MetalExperts final : public Experts {
     Tensor *finish(ggml_context *c, Tensor *routed, Tensor *shared) override;
 
     int resident_slots() const override { return cap; }
+    int pinned_layers() const override { return std::max(0, pin_layers); }
     void decode_io(bool enabled) override;
     void live_rows(int n) override;
 

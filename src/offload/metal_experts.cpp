@@ -1,4 +1,5 @@
 #include "metal/experts.hpp"
+#include "backend/metal/replay.h"
 
 namespace qwenedge::native::metal {
 
@@ -96,9 +97,7 @@ MetalExperts::MetalExperts(const Weights &m, ggml_backend_t gpu, int slots, int 
         auto select = [&](int n, int pin, bool stage) {
             return slot_layout(weights, n, pin, movable, stage, buft, page);
         };
-        size_t free_now, device_total;
-        ggml_backend_dev_memory(ggml_backend_get_device(gpu), &free_now, &device_total);
-        const size_t committed = budget.committed(free_now);
+        const size_t committed = sm_backend_allocated_bytes(gpu);
         const size_t remaining = budget.limit - std::min(budget.limit, committed);
         const size_t available = budget.user_specified ? remaining : std::min(remaining, metal_available(gpu, page));
         startup_proven_limit = budget.user_specified ? budget.limit : std::min(budget.limit, add_bytes(committed, available));

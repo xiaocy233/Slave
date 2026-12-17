@@ -102,6 +102,9 @@ struct HardwareOffloadPlan {
     int mtp_vocab_tiles = 0;
     int p_max = 8;
     int c_max = 12;
+    double ssd_seq_gbps = 0.0;
+    double ssd_rand_gbps = 0.0;
+    double gpu_prefill_tps = 0.0;
 };
 
 struct TracedLayerRoutes {

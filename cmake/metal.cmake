@@ -270,6 +270,7 @@ target_sources(qwenedge_inference PRIVATE
     "${metal_ext}/round.cpp"
     src/offload/metal_experts.cpp
     src/offload/metal/layout.cpp
+    src/offload/metal/auto_plan.cpp
     src/offload/metal/prefill.cpp
     src/offload/metal/capacity.cpp
     src/offload/metal/cache.cpp

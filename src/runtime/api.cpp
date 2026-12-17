@@ -53,8 +53,8 @@ qwenedge::GenerationOptions options(const qwenedge_options *p, const qwenedge_ru
     if (runtime) {
         if (runtime->struct_size < sizeof(qwenedge_runtime_options) || runtime->expert_prefetch < 0 ||
             runtime->expert_prefetch > 1024 || runtime->cpu_expert_cap < 0 || runtime->cpu_expert_cap > 1024 ||
-            runtime->expert_threads < 0 || runtime->expert_threads > 1024 || runtime->prefill_rows < 1 ||
-            runtime->mtp_vocab_tiles < -1 || runtime->mtp_vocab_tiles > 2048)
+            runtime->expert_threads < 0 || runtime->expert_threads > 1024 || runtime->prefill_rows < 0 ||
+            runtime->prefill_rows > 4096 || runtime->mtp_vocab_tiles < -1 || runtime->mtp_vocab_tiles > 2048)
             throw std::invalid_argument("Invalid extended runtime options");
         o.prefetch = runtime->expert_prefetch;
         o.cpu_expert_cap = runtime->cpu_expert_cap;

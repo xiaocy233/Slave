@@ -1359,7 +1359,14 @@ void save_tune_profile_json(const std::string &path, const SavedTuneProfile &p) 
     os << "    \"logical_cpu_cores\": " << p.hardware.logical_cpu_cores << ",\n";
     os << "    \"total_moe_layers\": " << p.hardware.total_moe_layers << ",\n";
     os << "    \"experts_per_layer\": " << p.hardware.experts_per_layer << ",\n";
-    os << "    \"top_k\": " << p.hardware.top_k << "\n";
+    os << "    \"top_k\": " << p.hardware.top_k;
+    if (p.hardware.ssd_seq_gbps > 0.0)
+        os << ",\n    \"ssd_seq_gbps\": " << std::fixed << std::setprecision(3) << p.hardware.ssd_seq_gbps;
+    if (p.hardware.ssd_rand_gbps > 0.0)
+        os << ",\n    \"ssd_rand_gbps\": " << std::fixed << std::setprecision(3) << p.hardware.ssd_rand_gbps;
+    if (p.hardware.gpu_prefill_tps > 0.0)
+        os << ",\n    \"gpu_prefill_tps\": " << std::fixed << std::setprecision(2) << p.hardware.gpu_prefill_tps;
+    os << "\n";
     os << "  },\n";
 
     os << "  \"cost_profile\": {\n";
@@ -1483,6 +1490,9 @@ bool load_tune_profile_json(const std::string &path, SavedTuneProfile &out, std:
             out.hardware.total_moe_layers = hw->int_or("total_moe_layers", 0);
             out.hardware.experts_per_layer = hw->int_or("experts_per_layer", 0);
             out.hardware.top_k = hw->int_or("top_k", 8);
+            out.hardware.ssd_seq_gbps = hw->number_or("ssd_seq_gbps", 0.0);
+            out.hardware.ssd_rand_gbps = hw->number_or("ssd_rand_gbps", 0.0);
+            out.hardware.gpu_prefill_tps = hw->number_or("gpu_prefill_tps", 0.0);
         }
         if (const auto *cp = root.find("cost_profile"); cp && cp->type == JsonVal::Obj) {
             out.costs.signature = cp->str_or("signature");

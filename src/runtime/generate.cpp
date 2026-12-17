@@ -68,6 +68,9 @@ void Session::State::reset_storage() {
 void Session::State::reset() {
     reset_storage();
     if (split && !(last_prefill_small && reuse_small_expert_pool()) && split->shrink_for_prefill()) release_plans();
+#ifdef QWENEDGE_HAS_METAL
+    if (kv_ssd && kv_ssd->metal() && kv_ssd->shrink_metal_hot_for_prefill(devices)) release_plans();
+#endif
     clear_history();
 }
 

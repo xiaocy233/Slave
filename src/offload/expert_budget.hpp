@@ -18,7 +18,9 @@ struct ExpertBudget {
     static ExpertBudget from_device(size_t free, size_t total, std::optional<size_t> requested) {
         if (!total) throw std::runtime_error("Could not query device memory for expert placement");
 #ifdef QWENEDGE_HAS_METAL
-        constexpr size_t reserve = size_t{256} << 20;
+        // Single unified Metal safety reserve (command buffers, driver metadata, allocator slack).
+        // Avoid stacked deductions across downstream modules when the user passes an explicit cap.
+        const size_t reserve = requested.has_value() ? (size_t{192} << 20) : (size_t{256} << 20);
 #else
         constexpr size_t reserve = size_t{200} << 20;
 #endif

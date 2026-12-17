@@ -46,13 +46,19 @@ ExpertWorkspace Session::State::measure_expert_graphs(Experts *ex,
         const size_t target_bytes = target->measure_graph(Pass::Prefill, n, ex);
         if (!draft) return target_bytes;
         const auto seed = mtp ? Pass::MtpSeed : Pass::Inject;
-        const auto seed_bytes = draft_bytes(seed, mtp ? std::min(n, kMtpSeedSliceRows) : n);
+        const int seed_n = mtp ? std::min(n, kMtpSeedSliceRows)
+                               : (drafter && drafter->architecture.dflash2()
+                                      ? std::min(n, std::max(1, draft->shape.window - 1))
+                                      : n);
+        const auto seed_bytes = draft_bytes(seed, seed_n);
         const int serial = serial_prefill_rows(ex != nullptr, modes.q4_graph, false);
         if (serial && n >= serial) {
             // A short final chunk can retain both arenas even when full chunks release each in turn.
             auto tail = target->measure_graph(Pass::Prefill, serial - 1, ex) + draft_bytes(seed, serial - 1);
             return std::max({target_bytes, seed_bytes, tail});
         }
+        if (drafter && drafter->architecture.dflash2() && devices.gpu)
+            return std::max(target_bytes, seed_bytes);
         return add_bytes(target_bytes, seed_bytes);
     };
     bytes.prefill = prefill_graph(rows);
@@ -60,8 +66,14 @@ ExpertWorkspace Session::State::measure_expert_graphs(Experts *ex,
     const auto &batch = target->memory.metal_batch;
     if (batch.group_rows > rows) {
         size_t grouped = target->measure_graph(Pass::Prefill, batch.group_rows, ex);
-        if (draft && !serial_prefill_rows(ex != nullptr, modes.q4_graph, false))
-            grouped = add_bytes(grouped, draft_bytes(Pass::Inject, rows));
+        if (draft && !serial_prefill_rows(ex != nullptr, modes.q4_graph, false)) {
+            if (drafter && drafter->architecture.dflash2()) {
+                const int seed_n = std::min(rows, std::max(1, draft->shape.window - 1));
+                grouped = std::max(grouped, draft_bytes(Pass::Inject, seed_n));
+            } else {
+                grouped = add_bytes(grouped, draft_bytes(Pass::Inject, rows));
+            }
+        }
         bytes.prefill = std::max(bytes.prefill, grouped);
     }
 #endif
@@ -231,6 +243,7 @@ int Session::State::prepare_prefill(int prompt, int limit) {
     if (split && reuse_small_expert_pool() && total_new_rows > 64) {
         release_plans();
         split->shrink_for_prefill();
+        if (kv_ssd && kv_ssd->metal()) kv_ssd->shrink_metal_hot_for_prefill(devices);
     }
 #endif
 #endif
@@ -279,11 +292,61 @@ void Session::State::prepare_decode(int end, const RoundModes &modes, int resume
                                     size_t(std::max(1, target->memory.capacity));
             }
         }
-        if (kv_ssd && kv_ssd->metal() && expert_budget.limit) {
-            const size_t io_headroom = std::min(kv_ssd->decode_io_headroom(), expert_budget.limit / 10);
+        bool kv_resized = false;
+        if (kv_host_auto && kv_ssd && kv_ssd->metal() && expert_budget.limit) {
+            const size_t pool_budget_base = split->decode_expand_budget(extra_state_bytes);
+            const size_t cur_hot_bytes = kv_ssd->metal_hot_bytes();
+            const size_t cur_host_mb = kv_ssd->metal_host_budget() >> 20;
+            if (pool_budget_base > 0) {
+                const Shape &s = target->shape;
+                int qsa_count = 0;
+                for (int i = 0; i < s.layers; ++i)
+                    if (s.archives_kv(i, model.architecture.graph)) ++qsa_count;
+                MetalDecodeKvInput d_in{};
+                d_in.total_decode_budget_bytes = native::add_bytes(pool_budget_base, cur_hot_bytes);
+                d_in.budget_limit_bytes = expert_budget.limit;
+                d_in.avg_dyn_expert_bytes = avg_dyn_expert_bytes;
+                d_in.kv_row_bytes = qsa_kv_row_bytes(s.head_dim, s.kv_heads, o.kv_format);
+                d_in.actual_tokens = int(std::min<int64_t>(o.context, int64_t(std::max(position, end))));
+                d_in.qsa_layers = qsa_count;
+                d_in.total_layers = s.layers;
+                d_in.pinned_layers = split->pinned_layers();
+                d_in.experts_per_layer = model.dimensions.used > 0 ? model.dimensions.experts : 0;
+                d_in.min_decode_slots = split->resident_slots();
+                d_in.cur_kv_host_mb = int(cur_host_mb);
+                d_in.top_k = std::max(1, model.dimensions.used);
+                d_in.verify_rows = std::max(1, width + 1);
+                d_in.user_specified_budget = expert_budget.user_specified;
+                if (has_loaded_profile) {
+                    d_in.ssd_seq_gbps = loaded_profile.hardware.ssd_seq_gbps;
+                    d_in.ssd_rand_gbps = loaded_profile.hardware.ssd_rand_gbps;
+                }
+                const auto d_plan = solve_metal_decode_kv(d_in);
+                // Hysteresis: only reallocate v.hot when gaining >= 128 MiB of hot KV cache.
+                if (d_plan.kv_host_mb >= int(cur_host_mb) + 128) {
+                    release_plans();
+                    kv_resized = kv_ssd->resize_metal_hot(devices, size_t(d_plan.kv_host_mb) << 20);
+                    if (kv_resized) {
+                        ggml_log_callback logger;
+                        void *user;
+                        ggml_log_get(&logger, &user);
+                        if (logger) {
+                            char line[128];
+                            std::snprintf(line, sizeof(line),
+                                          "Metal decode hot KV: %zu -> %d MiB (tokens=%d, est_slots=%d)\n",
+                                          cur_host_mb, d_plan.kv_host_mb, d_in.actual_tokens, d_plan.est_decode_slots);
+                            logger(GGML_LOG_LEVEL_INFO, line, user);
+                        }
+                    }
+                }
+            }
+        }
+        if (kv_ssd && kv_ssd->metal() && expert_budget.limit && !expert_budget.user_specified) {
+            const size_t io_cap = std::min(size_t{384} << 20, expert_budget.limit / 16);
+            const size_t io_headroom = std::min(kv_ssd->decode_io_headroom(), io_cap);
             extra_state_bytes = native::add_bytes(extra_state_bytes, io_headroom);
         }
-        if (split->expand_for_decode(extra_state_bytes)) {
+        if (split->expand_for_decode(extra_state_bytes) || kv_resized) {
             release_plans();
         }
     }

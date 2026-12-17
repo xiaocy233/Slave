@@ -33,7 +33,8 @@ size_t estimate_metal_full_residency_bytes(const GenerationOptions &o, const nat
     const int width = o.width < 0 ? 3 : o.width;
     const int slots = std::max(1, width + 1);
     const int ctx = std::max(1, o.context);
-    const int rows = std::min(std::max(o.prefill_rows, slots), ctx);
+    const int prefill = o.prefill_rows > 0 ? o.prefill_rows : 2048;
+    const int rows = std::min(std::max(prefill, slots), ctx);
 
     size_t state = 0;
     for (int i = 0; i < s.layers; ++i) {

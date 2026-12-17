@@ -19,7 +19,7 @@ typedef struct qwenedge_options {
 typedef struct qwenedge_runtime_options {
     uint32_t struct_size;
     int32_t expert_prefetch, cpu_expert_cap, expert_threads;
-    int32_t prefill_rows, mtp_vocab_tiles; /* MTP / CUDA DFlash dynamic tiles: -1 auto, 0 full vocabulary (MTP only) */
+    int32_t prefill_rows, mtp_vocab_tiles; /* prefill_rows: 0 auto, 1..4096; mtp_vocab_tiles: -1 auto, 0 full vocab (MTP) */
     uint8_t thinking;
     const char *kv_ssd_dir;       /* optional directory for SSD-backed QSA KV archive */
     int32_t kv_gpu_mb;            /* GPU KV MiB: -1 auto, 0 host KV or SSD staging only */

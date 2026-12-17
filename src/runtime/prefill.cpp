@@ -62,6 +62,7 @@ int Session::State::prefill(int prompt, int limit, const RoundModes &modes) {
 #ifdef QWENEDGE_HAS_METAL
         release_plans();
         split->shrink_for_prefill();
+        if (kv_ssd && kv_ssd->metal()) kv_ssd->shrink_metal_hot_for_prefill(devices);
 #else
         target->release_prefill_plans();
         if (draft) draft->release_prefill_plans();
@@ -144,7 +145,11 @@ int Session::State::prefill(int prompt, int limit, const RoundModes &modes) {
         report_memory("prefill-target");
         // The target conditioning states live in Memory. Once the target's
         // first-token result has returned, its activation arena can be reused.
-        if (discard_stage) target->release_prefill_plans();
+        const bool will_seed_dflash =
+            draft && drafter && drafter->architecture.dflash2() &&
+            next_pos > prompt - (draft->shape.window - 1);
+        if (discard_stage || (will_seed_dflash && devices.gpu))
+            target->release_prefill_plans();
         if (draft) {
             const int last_len = grouped_q8 ? chunk_len : group.last_chunk();
             seed_draft(prompt, next_pos - last_len, chunk.last(last_len), discard_stage);

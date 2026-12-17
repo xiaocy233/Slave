@@ -1,5 +1,6 @@
 #include "kv/archive.hpp"
 #include "backend/metal/dispatch.h"
+#include "metal/auto_plan.hpp"
 #include "ggml-alloc.h"
 #include <numeric>
 
@@ -12,8 +13,10 @@ struct QsaSsdStore::Metal {
     using Layer = kv::Archive::LayerArchive;
     kv::Archive &store;
     std::unique_ptr<sm_kv_events, decltype(&sm_kv_free)> sync{sm_kv_create(), sm_kv_free};
-    Arena arena_;
-    Buffer allocation;
+    Arena meta_arena_, hot_arena_;
+    Buffer meta_allocation_, hot_allocation_;
+    size_t base_host_budget = 0;
+    size_t cur_hot_bytes = 0;
     std::vector<MetalLayer> views;
     std::vector<Layer *> order;
     int verify_rows;
@@ -39,7 +42,11 @@ struct QsaSsdStore::Metal {
     std::unique_ptr<IoPool> sparse_readers, large_readers;
 
     Metal(kv::Archive &s, Devices &dev, int verify)
-        : store(s), arena_(arena((4 * s.qsa_layers + 8) * ggml_tensor_overhead())), views(s.layers.size()),
+        : store(s),
+          meta_arena_(arena((3 * s.qsa_layers + 8) * ggml_tensor_overhead())),
+          hot_arena_(arena((s.qsa_layers + 4) * ggml_tensor_overhead())),
+          base_host_budget(s.host_budget),
+          views(s.layers.size()),
           verify_rows(verify) {
         if (!sync) throw std::runtime_error("Metal KV shared events unavailable");
         for (auto &p : s.layers)
@@ -59,12 +66,12 @@ struct QsaSsdStore::Metal {
                 auto &v = views[l.il];
                 v.ordinal = int(order.size());
                 v.direct_rows = int(l.host_slots * 4);
-                v.hot = ggml_new_tensor_2d(arena_.get(), GGML_TYPE_F16, l.cell_bytes / 2, capacity);
-                v.selected = ggml_new_tensor_2d(arena_.get(), GGML_TYPE_I32, cols, verify);
+                v.hot = ggml_new_tensor_2d(hot_arena_.get(), GGML_TYPE_F16, l.cell_bytes / 2, capacity);
+                v.selected = ggml_new_tensor_2d(meta_arena_.get(), GGML_TYPE_I32, cols, verify);
                 // Keep GPU-visible addresses bounded even when a read fails and
                 // the rest of the already submitted graph has to drain.
-                v.mapped = ggml_dup_tensor(arena_.get(), v.selected);
-                v.rows = ggml_new_tensor_1d(arena_.get(), GGML_TYPE_I32, verify);
+                v.mapped = ggml_dup_tensor(meta_arena_.get(), v.selected);
+                v.rows = ggml_new_tensor_1d(meta_arena_.get(), GGML_TYPE_I32, verify);
                 order.push_back(&l);
                 mapping.resize(l.valid.size(), -1);
                 pinned.resize(slots);
@@ -76,14 +83,102 @@ struct QsaSsdStore::Metal {
         runs.reserve(bound);
         miss_slots.reserve(bound);
         cruns.reserve(bound);
-        allocation.reset(ggml_backend_alloc_ctx_tensors(arena_.get(), dev.fast()));
-        if (!allocation) throw std::bad_alloc();
-        ggml_backend_buffer_clear(allocation.get(), 0);
+        meta_allocation_.reset(ggml_backend_alloc_ctx_tensors(meta_arena_.get(), dev.fast()));
+        hot_allocation_.reset(ggml_backend_alloc_ctx_tensors(hot_arena_.get(), dev.fast()));
+        if (!meta_allocation_ || !hot_allocation_) throw std::bad_alloc();
+        cur_hot_bytes = ggml_backend_buffer_get_size(hot_allocation_.get());
+        ggml_backend_buffer_clear(meta_allocation_.get(), 0);
+        ggml_backend_buffer_clear(hot_allocation_.get(), 0);
         worker = std::thread([this] { loop(); });
         for (auto *l : order) {
             l->hot.reset();
             l->hot_data = static_cast<uint8_t *>(views[l->il].hot->data);
         }
+    }
+
+    bool resize_hot(Devices &dev, size_t new_host_budget) {
+        std::lock_guard lock(mutex);
+        if (running) return false;
+        std::vector<size_t> new_hs(order.size(), 0);
+        std::vector<int> new_slots(order.size(), 0);
+        bool changed = false;
+        for (size_t idx = 0; idx < order.size(); ++idx) {
+            Layer &l = *order[idx];
+            const size_t max_pages = l.valid.size();
+            const size_t quota = new_host_budget / std::max<size_t>(1, store.qsa_layers) / l.stride;
+            size_t hs = std::min(quota, max_pages);
+            if (quota && hs == quota && hs > 0) --hs;
+            const int needed = std::min<int>(int(max_pages), verify_rows * (l.index_budget / 4 + 1));
+            new_hs[idx] = hs;
+            new_slots[idx] = std::max<int>(int(hs), needed);
+            if (hs != l.host_slots) changed = true;
+        }
+        if (!changed) {
+            store.host_budget = new_host_budget;
+            return false;
+        }
+
+        store.writeback->drain();
+        ggml_backend_synchronize(dev.fast());
+
+        Arena new_arena = arena((store.qsa_layers + 4) * ggml_tensor_overhead());
+        std::vector<Tensor *> new_hots(order.size(), nullptr);
+        const int tail_rows = int(round_up(verify_rows + 3, 4));
+        for (size_t idx = 0; idx < order.size(); ++idx) {
+            Layer &l = *order[idx];
+            const int capacity = 4 * new_slots[idx] + tail_rows;
+            new_hots[idx] = ggml_new_tensor_2d(new_arena.get(), GGML_TYPE_F16, l.cell_bytes / 2, capacity);
+        }
+        Buffer new_alloc(ggml_backend_alloc_ctx_tensors(new_arena.get(), dev.fast()));
+        if (!new_alloc) return false;
+
+        size_t max_pinned = pinned.size();
+        for (size_t idx = 0; idx < order.size(); ++idx) {
+            Layer &l = *order[idx];
+            auto &v = views[l.il];
+            const size_t old_hs = l.host_slots;
+            const size_t hs = new_hs[idx];
+            const size_t copy_slots = std::min(old_hs, hs);
+            auto *dst = static_cast<uint8_t *>(new_hots[idx]->data);
+            if (copy_slots > 0 && l.hot_data) {
+                std::memcpy(dst, l.hot_data, copy_slots * l.stride);
+            }
+            // Zero only the transient scratch tail (avoid faulting multi-GiB fresh pages upfront).
+            const size_t tail_off = size_t(new_slots[idx]) * l.stride;
+            const size_t tail_bytes = size_t(tail_rows) * l.cell_bytes;
+            std::memset(dst + tail_off, 0, tail_bytes);
+            if (l.tail_id >= 0 && size_t(l.tail_id) >= copy_slots && size_t(l.tail_id) < hs && l.tail.data) {
+                std::memcpy(dst + size_t(l.tail_id) * l.stride, l.tail.data, l.stride);
+            }
+
+            // Preserve direct-mapping safety: once any eviction has occurred (or prefix exceeded
+            // old direct_rows), CLOCK slots are no longer an identity map so direct_rows must be 0.
+            const bool identity_ok =
+                v.direct_rows > 0 && l.max_written_cell <= uint32_t(v.direct_rows) && old_hs >= l.max_written_cell / 4;
+            if (hs < old_hs) {
+                for (size_t s = hs; s < old_hs; ++s) {
+                    if (s < l.tags.size() && l.tags[s] >= 0) l.location[l.tags[s]] = -1;
+                }
+                l.tags.resize(hs);
+                l.referenced.resize(hs);
+                if (l.clock_hand >= hs) l.clock_hand = 0;
+            } else if (hs > old_hs) {
+                l.tags.resize(hs, -1);
+                l.referenced.resize(hs, 0);
+                l.clock_hand = old_hs;
+            }
+            l.host_slots = hs;
+            l.hot_data = dst;
+            v.hot = new_hots[idx];
+            v.direct_rows = identity_ok ? int(hs * 4) : 0;
+            max_pinned = std::max(max_pinned, size_t(new_slots[idx]));
+        }
+        pinned.resize(max_pinned, 0);
+        hot_allocation_ = std::move(new_alloc);
+        hot_arena_ = std::move(new_arena);
+        cur_hot_bytes = ggml_backend_buffer_get_size(hot_allocation_.get());
+        store.host_budget = new_host_budget;
+        return true;
     }
 
     ~Metal() {
@@ -399,6 +494,23 @@ void QsaSsdStore::enable_metal(Devices &d, int verify) {
     metal_.reset(new Metal(*impl_, d, verify));
 }
 
+size_t QsaSsdStore::metal_host_budget() const {
+    return metal_ ? metal_->store.host_budget : 0;
+}
+
+size_t QsaSsdStore::metal_hot_bytes() const {
+    return metal_ ? metal_->cur_hot_bytes : 0;
+}
+
+bool QsaSsdStore::resize_metal_hot(Devices &d, size_t new_host_budget) {
+    return metal_ && metal_->resize_hot(d, new_host_budget);
+}
+
+bool QsaSsdStore::shrink_metal_hot_for_prefill(Devices &d) {
+    if (!metal_ || metal_->store.host_budget <= metal_->base_host_budget) return false;
+    return metal_->resize_hot(d, metal_->base_host_budget);
+}
+
 size_t QsaSsdStore::decode_io_headroom() const {
     // Estimate the cold working set only after the last prefill group.
     // Avoid filling the machine with wired expert weights just before
@@ -409,13 +521,7 @@ size_t QsaSsdStore::decode_io_headroom() const {
         if (l->index_budget && full > l->host_slots)
             cold += (full - l->host_slots) * l->stride;
     }
-    // Leave room for the cold archive when it fits. When a large pinned hot KV
-    // cache is already configured (>= 1 GiB), reduce redundant OS-cache reserve
-    // so Decode retains high resident expert slots without idle memory headroom.
-    const size_t cap_headroom = metal_->store.host_budget >= (size_t(1536) << 20)
-                                    ? (size_t(512) << 20)
-                                    : (size_t(1536) << 20) - std::min(size_t(1024) << 20, metal_->store.host_budget / 2);
-    return std::min(cap_headroom, cold);
+    return metal_decode_io_headroom_bytes(cold, metal_->store.host_budget);
 }
 void *QsaSsdStore::events() const {
     return metal_->sync.get();
