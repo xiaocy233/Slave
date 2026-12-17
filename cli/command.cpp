@@ -199,7 +199,7 @@ int gguf_command(int argc, char **argv) {
                    "  --memory-report        log Metal allocations at startup and during generation\n"
                    "  --kv-q8 0|1           QSA KV format: 0 FP16 (default), 1 INT8 with FP32 scales (CUDA/Metal)\n"
                    "  --tokens N --ctx N     generation limit and context capacity (defaults: 32, 512)\n"
-                   "  --ubatch N             prompt rows per physical batch (1..2048, grouped Metal QSA also 4096)\n"
+                   "  --ubatch N             prompt rows per physical batch (1..2048, default: 2048, grouped Metal QSA also 4096)\n"
                    "  --thinking             enable reasoning in the chat template\n"
                    "  --reasoning-effort L   set chat reasoning effort: off, low, medium, high, xhigh\n"
                    "  --tools JSON           inline JSON tool schema array or function object\n"

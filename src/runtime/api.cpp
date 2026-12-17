@@ -93,7 +93,7 @@ extern "C" qwenedge_runtime_options qwenedge_default_runtime_options(void) {
     options.struct_size = sizeof(options);
     options.expert_prefetch = 8;
     options.cpu_expert_cap = 8;
-    options.prefill_rows = 128;
+    options.prefill_rows = 2048;
     options.mtp_vocab_tiles = -1;
     options.kv_gpu_mb = -1;
     options.kv_host_mb = -1;
