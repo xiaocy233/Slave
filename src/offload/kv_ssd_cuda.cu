@@ -1428,7 +1428,7 @@ __device__ __forceinline__ void qsa_cp_async_16(void *smem_ptr, const void *gmem
 #endif
 }
 
-template <int GQA>
+template <int GQA, bool AllowFallback>
 __global__ void __launch_bounds__(128, 2) qsa_sparse_prefill_256(
         const float *__restrict__ q,
         const __half *__restrict__ k_cache,
@@ -1441,10 +1441,12 @@ __global__ void __launch_bounds__(128, 2) qsa_sparse_prefill_256(
         const int *__restrict__ positions,
         float *__restrict__ out,
         int kv_heads, int n_sel, float scale) {
-    const bool use_fallback = (unique_cnt && *unique_cnt > max_stage);
-    if (use_fallback) {
-        k_cache = k_fallback;
-        v_cache = v_fallback;
+    const bool use_fallback = AllowFallback && (unique_cnt && *unique_cnt > max_stage);
+    if constexpr (AllowFallback) {
+        if (use_fallback) {
+            k_cache = k_fallback;
+            v_cache = v_fallback;
+        }
     }
     constexpr int D = 256;
     constexpr int DP = 256 + 8; // +8 halfs = 16B padding to eliminate bank conflicts
@@ -1509,7 +1511,9 @@ __global__ void __launch_bounds__(128, 2) qsa_sparse_prefill_256(
             const int cell = cells_arr[r];
             uint4 *smem_dst = reinterpret_cast<uint4 *>(&dst_buf[r][c4 * 8]);
             if (cell >= 0) {
-                if (!use_fallback) {
+                if constexpr (!AllowFallback) {
+                    qsa_cp_async_16(smem_dst, src_u4 + size_t(cell) * kv_stride_u4 + c4);
+                } else if (!use_fallback) {
                     qsa_cp_async_16(smem_dst, src_u4 + size_t(cell) * kv_stride_u4 + c4);
                 } else {
                     *smem_dst = __ldcs(src_u4 + size_t(cell) * kv_stride_u4 + c4);
@@ -2091,10 +2095,10 @@ void launch_qsa_sparse_attn(ggml_tensor *out, cudaStream_t stream, void *) {
             float *o_tile = out_ptr + size_t(r0) * heads * head_dim;
             const int *p_tile = pos_ptr + r0;
             if (gqa == 8) {
-                qsa_sparse_prefill_256<8><<<dim3(kv_heads, cur_rows), 128, 0, stream>>>(
+                qsa_sparse_prefill_256<8, true><<<dim3(kv_heads, cur_rows), 128, 0, stream>>>(
                     q_tile, k_stage, v_stage, k_raw, v_raw, ucnt, max_stage, remapped, p_tile, o_tile, kv_heads, n_sel, scale);
             } else {
-                qsa_sparse_prefill_256<12><<<dim3(kv_heads, cur_rows), 128, 0, stream>>>(
+                qsa_sparse_prefill_256<12, true><<<dim3(kv_heads, cur_rows), 128, 0, stream>>>(
                     q_tile, k_stage, v_stage, k_raw, v_raw, ucnt, max_stage, remapped, p_tile, o_tile, kv_heads, n_sel, scale);
             }
         }
@@ -2160,11 +2164,19 @@ void launch_qsa_sparse_attn(ggml_tensor *out, cudaStream_t stream, void *) {
         qsa_sparse_decode_reduce_256<<<dim3(heads, rows), 256, 0, stream>>>(partial, out_ptr, heads);
     } else {
         if (gqa == 8) {
-            qsa_sparse_prefill_256<8><<<dim3(kv_heads, rows), 128, 0, stream>>>(
-                q_ptr, k_use, v_use, k_raw, v_raw, d_ucnt, max_stage, sel_use, pos_ptr, out_ptr, kv_heads, n_sel, scale);
+            if (d_ucnt)
+                qsa_sparse_prefill_256<8, true><<<dim3(kv_heads, rows), 128, 0, stream>>>(
+                    q_ptr, k_use, v_use, k_raw, v_raw, d_ucnt, max_stage, sel_use, pos_ptr, out_ptr, kv_heads, n_sel, scale);
+            else
+                qsa_sparse_prefill_256<8, false><<<dim3(kv_heads, rows), 128, 0, stream>>>(
+                    q_ptr, k_use, v_use, k_raw, v_raw, d_ucnt, max_stage, sel_use, pos_ptr, out_ptr, kv_heads, n_sel, scale);
         } else {
-            qsa_sparse_prefill_256<12><<<dim3(kv_heads, rows), 128, 0, stream>>>(
-                q_ptr, k_use, v_use, k_raw, v_raw, d_ucnt, max_stage, sel_use, pos_ptr, out_ptr, kv_heads, n_sel, scale);
+            if (d_ucnt)
+                qsa_sparse_prefill_256<12, true><<<dim3(kv_heads, rows), 128, 0, stream>>>(
+                    q_ptr, k_use, v_use, k_raw, v_raw, d_ucnt, max_stage, sel_use, pos_ptr, out_ptr, kv_heads, n_sel, scale);
+            else
+                qsa_sparse_prefill_256<12, false><<<dim3(kv_heads, rows), 128, 0, stream>>>(
+                    q_ptr, k_use, v_use, k_raw, v_raw, d_ucnt, max_stage, sel_use, pos_ptr, out_ptr, kv_heads, n_sel, scale);
         }
     }
     check_cuda(cudaPeekAtLastError(), "qsa_cuda_sparse_attn");

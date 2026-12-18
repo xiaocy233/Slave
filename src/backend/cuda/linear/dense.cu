@@ -1146,7 +1146,7 @@ Tensor *hc_q8_mix(ggml_context *c, Tensor *weight, Tensor *q8, Tensor *normalize
 }
 
 namespace {
-static size_t align16_bytes(size_t n) { return (n + 15u) & ~size_t(15u); }
+static size_t align256_bytes(size_t n) { return (n + 255u) & ~size_t(255u); }
 
 __global__ void dequant_q6_k_to_f16(const block_q6_K *__restrict__ w, __half *__restrict__ dst, int total_blocks) {
     const int blk_idx = int(blockIdx.x);
@@ -1248,26 +1248,22 @@ __global__ void hc_pre_from_f16_vec4(const __half *__restrict__ gates_f16,
 
 Tensor *dense_q6_prefill_fp16(ggml_context *c, Tensor *weight, Tensor *x) {
     Tensor *inputs[]{weight, x};
-    const size_t K = size_t(weight->ne[0]), N = size_t(weight->ne[1]), M = size_t(x->ne[1]);
-    const size_t out_bytes = align16_bytes(N * M * sizeof(float));
-    const size_t w_bytes   = align16_bytes(K * N * sizeof(__half));
-    const size_t x_bytes   = align16_bytes(K * M * sizeof(__half));
-    const size_t y_bytes   = align16_bytes(N * M * sizeof(__half));
-    const size_t total_f32 = (out_bytes + w_bytes + x_bytes + y_bytes + sizeof(float) - 1) / sizeof(float);
-    auto *raw = ggml_custom_4d(c, GGML_TYPE_F32, int64_t(total_f32), 1, 1, 1, inputs, 2, require_cuda, 1, nullptr);
-    qwenedge_cuda_attach(raw, [](Tensor *t, cudaStream_t stream, void *) {
+    auto *out = ggml_custom_4d(c, GGML_TYPE_F32, weight->ne[1], x->ne[1], 1, 1, inputs, 2, require_cuda, 1, nullptr);
+    qwenedge_cuda_attach(out, [](Tensor *t, cudaStream_t stream, void *) {
         const auto *w = t->src[0];
         const auto *a = t->src[1];
         const int K = int(w->ne[0]);
         const int N = int(w->ne[1]);
         const int M = int(a->ne[1]);
-        auto *base = static_cast<uint8_t *>(t->data);
-        const size_t out_bytes = align16_bytes(size_t(N) * M * sizeof(float));
-        const size_t w_bytes   = align16_bytes(size_t(K) * N * sizeof(__half));
-        const size_t x_bytes   = align16_bytes(size_t(K) * M * sizeof(__half));
-        auto *w_f16 = reinterpret_cast<__half *>(base + out_bytes);
-        auto *x_f16 = reinterpret_cast<__half *>(base + out_bytes + w_bytes);
-        auto *y_f16 = reinterpret_cast<__half *>(base + out_bytes + w_bytes + x_bytes);
+        const size_t w_bytes = align256_bytes(size_t(K) * N * sizeof(__half));
+        const size_t x_bytes = align256_bytes(size_t(K) * M * sizeof(__half));
+        const size_t y_bytes = align256_bytes(size_t(N) * M * sizeof(__half));
+        size_t actual = 0;
+        auto *base = static_cast<uint8_t *>(qwenedge_cuda_pool_alloc(w_bytes + x_bytes + y_bytes, &actual));
+        if (!base) GGML_ABORT("dense_q6_prefill_fp16 GGML pool alloc failed");
+        auto *w_f16 = reinterpret_cast<__half *>(base);
+        auto *x_f16 = reinterpret_cast<__half *>(base + w_bytes);
+        auto *y_f16 = reinterpret_cast<__half *>(base + w_bytes + x_bytes);
         auto handle = static_cast<cublasHandle_t>(qwenedge_cuda_active_cublas_handle());
         if (!handle) GGML_ABORT("dense_q6_prefill_fp16 missing GGML cuBLAS handle");
         const int nblocks = int(size_t(K) * N / 256);
@@ -1291,10 +1287,11 @@ Tensor *dense_q6_prefill_fp16(ggml_context *c, Tensor *weight, Tensor *x) {
         const size_t yn4 = (size_t(N) * M) / 4;
         f16_to_f32_vec4<<<int((yn4 + 255) / 256), 256, 0, stream>>>(
             y_f16, static_cast<float *>(t->data), yn4);
+        qwenedge_cuda_pool_free(base, actual);
         check(cudaPeekAtLastError());
     }, nullptr, /*capturable=*/false);
-    ggml_set_name(raw, "dense_q6_prefill_fp16");
-    return ggml_view_2d(c, raw, weight->ne[1], x->ne[1], size_t(weight->ne[1]) * sizeof(float), 0);
+    ggml_set_name(out, "dense_q6_prefill_fp16");
+    return out;
 }
 
 bool supports_fp16_prefill_gemm() {
@@ -1303,33 +1300,28 @@ bool supports_fp16_prefill_gemm() {
         cudaGetLastError();
         return false;
     }
-    return free_b >= (512ull << 20); // Scratch is GGML graph-allocated & measured by ExpertWorkspace
+    return free_b >= (512ull << 20);
 }
 
 Tensor *dense_q8_prefill_fp16(ggml_context *c, Tensor *weight, Tensor *x) {
     Tensor *inputs[]{weight, x};
-    const size_t K = size_t(weight->ne[0]), N = size_t(weight->ne[1]), M = size_t(x->ne[1]);
-    const bool a_is_f16 = (x->type == GGML_TYPE_F16);
-    const size_t out_bytes = align16_bytes(N * M * sizeof(float));
-    const size_t w_bytes   = align16_bytes(K * N * sizeof(__half));
-    const size_t x_bytes   = a_is_f16 ? 0 : align16_bytes(K * M * sizeof(__half));
-    const size_t y_bytes   = align16_bytes(N * M * sizeof(__half));
-    const size_t total_f32 = (out_bytes + w_bytes + x_bytes + y_bytes + sizeof(float) - 1) / sizeof(float);
-    auto *raw = ggml_custom_4d(c, GGML_TYPE_F32, int64_t(total_f32), 1, 1, 1, inputs, 2, require_cuda, 1, nullptr);
-    qwenedge_cuda_attach(raw, [](Tensor *t, cudaStream_t stream, void *) {
+    auto *out = ggml_custom_4d(c, GGML_TYPE_F32, weight->ne[1], x->ne[1], 1, 1, inputs, 2, require_cuda, 1, nullptr);
+    qwenedge_cuda_attach(out, [](Tensor *t, cudaStream_t stream, void *) {
         const auto *w = t->src[0];
         const auto *a = t->src[1];
         const int K = int(w->ne[0]);
         const int N = int(w->ne[1]);
         const int M = int(a->ne[1]);
         const bool a_is_f16 = (a->type == GGML_TYPE_F16);
-        auto *base = static_cast<uint8_t *>(t->data);
-        const size_t out_bytes = align16_bytes(size_t(N) * M * sizeof(float));
-        const size_t w_bytes   = align16_bytes(size_t(K) * N * sizeof(__half));
-        const size_t x_bytes   = a_is_f16 ? 0 : align16_bytes(size_t(K) * M * sizeof(__half));
-        auto *w_f16 = reinterpret_cast<__half *>(base + out_bytes);
-        auto *x_f16 = reinterpret_cast<__half *>(base + out_bytes + w_bytes);
-        auto *y_f16 = reinterpret_cast<__half *>(base + out_bytes + w_bytes + x_bytes);
+        const size_t w_bytes = align256_bytes(size_t(K) * N * sizeof(__half));
+        const size_t x_bytes = a_is_f16 ? 0 : align256_bytes(size_t(K) * M * sizeof(__half));
+        const size_t y_bytes = align256_bytes(size_t(N) * M * sizeof(__half));
+        size_t actual = 0;
+        auto *base = static_cast<uint8_t *>(qwenedge_cuda_pool_alloc(w_bytes + x_bytes + y_bytes, &actual));
+        if (!base) GGML_ABORT("dense_q8_prefill_fp16 GGML pool alloc failed");
+        auto *w_f16 = reinterpret_cast<__half *>(base);
+        auto *x_f16 = reinterpret_cast<__half *>(base + w_bytes);
+        auto *y_f16 = reinterpret_cast<__half *>(base + w_bytes + x_bytes);
         auto handle = static_cast<cublasHandle_t>(qwenedge_cuda_active_cublas_handle());
         if (!handle) GGML_ABORT("dense_q8_prefill_fp16 missing GGML cuBLAS handle");
         const int nblocks = int(size_t(K) * N / 32);
@@ -1359,24 +1351,19 @@ Tensor *dense_q8_prefill_fp16(ggml_context *c, Tensor *weight, Tensor *x) {
         const size_t yn4 = (size_t(N) * M) / 4;
         f16_to_f32_vec4<<<int((yn4 + 255) / 256), 256, 0, stream>>>(
             y_f16, static_cast<float *>(t->data), yn4);
+        qwenedge_cuda_pool_free(base, actual);
         check(cudaPeekAtLastError());
     }, nullptr, /*capturable=*/false);
-    ggml_set_name(raw, "dense_q8_prefill_fp16");
-    return ggml_view_2d(c, raw, weight->ne[1], x->ne[1], size_t(weight->ne[1]) * sizeof(float), 0);
+    ggml_set_name(out, "dense_q8_prefill_fp16");
+    return out;
 }
 
 Tensor *hc_prefill_mix_fp16(ggml_context *c, Tensor *up_weight, Tensor *lo, Tensor *normalized) {
     Tensor *inputs[]{up_weight, lo, normalized};
     const int64_t hidden = normalized->ne[0];
     const int64_t rows = lo->ne[1];
-    const size_t K = size_t(up_weight->ne[0]), N = size_t(up_weight->ne[1]), M = size_t(rows);
-    const size_t out_bytes = align16_bytes(size_t(hidden) * M * sizeof(float));
-    const size_t w_bytes   = align16_bytes(K * N * sizeof(__half));
-    const size_t x_bytes   = align16_bytes(K * M * sizeof(__half));
-    const size_t y_bytes   = align16_bytes(N * M * sizeof(__half));
-    const size_t total_f32 = (out_bytes + w_bytes + x_bytes + y_bytes + sizeof(float) - 1) / sizeof(float);
-    auto *raw = ggml_custom_4d(c, GGML_TYPE_F32, int64_t(total_f32), 1, 1, 1, inputs, 3, require_cuda, 1, nullptr);
-    qwenedge_cuda_attach(raw, [](Tensor *t, cudaStream_t stream, void *) {
+    auto *out = ggml_custom_4d(c, GGML_TYPE_F32, hidden, rows, 1, 1, inputs, 3, require_cuda, 1, nullptr);
+    qwenedge_cuda_attach(out, [](Tensor *t, cudaStream_t stream, void *) {
         const auto *w = t->src[0];
         const auto *a = t->src[1];
         const auto *norm = t->src[2];
@@ -1384,13 +1371,15 @@ Tensor *hc_prefill_mix_fp16(ggml_context *c, Tensor *up_weight, Tensor *lo, Tens
         const int N = int(w->ne[1]); // 4 * hidden
         const int M = int(a->ne[1]);
         const int hidden = int(norm->ne[0]);
-        auto *base = static_cast<uint8_t *>(t->data);
-        const size_t out_bytes = align16_bytes(size_t(hidden) * M * sizeof(float));
-        const size_t w_bytes   = align16_bytes(size_t(K) * N * sizeof(__half));
-        const size_t x_bytes   = align16_bytes(size_t(K) * M * sizeof(__half));
-        auto *w_f16 = reinterpret_cast<__half *>(base + out_bytes);
-        auto *x_f16 = reinterpret_cast<__half *>(base + out_bytes + w_bytes);
-        auto *y_f16 = reinterpret_cast<__half *>(base + out_bytes + w_bytes + x_bytes);
+        const size_t w_bytes = align256_bytes(size_t(K) * N * sizeof(__half));
+        const size_t x_bytes = align256_bytes(size_t(K) * M * sizeof(__half));
+        const size_t y_bytes = align256_bytes(size_t(N) * M * sizeof(__half));
+        size_t actual = 0;
+        auto *base = static_cast<uint8_t *>(qwenedge_cuda_pool_alloc(w_bytes + x_bytes + y_bytes, &actual));
+        if (!base) GGML_ABORT("hc_prefill_mix_fp16 GGML pool alloc failed");
+        auto *w_f16 = reinterpret_cast<__half *>(base);
+        auto *x_f16 = reinterpret_cast<__half *>(base + w_bytes);
+        auto *y_f16 = reinterpret_cast<__half *>(base + w_bytes + x_bytes);
         auto handle = static_cast<cublasHandle_t>(qwenedge_cuda_active_cublas_handle());
         if (!handle) GGML_ABORT("hc_prefill_mix_fp16 missing GGML cuBLAS handle");
         const int nblocks = int(size_t(K) * N / 32);
@@ -1418,10 +1407,11 @@ Tensor *hc_prefill_mix_fp16(ggml_context *c, Tensor *up_weight, Tensor *lo, Tens
         else
             hc_pre_from_f16_vec4<false><<<(total4 + 255) / 256, 256, 0, stream>>>(
                 y_f16, norm->data, static_cast<float *>(t->data), hidden, M);
+        qwenedge_cuda_pool_free(base, actual);
         check(cudaPeekAtLastError());
     }, nullptr, /*capturable=*/false);
-    ggml_set_name(raw, "hc_prefill_mix_fp16");
-    return ggml_view_2d(c, raw, hidden, rows, size_t(hidden) * sizeof(float), 0);
+    ggml_set_name(out, "hc_prefill_mix_fp16");
+    return out;
 }
 
 bool dense_q6_weight(const Tensor *w) {

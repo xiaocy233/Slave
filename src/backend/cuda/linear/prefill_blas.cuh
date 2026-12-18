@@ -4,10 +4,20 @@
 extern "C" {
 GGML_BACKEND_API void qwenedge_cuda_prepare_prefill_blas(ggml_backend_t backend, int hidden, int heads, int experts);
 GGML_BACKEND_API void *qwenedge_cuda_active_cublas_handle(void);
+GGML_BACKEND_API void *qwenedge_cuda_pool_alloc(size_t size, size_t *actual_size);
+GGML_BACKEND_API void  qwenedge_cuda_pool_free(void *ptr, size_t actual_size);
 }
 
 extern "C" void *qwenedge_cuda_active_cublas_handle(void) {
     return g_qwenedge_active_cublas;
+}
+extern "C" void *qwenedge_cuda_pool_alloc(size_t size, size_t *actual_size) {
+    if (!g_qwenedge_active_pool) return nullptr;
+    return static_cast<ggml_cuda_pool *>(g_qwenedge_active_pool)->alloc(size, actual_size);
+}
+extern "C" void qwenedge_cuda_pool_free(void *ptr, size_t actual_size) {
+    if (g_qwenedge_active_pool && ptr)
+        static_cast<ggml_cuda_pool *>(g_qwenedge_active_pool)->free(ptr, actual_size);
 }
 
 extern "C" void qwenedge_cuda_prepare_prefill_blas(ggml_backend_t backend, int hidden, int heads, int experts) {

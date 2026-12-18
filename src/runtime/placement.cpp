@@ -102,9 +102,7 @@ void Session::State::create_experts(const MeasureExpertGraphs &measure, Codebook
     cfg.build_miss_grid = model.architecture.graph == BlockGraph::HyperConnection &&
                           (use_kv_ssd || (!o.cpu_kv && !cb.place && !cb.host_kv));
 #else
-    const bool large_moe = model.dimensions.experts >= 512;
-    if (large_moe && cfg.threads >= 16 && !o.prefetch_explicit && !has_loaded_profile) cfg.prefetch = 0;
-    cfg.cpu_cap = o.cpu_expert_cap < 0 ? (large_moe && cfg.threads >= 16 ? 24 : 8) : o.cpu_expert_cap;
+    cfg.cpu_cap = o.cpu_expert_cap < 0 ? 8 : o.cpu_expert_cap;
     cfg.pin_layers = o.pin_layers;
     cfg.codebooks = codebooks.bytes ? &codebooks : nullptr;
     hw_plan.expert_threads = cfg.threads;
@@ -122,17 +120,34 @@ void Session::State::create_experts(const MeasureExpertGraphs &measure, Codebook
 #ifdef QWENEDGE_HAS_CUDA
     if (split) hw_plan.gpu_experts = split->resident_slots();
     if (split && split->supports_autotune()) {
+        // Model-agnostic prior when GPU cache holds <50% of experts on high-core hosts:
+        // start at p=0 (avoid speculative PCIe pollution until replay proves prefetch gain)
+        // and cap auto cpu_cap <= cfg.threads so entry_budget is never accidentally triggered.
+        const bool low_cache_ratio =
+            model.dimensions.experts > 0 && split->resident_slots() * 2 < model.dimensions.experts;
+        const int high_cap = std::min(32, std::max(8, cfg.threads));
+        int init_prefetch = cfg.prefetch;
+        int init_cpu_cap = cfg.cpu_cap;
+        if (low_cache_ratio && cfg.threads >= 16) {
+            if (!o.prefetch_explicit && !has_loaded_profile) init_prefetch = 0;
+            if (o.cpu_expert_cap < 0) init_cpu_cap = high_cap;
+        }
         const auto *init_costs = has_loaded_profile ? &loaded_profile.costs : nullptr;
-        const int eff_c_max = (large_moe && cfg.threads >= 16) ? std::max(hw_plan.c_max, 32) : hw_plan.c_max;
+        const int eff_c_max = (low_cache_ratio && cfg.threads >= 16)
+                                  ? std::max(hw_plan.c_max, high_cap)
+                                  : hw_plan.c_max;
         if (o.offline_calibration_mode) {
-            autotune.init(AutotuneController::Mode::OfflineCalibration, split.get(), {cfg.prefetch, cfg.cpu_cap},
+            autotune.init(AutotuneController::Mode::OfflineCalibration, split.get(), {init_prefetch, init_cpu_cap},
                           model.dimensions.used, cfg.threads, hw_plan.p_max, eff_c_max, init_costs);
         } else if (!o.no_online_tune && !cb.place) {
-            autotune.init(AutotuneController::Mode::Online, split.get(), {cfg.prefetch, cfg.cpu_cap},
+            autotune.init(AutotuneController::Mode::Online, split.get(), {init_prefetch, init_cpu_cap},
                           model.dimensions.used, cfg.threads, hw_plan.p_max, eff_c_max, init_costs);
         } else {
-            split->set_tuning_policy(cfg.prefetch, cfg.cpu_cap,
+            split->set_tuning_policy(init_prefetch, init_cpu_cap,
                                      /*fixed_policy=*/true, /*tunable_graph=*/false);
+            if (low_cache_ratio && cfg.threads >= 32 && init_cpu_cap >= 16) {
+                split->set_cold_policy(2, 4);
+            }
         }
     }
 #endif

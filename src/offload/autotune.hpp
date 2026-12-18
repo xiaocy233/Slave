@@ -228,11 +228,13 @@ class AutotuneController {
         std::array<int32_t, 256> freq{};
         std::array<int32_t, 256> last_use{};
         std::array<int32_t, 256> last_routed{};
-        std::vector<int32_t> ext_slots, ext_owner, ext_freq, ext_last_use, ext_last_routed;
+        std::array<int32_t, 256> pref_epoch{};
+        std::vector<int32_t> ext_slots, ext_owner, ext_freq, ext_last_use, ext_last_routed, ext_pref_epoch;
 
         static SimLayerState from_snapshot(const LayerCacheSnapshot &s);
         void step(const uint16_t *ids, int n_ids, int rows, int limit, bool predict, int cpu_cap,
-                  int &out_loads, int &out_cpu_jobs);
+                  int &out_loads, int &out_cpu_jobs, int max_cold_rows = 1, int demand_cap = 0,
+                  int *out_pref_hits = nullptr);
     };
 
     void learn_from_records(const TuneLayerRecord *records, int n_layers, int rows, double round_us,
@@ -241,6 +243,7 @@ class AutotuneController {
     PolicyEvaluation evaluate_single_policy(PolicyPair cand, size_t start_idx) const;
     bool try_adapt(int decode_round, size_t recent_window, double min_gain_ratio, const char *reason);
     void update_cold_policy();
+    void compute_cold_policy(PolicyPair pol, int &max_cold_rows, int &demand_cap) const;
 
     Mode mode_ = Mode::Disabled;
     Experts *experts_ = nullptr;
@@ -261,6 +264,13 @@ class AutotuneController {
     bool round_recorded_ = false;
     bool round_sampled_ = false;
     bool force_next_sample_ = false;
+    bool verify_adaptation_ = false;
+    PolicyPair pre_adapt_policy_{};
+    double pre_adapt_tpot_us_ = 0.0;
+    double post_adapt_us_sum_ = 0.0;
+    int post_adapt_tokens_ = 0;
+    int post_adapt_rounds_ = 0;
+    std::vector<PolicyPair> rejected_policies_;
     int burst_trace_rounds_ = 0;
     int round_slot_ = 0;
     int sampled_rounds_ = 0;

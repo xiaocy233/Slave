@@ -357,6 +357,27 @@ CudaKvExpertPlan solve_cuda_kv_expert_plan(const CudaKvExpertPlanInput &in) {
     const int max_possible_slots = compute_slots(vram_for_kv_and_experts);
     const int min_feasible_slots = std::min(in.experts_per_layer, std::min(16, max_possible_slots));
 
+    // On MoE offload models, Prefill already saturates PCIe streaming cold experts.
+    // Offloading KV to host RAM when full KV comfortably fits in VRAM with a healthy
+    // resident expert cache (>=25% of experts, >=96 slots, KV <= 35% of pool) hurts
+    // Prefill via PCIe contention and adds Decode staging/dedup overhead.
+    if (full_kv_bytes <= vram_for_kv_and_experts) {
+        const int slots_all_gpu = compute_slots(vram_for_kv_and_experts - full_kv_bytes);
+        const int healthy_slots = std::min(in.experts_per_layer, std::max(96, in.experts_per_layer / 4));
+        if (slots_all_gpu >= healthy_slots && full_kv_bytes * 100ull <= vram_for_kv_and_experts * 35ull) {
+            out.mode = CudaKvPlanMode::AllGpu;
+            out.resolved_kv_gpu_mb = QWENEDGE_KV_BUDGET_UNLIMITED;
+            out.estimated_gpu_kv_bytes = full_kv_bytes;
+            out.estimated_gpu_experts = slots_all_gpu;
+            char buf[192];
+            std::snprintf(buf, sizeof(buf),
+                          "MoE offload: AllGpu %d MiB preserves %d/%d slots without Prefill/Decode PCIe KV contention",
+                          full_kv_mb, slots_all_gpu, in.experts_per_layer);
+            out.rationale = buf;
+            return out;
+        }
+    }
+
     bool found = false;
     double best_total_ms = std::numeric_limits<double>::infinity();
     double best_moe_ms = 0.0;

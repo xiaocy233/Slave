@@ -191,8 +191,11 @@ NonKvVramBreakdown estimate_non_kv_vram_breakdown(const Weights &target, const W
         target, target_shape, context, draft_tokens, eff_prefill, cpu_kv, use_kv_ssd, exclude_qsa_kv_data);
     if (drafter) {
         Shape draft_shape(*drafter);
+        const int draft_cap = drafter->architecture.dflash2()
+                                  ? std::min(context, draft_shape.window + 8)
+                                  : context;
         out.state_bytes += estimate_single_memory_vram(
-            *drafter, draft_shape, context, 0, eff_prefill, cpu_kv, false, false);
+            *drafter, draft_shape, draft_cap, 0, eff_prefill, cpu_kv, false, false);
     } else if (target.dimensions.mtp_blocks > 0 && draft_tokens > 0) {
         Shape mtp_shape(target, true);
         out.state_bytes += estimate_single_memory_vram(
@@ -438,6 +441,7 @@ AutotuneController::SimLayerState AutotuneController::SimLayerState::from_snapsh
         for (int i = 0; i < st.total && i < int(s.frequency.size()); ++i) st.freq[i] = s.frequency[i];
         for (int i = 0; i < st.total && i < int(s.last_use.size()); ++i) st.last_use[i] = s.last_use[i];
         for (int i = 0; i < st.total && i < int(s.last_routed.size()); ++i) st.last_routed[i] = s.last_routed[i];
+        st.pref_epoch.fill(-1);
     } else {
         st.ext_slots.assign(s.slots.begin(), s.slots.end());
         st.ext_owner.assign(std::max(1, st.cap), -1);
@@ -446,15 +450,18 @@ AutotuneController::SimLayerState AutotuneController::SimLayerState::from_snapsh
         st.ext_freq.assign(s.frequency.begin(), s.frequency.end());
         st.ext_last_use.assign(s.last_use.begin(), s.last_use.end());
         st.ext_last_routed.assign(s.last_routed.begin(), s.last_routed.end());
+        st.ext_pref_epoch.assign(st.ext_slots.size(), -1);
     }
     return st;
 }
 
 void AutotuneController::SimLayerState::step(const uint16_t *ids, int n_ids, int rows, int limit,
                                              bool predict, int cpu_cap, int &out_loads,
-                                             int &out_cpu_jobs) {
+                                             int &out_cpu_jobs, int max_cold_rows, int demand_cap,
+                                             int *out_pref_hits) {
     out_loads = 0;
     out_cpu_jobs = 0;
+    if (out_pref_hits) *out_pref_hits = 0;
     if (!dynamic || total <= 0 || n_ids <= 0) return;
     if (predict && limit <= 0) return;
 
@@ -465,6 +472,7 @@ void AutotuneController::SimLayerState::step(const uint16_t *ids, int n_ids, int
     int32_t *fr = total <= 256 ? freq.data() : ext_freq.data();
     int32_t *lu = total <= 256 ? last_use.data() : ext_last_use.data();
     int32_t *lr = total <= 256 ? last_routed.data() : ext_last_routed.data();
+    int32_t *pe = total <= 256 ? pref_epoch.data() : ext_pref_epoch.data();
 
     const int n_exp = std::min(total, 1024);
     if (!predict && epoch > 1 && ((epoch - 1) & 7) == 0) {
@@ -510,12 +518,15 @@ void AutotuneController::SimLayerState::step(const uint16_t *ids, int n_ids, int
     const bool protect_previous = predict && epoch > 0;
     int rank_cpu = 0;
 
+    int pref_hits = 0;
     for (int t = 0; t < n_touched; ++t) {
         const int e = touched[t];
-        if (sl[e] < 0) {
+        if (sl[e] >= 0) {
+            if (!predict && pe[e] == epoch) ++pref_hits;
+        } else {
             const int used = votes_buf[e];
             const bool recent = lr[e] > 0 && lr[e] == eff_epoch - 1;
-            const bool candidate = eff_cpu_cap > 0 && used == 1 && !recent;
+            const bool candidate = eff_cpu_cap > 0 && used > 0 && used <= max_cold_rows && !recent;
             const bool on_cpu = candidate && (rank_cpu < eff_cpu_cap);
             if (candidate) ++rank_cpu;
             if (!predict && on_cpu) {
@@ -540,7 +551,8 @@ void AutotuneController::SimLayerState::step(const uint16_t *ids, int n_ids, int
         }
     }
 
-    const int loads = std::min(n_victims, predict ? std::min(n_misses, limit) : n_misses);
+    const int demand_lim = (demand_cap > 0 && eff_cpu_cap > 0) ? std::min(n_misses, demand_cap) : n_misses;
+    const int loads = std::min(n_victims, predict ? std::min(n_misses, limit) : demand_lim);
     if (loads > 0) {
         for (int k = 0; k < loads; ++k) {
             int best_m = k;
@@ -560,9 +572,11 @@ void AutotuneController::SimLayerState::step(const uint16_t *ids, int n_ids, int
             sl[src] = dst;
             ow[dst] = src;
             lu[src] = epoch;
+            if (predict) pe[src] = epoch + 1;
         }
     }
     out_loads = loads;
+    if (out_pref_hits) *out_pref_hits = pref_hits;
 
     for (int t = 0; t < n_touched; ++t) {
         const int e = touched[t];
@@ -604,6 +618,8 @@ void AutotuneController::init(Mode mode,
     anchor_state_.clear();
     window_.clear();
     events_.clear();
+    verify_adaptation_ = false;
+    rejected_policies_.clear();
     bool has_warm_costs = false;
     if (initial_costs) {
         for (const auto &[k, sc] : initial_costs->shapes) {
@@ -918,13 +934,34 @@ void AutotuneController::finish_round(int decode_round, int physical_rows, int c
     if (cooldown_rounds_ > 0) --cooldown_rounds_;
 
     const bool was_probe = (round_executed_ != policy_);
+    // Closed-loop 2% regression guard: compare pure hardware round_us (free of token acceptance variance).
+    if (verify_adaptation_ && !was_probe && round_us > 50.0) {
+        post_adapt_us_sum_ += round_us;
+        ++post_adapt_rounds_;
+        if (post_adapt_rounds_ >= 8) {
+            const double post_round_us = post_adapt_us_sum_ / double(post_adapt_rounds_);
+            verify_adaptation_ = false;
+            if (pre_adapt_tpot_us_ > 0.0 && post_round_us > pre_adapt_tpot_us_ * 1.02) {
+                const double reg_pct = 100.0 * (post_round_us / pre_adapt_tpot_us_ - 1.0);
+                rejected_policies_.push_back(policy_);
+                events_.push_back({decode_round, policy_, pre_adapt_policy_, -reg_pct, "rollback_gt2pct"});
+                policy_ = pre_adapt_policy_;
+                experts_->set_tuning_policy(policy_.prefetch, policy_.cpu_cap, true, true);
+                update_cold_policy();
+                cooldown_rounds_ = 32;
+                steady_rounds_ = 0;
+                consecutive_slow_rounds_ = 0;
+            }
+        }
+    }
+
     if (round_recorded_ && burst_trace_rounds_ > 0) {
         --burst_trace_rounds_;
         if (burst_trace_rounds_ == 0) {
             const bool is_bootstrap = !has_warm_profile_;
             const char *reason = is_bootstrap ? "online_bootstrap"
                                : (policy_.cpu_cap == 0 ? "online_c0_recovery" : "mid_request_contention_rescue");
-            const double min_gain = is_bootstrap ? 1.03 : 1.05;
+            const double min_gain = is_bootstrap ? 1.06 : 1.06;
             if (window_.size() >= 6 && sampled_rounds_ >= 1) {
                 if (try_adapt(decode_round, window_.size(), min_gain, reason)) {
                     steady_rounds_ = 0;
@@ -1069,14 +1106,18 @@ PolicyEvaluation AutotuneController::evaluate_single_policy(PolicyPair cand, siz
                 continue;
             }
 
-            int p_loads = 0, m_loads = 0, x_jobs = 0, dummy_cpu = 0;
+            int p_loads = 0, m_loads = 0, x_jobs = 0, dummy_cpu = 0, p_hits = 0;
+            int cand_cold_rows = 1, cand_demand_cap = 0;
+            compute_cold_policy(cand, cand_cold_rows, cand_demand_cap);
             if (l > 0 && tr.layers[l].n_predicted > 0) {
                 st.step(tr.layers[l].predicted.data(), tr.layers[l].n_predicted, b,
-                        cand.prefetch, /*predict=*/true, cand.cpu_cap, p_loads, dummy_cpu);
+                        cand.prefetch, /*predict=*/true, cand.cpu_cap, p_loads, dummy_cpu,
+                        cand_cold_rows, cand_demand_cap);
             }
             if (tr.layers[l].n_actual > 0) {
                 st.step(tr.layers[l].actual.data(), tr.layers[l].n_actual, b,
-                        cand.prefetch, /*predict=*/false, cand.cpu_cap, m_loads, x_jobs);
+                        cand.prefetch, /*predict=*/false, cand.cpu_cap, m_loads, x_jobs,
+                        cand_cold_rows, cand_demand_cap, &p_hits);
             }
 
             eval.prefetch_copies += uint64_t(p_loads);
@@ -1090,7 +1131,18 @@ PolicyEvaluation AutotuneController::evaluate_single_policy(PolicyPair cand, siz
             const double j_us = (x_jobs == 0)
                                     ? t_gpu
                                     : (std::max(t_gpu, sc.get_cpu_us(x_jobs, costs_.cpu_threads)) + sc.get_sync_us());
-            const double exposed_pref = std::max(0.0, double(p_loads) * sc.get_prefetch_us() - overlap);
+            // General replay-driven prefetch cost model (model-agnostic, zero expert-count magic numbers):
+            // - Useful prefetch hits (p_hits) may overlap partially with compute when PCIe is not busy
+            //   serving synchronous demand copies.
+            // - Wasted prefetches (p_loads - p_hits) pollute the cache and consume PCIe/SM bandwidth
+            //   with zero return, so they are always accounted as exposed cost.
+            const int useful_pref = std::min(p_loads, p_hits);
+            const int wasted_pref = std::max(0, p_loads - useful_pref);
+            const double useful_pref_us = double(useful_pref) * sc.get_prefetch_us();
+            const double wasted_pref_us = double(wasted_pref) * sc.get_prefetch_us();
+            const double pcie_busy_us   = double(m_loads) * sc.get_demand_us();
+            const double free_overlap   = std::max(0.0, overlap - pcie_busy_us) * 0.65;
+            const double exposed_pref   = wasted_pref_us + std::max(0.0, useful_pref_us - free_overlap);
             const double l_us = double(m_loads) * sc.get_demand_us() + exposed_pref;
 
             round_moe_us += j_us + l_us;
@@ -1142,8 +1194,12 @@ std::vector<PolicyEvaluation> AutotuneController::rank_policies(int max_rounds, 
     std::vector<PolicyEvaluation> all;
     all.reserve(p_grid.size() * c_grid.size());
     for (int p : p_grid)
-        for (int c : c_grid)
-            all.push_back(evaluate_single_policy({p, c}, start_idx));
+        for (int c : c_grid) {
+            const PolicyPair cand{p, c};
+            if (std::find(rejected_policies_.begin(), rejected_policies_.end(), cand) != rejected_policies_.end())
+                continue;
+            all.push_back(evaluate_single_policy(cand, start_idx));
+        }
 
     std::stable_sort(all.begin(), all.end(), [](const PolicyEvaluation &a, const PolicyEvaluation &b) {
         return a.predicted_tpot_ms < b.predicted_tpot_ms;
@@ -1171,6 +1227,23 @@ bool AutotuneController::try_adapt(int decode_round, size_t recent_window, doubl
     if (best.policy == policy_ || best.predicted_tpot_ms <= 0.0) return false;
     if (incumbent_tpot <= best.predicted_tpot_ms * min_gain_ratio) return false;
 
+    // Measure incumbent mean wall-clock round_us over the trace window for the 2% rollback guard.
+    double inc_us = 0.0;
+    int inc_rds = 0;
+    const size_t w_start = recent_window < window_.size() ? (window_.size() - recent_window) : 0;
+    for (size_t i = w_start; i < window_.size(); ++i) {
+        if (window_[i].executed == policy_ && window_[i].round_us > 50.0) {
+            inc_us += window_[i].round_us;
+            ++inc_rds;
+        }
+    }
+    pre_adapt_policy_ = policy_;
+    pre_adapt_tpot_us_ = inc_rds > 0 ? (inc_us / double(inc_rds)) : 0.0;
+    post_adapt_us_sum_ = 0.0;
+    post_adapt_tokens_ = 0;
+    post_adapt_rounds_ = 0;
+    verify_adaptation_ = (pre_adapt_tpot_us_ > 0.0);
+
     const double gain_pct = 100.0 * (incumbent_tpot / best.predicted_tpot_ms - 1.0);
     events_.push_back({decode_round, policy_, best.policy, gain_pct, reason});
     policy_ = best.policy;
@@ -1179,14 +1252,17 @@ bool AutotuneController::try_adapt(int decode_round, size_t recent_window, doubl
     return true;
 }
 
-void AutotuneController::update_cold_policy() {
-    if (!experts_) return;
-    if (policy_.cpu_cap < 16) {
-        experts_->set_cold_policy(1, 0);
-        return;
+void AutotuneController::compute_cold_policy(PolicyPair pol, int &max_cold_rows, int &demand_cap) const {
+    max_cold_rows = 1;
+    demand_cap = 0;
+    if (pol.cpu_cap < 16) return;
+    bool low_cache_ratio = false;
+    for (const auto &st : shape_prototypes_) {
+        if (st.dynamic && st.total > 0 && st.cap * 2 < st.total) {
+            low_cache_ratio = true;
+            break;
+        }
     }
-    int max_experts = 0;
-    for (const auto &st : shape_prototypes_) max_experts = std::max(max_experts, st.total);
     bool cpu_beats_pcie = false;
     bool has_measured = false;
     for (const auto &[_, sh] : costs_.shapes) {
@@ -1200,14 +1276,19 @@ void AutotuneController::update_cold_policy() {
         }
     }
     if (!has_measured) {
-        // Prior before first timing sample: only enable aggressive cold-2/demand-cap on high-core hosts.
         cpu_beats_pcie = (expert_threads_ >= 32);
     }
     if (cpu_beats_pcie) {
-        experts_->set_cold_policy(2, max_experts >= 512 ? 4 : 0);
-    } else {
-        experts_->set_cold_policy(1, 0);
+        max_cold_rows = 2;
+        demand_cap = low_cache_ratio ? 4 : 0;
     }
+}
+
+void AutotuneController::update_cold_policy() {
+    if (!experts_) return;
+    int max_cold_rows = 1, demand_cap = 0;
+    compute_cold_policy(policy_, max_cold_rows, demand_cap);
+    experts_->set_cold_policy(max_cold_rows, demand_cap);
 }
 
 std::vector<PolicyPair> AutotuneController::pick_trial_finalists(

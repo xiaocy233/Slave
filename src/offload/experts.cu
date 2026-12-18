@@ -831,7 +831,7 @@ struct Split final : Experts {
           total(int(m.get(m.layer_name(0, m.architecture.routed->gate))->ne[2])),
           mixed_iq_cache(m.architecture.graph == BlockGraph::HyperConnection),
           prefetch_budget(prefetch), cpu_cap(cpu_max), cpu_threads(threads),
-          pool(threads, m.architecture.graph == BlockGraph::HyperConnection && threads >= 4 && pin_layers >= 0 ? 4096 : 0,
+          pool(threads, m.architecture.graph == BlockGraph::HyperConnection && pin_layers >= 0 ? (threads >= 16 ? 16384 : (threads >= 4 ? 4096 : 0)) : 0,
                detect_gpu_numa_node(0)) {
         if (width % 32 || inner % 32 || cap < 0 || cap > total)
             throw std::runtime_error("Invalid expert plan");
