@@ -63,9 +63,9 @@ qwenedge::GenerationOptions options(const qwenedge_options *p, const qwenedge_ru
         o.prefill_rows = runtime->prefill_rows;
         o.mtp_vocab_tiles = runtime->mtp_vocab_tiles;
         o.thinking = runtime->thinking != 0;
-        if (runtime->kv_gpu_mb < -1 || runtime->kv_gpu_mb > 65536)
+        if (runtime->kv_gpu_mb < QWENEDGE_KV_BUDGET_AUTO || runtime->kv_gpu_mb > 65536)
             throw std::invalid_argument("Invalid GPU KV cache budget");
-        if (runtime->kv_host_mb < -1 || runtime->kv_host_mb > 262144)
+        if (runtime->kv_host_mb < QWENEDGE_KV_BUDGET_AUTO || runtime->kv_host_mb > 262144)
             throw std::invalid_argument("Invalid host KV cache budget");
         o.kv_gpu_mb = runtime->kv_gpu_mb;
         o.kv_host_mb = runtime->kv_host_mb;
@@ -95,8 +95,8 @@ extern "C" qwenedge_runtime_options qwenedge_default_runtime_options(void) {
     options.cpu_expert_cap = 8;
     options.prefill_rows = 2048;
     options.mtp_vocab_tiles = -1;
-    options.kv_gpu_mb = -1;
-    options.kv_host_mb = -1;
+    options.kv_gpu_mb = QWENEDGE_KV_BUDGET_AUTO;
+    options.kv_host_mb = QWENEDGE_KV_BUDGET_AUTO;
     return options;
 }
 extern "C" int qwenedge_session_open(const qwenedge_options *p, const qwenedge_callbacks *cb, qwenedge_session **handle,

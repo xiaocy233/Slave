@@ -9,9 +9,14 @@
 #ifdef QWENEDGE_HAS_CUDA
 #include "backend/cuda/moe/gpu_moe.hpp"
 #include "backend/cuda/linear/dense.hpp"
+#include "offload/cuda_kv_plan.hpp"
+#include <cuda_runtime.h>
 #endif
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
 #include <future>
 
 namespace qwenedge {
@@ -59,6 +64,30 @@ GenerationOptions resolve_initial_options(GenerationOptions o, native::SavedTune
     }
     const auto eff = parse_reasoning_effort(o.reasoning_effort);
     if (!o.tools_json.empty()) (void)native::parse_tools_json(o.tools_json);
+    if (!o.kv_ssd_dir.empty()) {
+        std::error_code ec;
+        const std::filesystem::path dir_path(std::u8string(o.kv_ssd_dir.begin(), o.kv_ssd_dir.end()));
+        bool ok = false;
+        if (std::filesystem::exists(dir_path, ec)) {
+            ok = !ec && std::filesystem::is_directory(dir_path, ec) && !ec;
+        } else if (!ec) {
+            std::filesystem::create_directories(dir_path, ec);
+            ok = !ec && std::filesystem::is_directory(dir_path, ec) && !ec;
+        }
+        if (ok) {
+            const auto probe = dir_path / (".qwenedge_kv_probe_" + std::to_string(
+                std::chrono::steady_clock::now().time_since_epoch().count()));
+            std::ofstream test_out(probe, std::ios::binary | std::ios::trunc);
+            ok = test_out.good();
+            test_out.close();
+            std::filesystem::remove(probe, ec);
+        }
+        if (!ok) {
+            std::fprintf(stderr, "Warning: invalid or non-writable --kv-ssd-dir '%s'; disabling SSD KV offload\n",
+                         o.kv_ssd_dir.c_str());
+            o.kv_ssd_dir.clear();
+        }
+    }
     if (!o.reasoning_effort.empty() || !o.tools_json.empty()) o.chat = true;
     if (o.chat) o.thinking = resolve_thinking_enabled(eff, o.thinking);
     return o;
@@ -176,7 +205,7 @@ Weights *Session::State::load_draft(std::vector<int> &taps) {
     if (mtp) return draft_weights;
     const bool df2 = draft_weights->architecture.dflash2();
     if (o.width < 0 && devices.gpu && (mixed || resident_round(model))) {
-        width = df2 ? 7 : devices.backend() == Backend::Metal ? 2 : 5;
+        width = df2 ? (devices.backend() == Backend::Metal ? 7 : 4) : devices.backend() == Backend::Metal ? 2 : 5;
 #ifdef QWENEDGE_HAS_METAL
         // With streamed experts, seven proposals multiply SSD
         // misses before their acceptance is known. Four target
@@ -367,12 +396,131 @@ KvBudget Session::State::plan_kv(const Weights *draft_weights) {
         throw std::invalid_argument("--kv-ssd-dir requires a QSA model");
 #endif
     }
+#ifdef QWENEDGE_HAS_CUDA
+    std::optional<uint64_t> planned_gpu_kv_bytes;
+    bool pinned_host_ring_mode = false;
+    if (devices.gpu) {
+        const Shape target_shape(model);
+        int qsa_layers = 0;
+        for (int i = 0; i < target_shape.layers; ++i)
+            if (!target_shape.recurrent[i] && target_shape.qsa_ratio(i) > 0) ++qsa_layers;
+        if (mtp) {
+            const Shape mtp_shape(model, true);
+            for (int i = 0; i < mtp_shape.layers; ++i)
+                if (!mtp_shape.recurrent[i] && mtp_shape.qsa_ratio(i) > 0) ++qsa_layers;
+        }
+        if (qsa_layers > 0) {
+            size_t free_b = 0, total_b = 0;
+            ggml_backend_dev_memory(ggml_backend_get_device(devices.fast()), &free_b, &total_b);
+            size_t cuda_free = 0, cuda_total = 0;
+            if (cudaMemGetInfo(&cuda_free, &cuda_total) == cudaSuccess && cuda_total > 0) {
+                free_b = cuda_free;
+                total_b = cuda_total;
+            }
+            if (expert_budget.user_specified && expert_budget.limit > 0) {
+                const size_t weights_committed =
+                    model.allocated_device_bytes() + (drafter ? drafter->allocated_device_bytes() : 0);
+                const size_t committed = std::max(weights_committed, expert_budget.committed(free_b));
+                const size_t budget_rem = expert_budget.limit > committed ? (expert_budget.limit - committed) : 0;
+                free_b = std::min(free_b, budget_rem);
+            }
+
+            CudaKvExpertPlanInput plan_in{};
+            plan_in.total_vram_bytes = uint64_t(total_b);
+            plan_in.free_vram_after_backbone_bytes = uint64_t(free_b);
+            plan_in.non_kv_state_and_workspace_bytes = estimate_cuda_non_kv_vram(
+                model, drafter.get(), devices, o.context, o.prefill_rows, width, o.cpu_kv, use_kv_ssd, mixed);
+            plan_in.available_host_ram_bytes = uint64_t(expert_pack_budget()) * 4ull / 3ull;
+            const size_t total_w = model.device_weight_bytes();
+            const size_t dev_w = model.allocated_device_bytes();
+            plan_in.host_model_weight_bytes = total_w > dev_w ? uint64_t(total_w - dev_w) : 0ull;
+            plan_in.total_layers = target_shape.layers + (mtp ? model.dimensions.mtp_blocks : 0);
+            plan_in.qsa_layers = qsa_layers;
+            plan_in.kv_row_bytes = qsa_kv_row_bytes(target_shape.head_dim, target_shape.kv_heads, o.kv_format);
+            plan_in.context = o.context;
+            plan_in.index_budget = target_shape.index_budget > 0 ? target_shape.index_budget : 2048;
+
+            if (mixed && model.dimensions.used > 0 && model.dimensions.experts > 0 && model.architecture.routed) {
+                plan_in.total_moe_layers = model.dimensions.target_blocks();
+                plan_in.experts_per_layer = model.dimensions.experts;
+                plan_in.top_k = model.dimensions.used;
+                const auto &names = *model.architecture.routed;
+                uint64_t slot_bytes = 0;
+                for (int i = 0; i < plan_in.total_moe_layers; ++i) {
+                    slot_bytes += ggml_nbytes(model.get(model.layer_name(i, names.gate))) /
+                                      uint64_t(plan_in.experts_per_layer) +
+                                  ggml_nbytes(model.get(model.layer_name(i, names.up))) /
+                                      uint64_t(plan_in.experts_per_layer) +
+                                  ggml_nbytes(model.get(model.layer_name(i, names.down))) /
+                                      uint64_t(plan_in.experts_per_layer);
+                }
+                plan_in.avg_expert_slot_bytes = slot_bytes;
+            }
+
+            plan_in.requested_kv_gpu_mb = o.kv_gpu_mb;
+            plan_in.requested_kv_host_mb = o.kv_host_mb;
+            plan_in.has_kv_ssd = use_kv_ssd;
+            plan_in.cpu_kv = o.cpu_kv;
+            plan_in.requested_gpu_experts = o.resident;
+            plan_in.supports_mapped_qsa_kv =
+                !cb.host_kv && !tree_dflash && o.kv_format == QsaKvFormat::F16 &&
+                !model.architecture.feature_draft() && target_shape.head_dim == 256 &&
+                (target_shape.heads == 8 * target_shape.kv_heads || target_shape.heads == 12 * target_shape.kv_heads);
+
+            const CudaKvExpertPlan kv_plan = solve_cuda_kv_expert_plan(plan_in);
+            o.kv_gpu_mb = kv_plan.resolved_kv_gpu_mb;
+            if (o.kv_host_mb == QWENEDGE_KV_BUDGET_AUTO) {
+                int resolved_host = kv_plan.resolved_kv_host_mb;
+                if (!use_kv_ssd && draft_weights && !mtp && o.kv_gpu_mb == 0 && resolved_host >= kv_plan.full_kv_mb) {
+                    const Shape ds(*draft_weights);
+                    uint64_t draft_bytes = 0;
+                    const int draft_cap = draft_weights->architecture.dflash2()
+                                              ? std::min(o.context, ds.window + 8)
+                                              : o.context;
+                    for (int i = 0; i < ds.layers; ++i) {
+                        if (!ds.recurrent[i])
+                            draft_bytes +=
+                                qsa_kv_row_bytes(ds.head_dim, ds.kv_heads, QsaKvFormat::F16) * uint64_t(draft_cap);
+                    }
+                    const int draft_mb = int((draft_bytes + (1ull << 20) - 1ull) >> 20);
+                    const uint64_t os_margin = std::max<uint64_t>(4ull << 30, plan_in.available_host_ram_bytes / 10ull);
+                    const uint64_t headroom =
+                        plan_in.available_host_ram_bytes > (os_margin + plan_in.host_model_weight_bytes)
+                            ? (plan_in.available_host_ram_bytes - os_margin - plan_in.host_model_weight_bytes)
+                            : 0ull;
+                    if ((uint64_t(resolved_host + draft_mb) << 20) <= headroom) resolved_host += draft_mb;
+                }
+                o.kv_host_mb = resolved_host;
+            }
+            planned_gpu_kv_bytes = kv_plan.estimated_gpu_kv_bytes;
+            pinned_host_ring_mode = (kv_plan.mode == CudaKvPlanMode::GpuHotPlusPinnedHost);
+            if (o.debug || kv_plan.mode == CudaKvPlanMode::GpuHotPlusPinnedHost ||
+                kv_plan.mode == CudaKvPlanMode::TieredSsd) {
+                std::fprintf(stderr,
+                             "CUDA KV auto plan: mode=%s kv_gpu_mb=%d kv_host_mb=%d est_slots=%d (%s)\n",
+                             cuda_kv_plan_mode_name(kv_plan.mode), kv_plan.resolved_kv_gpu_mb,
+                             kv_plan.resolved_kv_host_mb, kv_plan.estimated_gpu_experts,
+                             kv_plan.rationale.c_str());
+            }
+        }
+    }
+#endif
     KvBudget kv_budget{o.kv_gpu_mb, o.kv_host_mb};
     target_host_kv =
         kv_budget.plan(model, o.context, bool(devices.gpu), o.cpu_kv, cb, false, tree_dflash, use_kv_ssd, o.kv_format);
-    if (draft_weights)
-        draft_host_kv = kv_budget.plan(*draft_weights, o.context, bool(devices.gpu), o.cpu_kv, cb, true, tree_dflash,
-                                       mtp && use_kv_ssd, mtp ? o.kv_format : QsaKvFormat::F16);
+    if (draft_weights) {
+#ifdef QWENEDGE_HAS_CUDA
+        if (pinned_host_ring_mode && !use_kv_ssd && !mtp && !o.cpu_kv && o.kv_gpu_mb > 0) {
+            KvBudget draft_budget{QWENEDGE_KV_BUDGET_UNLIMITED, o.kv_host_mb};
+            draft_host_kv = draft_budget.plan(*draft_weights, o.context, bool(devices.gpu), o.cpu_kv, cb, true,
+                                              tree_dflash, false, QsaKvFormat::F16);
+        } else
+#endif
+        {
+            draft_host_kv = kv_budget.plan(*draft_weights, o.context, bool(devices.gpu), o.cpu_kv, cb, true,
+                                           tree_dflash, mtp && use_kv_ssd, mtp ? o.kv_format : QsaKvFormat::F16);
+        }
+    }
     if (o.debug && !target_host_kv.empty())
         std::fprintf(stderr, "QWENEDGE_DEBUG kv_gpu_layers=%d kv_host_layers=%d kv_gpu_bytes=%zu kv_host_bytes=%zu\n",
                      kv_budget.gpu_layers, kv_budget.host_layers, kv_budget.gpu_bytes, kv_budget.host_bytes);
@@ -391,7 +539,8 @@ KvBudget Session::State::plan_kv(const Weights *draft_weights) {
         hw_plan =
             plan_hardware_offload(model, drafter.get(), devices, o.context, o.prefill_rows, width, o.pin_layers,
                                   o.resident, o.threads_explicit ? o.threads : 0, o.expert_threads, o.mtp_vocab_tiles,
-                                  o.cpu_kv, use_kv_ssd, KvBudget::remaining(o.kv_gpu_mb, kv_budget.gpu_bytes));
+                                  o.cpu_kv, use_kv_ssd, KvBudget::remaining(o.kv_gpu_mb, kv_budget.gpu_bytes),
+                                  planned_gpu_kv_bytes);
         if (!o.expert_threads_explicit && o.expert_threads == 0) o.expert_threads = hw_plan.expert_threads;
         if (o.offline_calibration_mode) {
             if (o.pin_layers < 0) o.pin_layers = hw_plan.pin_layers;
@@ -409,7 +558,10 @@ void Session::State::configure_vocabulary(const Weights *draft_weights) {
     model.mtp_tile_width = 256;
     const auto valid_mtp_head_dim = [](int64_t d) { return d > 0 && d % 1024 == 0; };
 #elif defined(QWENEDGE_HAS_CUDA)
-    const auto valid_mtp_head_dim = [](int64_t d) { return d == 2048; };
+    const auto valid_mtp_head = [](const Tensor *v) {
+        return (v->type == GGML_TYPE_Q6_K && v->ne[0] == 2048) ||
+               (v->type == GGML_TYPE_Q8_0 && v->ne[0] > 0 && v->ne[0] % 32 == 0);
+    };
 #endif
     model.mtp_full_vocab = (o.mtp_vocab_tiles == 0);
     bool tiled_draft = mtp;
@@ -419,8 +571,13 @@ void Session::State::configure_vocabulary(const Weights *draft_weights) {
     if (o.mtp_vocab_tiles > 0) {
 #if defined(QWENEDGE_HAS_CUDA) || defined(QWENEDGE_HAS_METAL)
         auto *v = model.output_weight();
+#ifdef QWENEDGE_HAS_CUDA
+        const bool head_ok = valid_mtp_head(v);
+#else
+        const bool head_ok = v->type == GGML_TYPE_Q6_K && valid_mtp_head_dim(v->ne[0]);
+#endif
         if (!devices.gpu || !tiled_draft || width < 1 || model.architecture.graph == BlockGraph::FeatureDraft ||
-            v->type != GGML_TYPE_Q6_K || !valid_mtp_head_dim(v->ne[0]) || v->ne[1] % model.mtp_tile_width ||
+            !head_ok || v->ne[1] % model.mtp_tile_width ||
             o.mtp_vocab_tiles > v->ne[1] / model.mtp_tile_width)
             throw std::invalid_argument("Unsupported MTP vocabulary tile configuration");
         model.mtp_vocab_tiles = o.mtp_vocab_tiles;
@@ -431,7 +588,12 @@ void Session::State::configure_vocabulary(const Weights *draft_weights) {
                model.architecture.graph != BlockGraph::FeatureDraft) {
 #if defined(QWENEDGE_HAS_CUDA) || defined(QWENEDGE_HAS_METAL)
         auto *v = model.output_weight();
-        if (v->type == GGML_TYPE_Q6_K && valid_mtp_head_dim(v->ne[0]) && v->ne[1] >= 49152 &&
+#ifdef QWENEDGE_HAS_CUDA
+        const bool head_ok = valid_mtp_head(v);
+#else
+        const bool head_ok = v->type == GGML_TYPE_Q6_K && valid_mtp_head_dim(v->ne[0]);
+#endif
+        if (head_ok && v->ne[1] >= 49152 &&
             v->ne[1] % model.mtp_tile_width == 0 && v->buffer && !ggml_backend_buffer_is_host(v->buffer)) {
 #ifdef QWENEDGE_HAS_METAL
             constexpr int default_tiles = 288;
@@ -584,8 +746,8 @@ Session::State::State(const GenerationOptions &options, const qwenedge_callbacks
     if (drafter && drafter->mapped_dflash_codebooks) {
         codebooks.bytes = drafter->dflash_codebook_device_bytes(devices);
         codebooks.host_read_bytes =
-            selector_codebook_traffic(width, drafter->number("dflash2.selector_top_k"),
-                                      ggml_row_size(GGML_TYPE_BF16, drafter->number("dflash2.selector_rank")));
+            selector_codebook_traffic(width, drafter->number(drafter->architecture.key("selector_top_k")),
+                                      ggml_row_size(GGML_TYPE_BF16, drafter->number(drafter->architecture.key("selector_rank"))));
         codebooks.verify_rows = width + 1;
     }
 #endif
@@ -625,9 +787,12 @@ Session::State::State(const GenerationOptions &options, const qwenedge_callbacks
                           .host_layers = target_host_kv,
                           .kv_ssd = kv_ssd,
                           .kv_format = o.kv_format,
+                          .kv_gpu_mb = o.kv_gpu_mb,
+                          .kv_host_mb = o.kv_host_mb,
                           .taps = taps,
                           .capture_final = mtp,
                           .capture_decode = draft_weights && draft_weights->architecture.dflash2(),
+                          .capture_hc_mean = draft_weights && draft_weights->architecture.hc_mean_capture,
                           .tree_verification = tree_dflash,
                           .experts = split.get()};
         target = std::make_unique<Runner>(devices, model, model, cb, main);
@@ -640,6 +805,8 @@ Session::State::State(const GenerationOptions &options, const qwenedge_callbacks
                                   .host_layers = draft_host_kv,
                                   .kv_ssd = mtp ? kv_ssd : nullptr,
                                   .kv_format = mtp ? o.kv_format : QsaKvFormat::F16,
+                                  .kv_gpu_mb = o.kv_gpu_mb,
+                                  .kv_host_mb = o.kv_host_mb,
                                   .capture_decode = main.capture_decode,
                                   .source = &target->memory};
             draft = std::make_unique<Runner>(devices, *draft_weights, model, cb, proposal);

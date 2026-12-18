@@ -32,7 +32,7 @@ struct GenerationOptions {
     int expert_threads = 0;
     int mtp_vocab_tiles = -1;
     float draft_min_p = 0; // optional confidence cutoff for feature drafts
-    int kv_gpu_mb = -1, kv_host_mb = -1;
+    int kv_gpu_mb = QWENEDGE_KV_BUDGET_AUTO, kv_host_mb = QWENEDGE_KV_BUDGET_AUTO;
     std::optional<size_t> available_memory; // bytes available before loading model weights
     bool cpu_kv = false, chat = false, thinking = false;
     bool no_online_tune = false;

@@ -183,6 +183,10 @@ Tensor *qsa_cuda_update_index_keys(ggml_context *c, Tensor *k_raw, Tensor *raw_r
 Tensor *qsa_cuda_select_cells(ggml_context *c, Tensor *scores, Tensor *positions,
                               Tensor *dep, int pool, int top);
 
+Tensor *qsa_cuda_select_tiled(ggml_context *c, ggml_backend_t backend, Tensor *pooled_f16, Tensor *q_f32,
+                              Tensor *positions, Tensor *index_dep,
+                              int heads, int pool, int top);
+
 Tensor *qsa_cuda_assemble_kv(ggml_context *c, Tensor *gather_dep, size_t total_bytes,
                              const QsaCudaAssembleArgs &args);
 
@@ -195,6 +199,16 @@ Tensor *qsa_cuda_mailbox_finish_gather(ggml_context *c, Tensor *pub_dep, Tensor 
 
 Tensor *qsa_cuda_mailbox_write_only(ggml_context *c, Tensor *kf, Tensor *vf, Tensor *positions,
                                     const QsaLayerDeviceCtx *dev_ctx, int global_layer, int rows);
+
+Tensor *qsa_cuda_write_kv_mapped(ggml_context *c, Tensor *k_cur, Tensor *v_cur, Tensor *positions,
+                                 void *k_dev_ptr, void *v_dev_ptr, int kv_stride_elems,
+                                 Tensor *k_gpu_hot = nullptr, Tensor *v_gpu_hot = nullptr);
+
+Tensor *qsa_cuda_sparse_attn(ggml_context *c, Tensor *q, Tensor *k_src_or_dep, Tensor *v_src_or_null,
+                             Tensor *sel_ids_or_null, Tensor *positions,
+                             const void *k_dev_override, const void *v_dev_override,
+                             int kv_heads, int head_dim, int window, float scale,
+                             Tensor *k_gpu_hot = nullptr, Tensor *v_gpu_hot = nullptr);
 #endif
 
 } // namespace qwenedge::native

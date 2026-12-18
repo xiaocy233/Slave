@@ -187,6 +187,8 @@ void Session::State::reserve_q4_context(int required, int prefill) {
                       .growing = true,
                       .host_layers = target_host_kv,
                       .kv_format = o.kv_format,
+                      .kv_gpu_mb = o.kv_gpu_mb,
+                      .kv_host_mb = o.kv_host_mb,
                       .capture_final = mtp,
                       .experts = split.get()};
     auto replacement = std::make_unique<Runner>(devices, model, model, cb, main);
@@ -200,6 +202,8 @@ void Session::State::reserve_q4_context(int required, int prefill) {
                             .growing = true,
                             .host_layers = draft_host_kv,
                             .kv_format = o.kv_format,
+                            .kv_gpu_mb = o.kv_gpu_mb,
+                            .kv_host_mb = o.kv_host_mb,
                             .source = &replacement->memory};
         proposal = std::make_unique<Runner>(devices, model, model, cb, config);
     }

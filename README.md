@@ -79,7 +79,7 @@ build/qwenedge-cli generate --model Qwen3.6-35B-A3B-UD-IQ3_S.gguf --draft Qwen3.
 | 按显存分配专家 | CUDA 根据每层专家张量的实际字节数，以及预填充、解码和上下文扩容的峰值，选择能放入预算的最大槽数。Metal 按工作集选择全 GPU 或混合放置。`--gpu-experts N` 可直接指定容量，`0` 将全部路由专家放在 CPU。 |
 | 指定可用显存 | `--available-memory-gib 8` 指定加载权重前可用于推理的设备内存，单位为 GiB，支持小数。Metal 预留 256 MiB，CUDA 预留 200 MiB。指定时从该值扣除预留，已分配内存计入总预算。省略时从设备读取可用内存并扣除同一后端的预留。Metal 在自动探测模式下 还会在选槽时按设备和主机的实时可用内存限制余额。CUDA 在读取模型后按实际上下文、微批和设备后端规划工作区，并按阶段计入 MTP 缓存的释放和恢复。启动日志给出所选 slots 和各阶段预算峰值（字节）。预算小到无法容纳零专家槽位的运行配置时，初始化会报错。该选项与 `--gpu-experts` 互斥。 |
 | 让目标、草稿、专家和 KV 全部驻留 GPU | 对上例模型传入 `--gpu-layers 99`，省略 `--gpu-experts` 和 `--cpu-kv`。512 上下文时，RTX 5090 上实测显存增量约 14.5 GiB。 |
-| 限制 KV 用量 | `--kv-gpu-mb N` 和 `--kv-host-mb N` 分别指定显存和主存预算，单位 MiB。默认 `-1` 自动，`0` 禁用该侧的常驻 KV。 |
+| 限制 KV 用量 | `--kv-gpu-mb N|auto` 和 `--kv-host-mb N|auto` 分别指定显存和主存预算，单位 MiB。默认 `auto`（自动最优/安全上限），`-1` 不限上限，`0` 禁用该侧 KV。 |
 | 将 KV 放在主存 | `--cpu-kv` 将注意力 KV 和使用它的注意力计算放到 CPU。 |
 | 使用 MTP | 有内置 MTP 头时省略 `--draft`，独立 MTP 头通过 `--draft FILE` 指定。缺少草稿权重和内置头时使用历史文本提议。 |
 | 控制投机宽度 | `--draft-tokens N` 设置每轮草稿上限。支持的驻 GPU 或混合专家路径上，DFlash 默认在 Metal 提议 2 个、在 CUDA 提议 5 个，[Qwen4 DFlash2](docs/dflash2-qwen4.md) 默认提议 7 个。 |

@@ -35,14 +35,16 @@ struct Architecture {
     int full_attention_interval;
     const char *ffn_norm;
     const ChatFormat *chat;
+    bool is_dflash2 = false;
+    bool hc_mean_capture = false;
 
     bool feature_draft() const { return graph == BlockGraph::FeatureDraft; }
     bool accepts_feature_draft() const { return graph == BlockGraph::Hybrid || graph == BlockGraph::HyperConnection; }
-    bool dflash2() const { return name == "dflash2"; }
+    bool dflash2() const { return is_dflash2; }
     bool group_projections() const { return graph != BlockGraph::HyperConnection; }
     std::string key(const char *field) const { return name + "." + field; }
 };
-const Architecture &architecture_for(std::string_view name);
+const Architecture &architecture_for(std::string_view name, bool dflash_selector = false);
 
 struct ModelDimensions {
     int blocks, mtp_blocks, hidden, experts, used;

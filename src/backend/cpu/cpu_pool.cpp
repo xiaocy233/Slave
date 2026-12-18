@@ -1,8 +1,16 @@
 #include "cpu_pool.hpp"
 #include <algorithm>
+#include <fstream>
+#include <set>
+#include <sstream>
 #include <stdexcept>
+#include <string>
 #ifdef __APPLE__
 #include <pthread/qos.h>
+#elif defined(__linux__)
+#include <pthread.h>
+#include <sched.h>
+#include <unistd.h>
 #endif
 #if defined(_M_X64) || defined(__x86_64__) || defined(__i386__)
 #include <immintrin.h>
@@ -32,8 +40,65 @@ void wait_ticket(const std::atomic<T> &ticket, T seen, int spins, std::atomic<bo
     }
 }
 }
-CpuPool::CpuPool(std::size_t workers, int default_spins)
-    : wait_spins_(std::clamp(default_spins, 0, 262144)) {
+std::vector<int> discover_numa_physical_cores(int numa_node) {
+#ifdef __linux__
+    auto parse_cpulist = [](const std::string &path) -> std::vector<int> {
+        std::vector<int> out;
+        std::ifstream f(path);
+        std::string line;
+        if (!std::getline(f, line)) return out;
+        std::stringstream ss(line);
+        std::string item;
+        while (std::getline(ss, item, ',')) {
+            if (item.empty()) continue;
+            const auto dash = item.find('-');
+            try {
+                if (dash == std::string::npos) {
+                    out.push_back(std::stoi(item));
+                } else {
+                    int lo = std::stoi(item.substr(0, dash));
+                    int hi = std::stoi(item.substr(dash + 1));
+                    for (int c = lo; c <= hi && out.size() < 4096; ++c) out.push_back(c);
+                }
+            } catch (...) {}
+        }
+        return out;
+    };
+    std::vector<int> candidates;
+    if (numa_node >= 0)
+        candidates = parse_cpulist("/sys/devices/system/node/node" + std::to_string(numa_node) + "/cpulist");
+    if (candidates.empty())
+        candidates = parse_cpulist("/sys/devices/system/cpu/online");
+    if (candidates.empty()) return {};
+
+    cpu_set_t allowed;
+    CPU_ZERO(&allowed);
+    const bool has_mask = (sched_getaffinity(0, sizeof(allowed), &allowed) == 0);
+
+    std::set<int> seen_core_key;
+    std::vector<int> physical;
+    for (int cpu : candidates) {
+        if (cpu < 0 || cpu >= CPU_SETSIZE) continue;
+        if (has_mask && !CPU_ISSET(cpu, &allowed)) continue;
+        auto siblings = parse_cpulist("/sys/devices/system/cpu/cpu" + std::to_string(cpu) + "/topology/thread_siblings_list");
+        int key = cpu;
+        if (!siblings.empty()) {
+            key = *std::min_element(siblings.begin(), siblings.end());
+        }
+        if (seen_core_key.insert(key).second) {
+            physical.push_back(cpu);
+        }
+    }
+    return physical;
+#else
+    (void)numa_node;
+    return {};
+#endif
+}
+
+CpuPool::CpuPool(std::size_t workers, int default_spins, int numa_node)
+    : wait_spins_(std::clamp(default_spins, 0, 262144)),
+      pin_cores_(discover_numa_physical_cores(numa_node)) {
     if (workers == 0) throw std::invalid_argument("CPU pool needs at least one worker");
     signals_ = std::make_unique<Signal[]>(workers - 1);
     threads_.reserve(workers - 1);
@@ -97,6 +162,14 @@ std::exception_ptr CpuPool::execute(Task task, void *context, std::size_t count,
 void CpuPool::worker(std::size_t index) {
 #ifdef __APPLE__
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#elif defined(__linux__)
+    // Only pin when the GPU-local NUMA node has enough distinct physical cores for all workers.
+    if (pin_cores_.size() >= threads_.size() + 1 && index < pin_cores_.size()) {
+        cpu_set_t set;
+        CPU_ZERO(&set);
+        CPU_SET(pin_cores_[index], &set);
+        pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
+    }
 #endif
     auto &signal = signals_[index - 1];
     auto &ticket = signal.ticket;

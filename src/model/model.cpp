@@ -607,7 +607,10 @@ bool Weights::gather_ple_rows(const Tensor &table, std::span<const int> rows, vo
 }
 #endif
 Weights::Weights(const std::string &path)
-    : Part(path), architecture(architecture_for(text("general.architecture"))), dimensions(*this) {
+    : Part(path),
+      architecture(architecture_for(text("general.architecture"),
+                                    gguf_find_key(header.get(), "dflash.selector_rank") >= 0)),
+      dimensions(*this) {
     const int shards = number("split.count", 1);
     if (shards < 1 || shards > 99999 || number("split.no", 0) != 0)
         throw std::runtime_error("Open the first GGUF shard");
@@ -686,6 +689,13 @@ void Weights::place_tensors(Devices &dev, int gpu_layers, bool cpu_experts, bool
 #endif
     std::vector<std::pair<Tensor *, const uint32_t *>> compressible_routers;
     bool deferred_codebooks = false;
+#ifdef QWENEDGE_HAS_CUDA
+    const bool cuda_affine_draft = dev.gpu && gpu_layers >= layers && architecture.dflash2();
+    const auto cuda_affine_source = [](const Tensor *t) {
+        return t && t->type == GGML_TYPE_BF16 && ggml_is_matrix(t) && ggml_is_contiguous(t) &&
+               t->ne[1] >= 32 && t->ne[0] % 64 == 0;
+    };
+#endif
 #ifdef QWENEDGE_HAS_METAL
     std::vector<Tensor *> plane_matrices;
     const bool dense_planes_available = dev.gpu && !architecture.dflash2() && sm_device_has_dflash_mpp();
@@ -789,12 +799,14 @@ void Weights::place_tensors(Devices &dev, int gpu_layers, bool cpu_experts, bool
 #endif
 #if defined(QWENEDGE_HAS_CUDA) || (defined(QWENEDGE_HAS_METAL) && defined(__aarch64__))
 #ifdef QWENEDGE_HAS_CUDA
-            const bool compress_router_ok = gpu && cpu_experts;
+            const bool compress_router_ok = gpu;
+            const bool router_width_ok = (t->ne[0] == 2048 || t->ne[0] == 2560);
 #else
             const bool compress_router_ok = gpu;
+            const bool router_width_ok = (t->ne[0] == 2048);
 #endif
             if (compress_router_ok && architecture.graph == BlockGraph::HyperConnection &&
-                t->type == GGML_TYPE_F32 && t->ne[0] == 2048 &&
+                t->type == GGML_TYPE_F32 && router_width_ok &&
                 (suffix == "ffn_gate_inp.weight" || suffix == "ffn_gate_inp_shexp.weight")) {
                 const auto *bits = reinterpret_cast<const uint32_t *>(data);
                 if (std::all_of(bits, bits + ggml_nelements(t), [](uint32_t value) { return !(value & 0xffffu); })) {
@@ -805,11 +817,22 @@ void Weights::place_tensors(Devices &dev, int gpu_layers, bool cpu_experts, bool
 #endif
 #ifdef QWENEDGE_HAS_CUDA
             if (gpu && architecture.dflash2() &&
-                (name == "selector.predecessor" || name == "selector.successor")) {
+                (name == "selector.predecessor" || name == "selector.successor" ||
+                 name == "selector_predecessor.weight" || name == "selector_successor.weight")) {
                 // Decide after target/draft state and graph workspaces are known.
                 // Keeping these separate also makes promotion transactional.
                 deferred_codebooks = true;
                 gpu = false;
+            }
+            if (gpu && cuda_affine_draft && cuda_affine_source(t) &&
+                (suffix == "ffn_gate.weight" || suffix == "ffn_up.weight" || suffix == "ffn_down.weight" ||
+                 suffix == "attn_output.weight" || suffix == "attention_conv.weight" ||
+                 suffix == "mlp_conv.weight" || suffix == "attn_conv_proj.weight" ||
+                 suffix == "ffn_conv_proj.weight" || name == "selector.weight" ||
+                 name == "selector_hidden.weight" || name == "fc.weight" ||
+                 suffix == "attn_q.weight" || suffix == "attn_k.weight" || suffix == "attn_v.weight")) {
+                gpu = false;
+                dflash_affine_host_bytes += ggml_nbytes(t);
             }
             if (gpu && !draft && cpu_experts && name == "token_embd.weight" && separate_head &&
                 architecture.graph == BlockGraph::HyperConnection) {
@@ -989,6 +1012,20 @@ void Weights::place_tensors(Devices &dev, int gpu_layers, bool cpu_experts, bool
     bind(*this);
     for (auto &part : parts)
         bind(*part);
+    if (architecture.hc_mean_capture) {
+        auto alias = [&](const std::string &src, const std::string &dst) {
+            if (auto *t = find(src); t && !find(dst)) by_name.emplace(dst, t);
+        };
+        alias("selector_hidden.weight", "selector.weight");
+        alias("selector_predecessor.weight", "selector.predecessor");
+        alias("selector_successor.weight", "selector.successor");
+        for (int i = 0; i < layers; ++i) {
+            alias(layer_name(i, "attn_conv_base"), layer_name(i, "attention_conv.base_kernel"));
+            alias(layer_name(i, "attn_conv_proj.weight"), layer_name(i, "attention_conv.weight"));
+            alias(layer_name(i, "ffn_conv_base"), layer_name(i, "mlp_conv.base_kernel"));
+            alias(layer_name(i, "ffn_conv_proj.weight"), layer_name(i, "mlp_conv.weight"));
+        }
+    }
 #ifdef QWENEDGE_HAS_CUDA
     if (deferred_codebooks) {
         auto *pred = get("selector.predecessor"), *succ = get("selector.successor");
@@ -1058,13 +1095,13 @@ void Weights::place_tensors(Devices &dev, int gpu_layers, bool cpu_experts, bool
                 auto *g = find(prefix + "ffn_gate_inp.weight");
                 auto *s = find(prefix + "ffn_gate_inp_shexp.weight");
                 if (!g || !s || !router_src.contains(g) || !router_src.contains(s)) continue;
-                const int64_t g_rows = g->ne[1], s_rows = s->ne[1];
-                if (g->ne[0] != 2048 || s->ne[0] != 2048 || g_rows < 1 || s_rows < 1) continue;
-                const size_t first_bytes = size_t(2048) * size_t(g_rows) * sizeof(uint16_t);
+                const int64_t g_rows = g->ne[1], s_rows = s->ne[1], r_width = g->ne[0];
+                if ((r_width != 2048 && r_width != 2560) || s->ne[0] != r_width || g_rows < 1 || s_rows < 1) continue;
+                const size_t first_bytes = size_t(r_width) * size_t(g_rows) * sizeof(uint16_t);
                 if (first_bytes % align != 0) continue;
-                auto *joint = ggml_new_tensor_2d(router_word_views.get(), router_wtype, 2048, g_rows + s_rows);
-                auto *gw = ggml_new_tensor_2d(router_word_views.get(), router_wtype, 2048, g_rows);
-                auto *sw = ggml_new_tensor_2d(router_word_views.get(), router_wtype, 2048, s_rows);
+                auto *joint = ggml_new_tensor_2d(router_word_views.get(), router_wtype, r_width, g_rows + s_rows);
+                auto *gw = ggml_new_tensor_2d(router_word_views.get(), router_wtype, r_width, g_rows);
+                auto *sw = ggml_new_tensor_2d(router_word_views.get(), router_wtype, r_width, s_rows);
                 router_bytes = (router_bytes + align - 1) / align * align;
                 allocs.push_back({joint, gw, sw, router_src.at(g), router_src.at(s), router_bytes});
                 router_bytes += ggml_backend_buft_get_alloc_size(buft, joint);
@@ -1211,6 +1248,101 @@ void Weights::place_tensors(Devices &dev, int gpu_layers, bool cpu_experts, bool
     }
 #endif
 #ifdef QWENEDGE_HAS_CUDA
+    if (cuda_affine_draft && dflash_affine_host_bytes > 0) {
+        if (group) {
+            for (int i = 0; i < layers; ++i) {
+                auto *g = find(layer_name(i, "ffn_gate.weight")), *u = find(layer_name(i, "ffn_up.weight"));
+                if (!g || !u || g->type != GGML_TYPE_BF16 || u->type != g->type ||
+                    !g->buffer || !ggml_backend_buffer_is_host(g->buffer) || g->buffer != u->buffer ||
+                    g->ne[0] != u->ne[0] || static_cast<char *>(g->data) + ggml_nbytes(g) != u->data) continue;
+                auto *joint = ggml_new_tensor_2d(projection_views.get(), g->type, g->ne[0], g->ne[1] + u->ne[1]);
+                ggml_format_name(joint, "%s.joined", g->name);
+                if (ggml_backend_tensor_alloc(g->buffer, joint, g->data) != GGML_STATUS_SUCCESS)
+                    throw std::runtime_error("Cannot bind host CUDA DFlash gate/up source");
+                projections.emplace(g, ProjectionSlice{joint, 0});
+                projections.emplace(u, ProjectionSlice{joint, g->ne[1]});
+            }
+            for (int i = 0; i < layers; ++i) {
+                auto *q = get(layer_name(i, "attn_q.weight")), *k = get(layer_name(i, "attn_k.weight")),
+                     *v = get(layer_name(i, "attn_v.weight"));
+                if (q->buffer != k->buffer || k->buffer != v->buffer || !ggml_backend_buffer_is_host(q->buffer) ||
+                    q->type != GGML_TYPE_BF16 || k->type != q->type || v->type != q->type ||
+                    q->ne[0] != k->ne[0] || k->ne[0] != v->ne[0] ||
+                    static_cast<char *>(q->data) + ggml_nbytes(q) != k->data ||
+                    static_cast<char *>(k->data) + ggml_nbytes(k) != v->data) continue;
+                auto *joint = ggml_new_tensor_2d(projection_views.get(), q->type, q->ne[0], q->ne[1] + k->ne[1] + v->ne[1]);
+                auto *kv = ggml_new_tensor_2d(projection_views.get(), q->type, q->ne[0], k->ne[1] + v->ne[1]);
+                ggml_format_name(joint, "%s.joined", q->name);
+                ggml_format_name(kv, "%s.kv", k->name);
+                if (ggml_backend_tensor_alloc(q->buffer, joint, q->data) != GGML_STATUS_SUCCESS ||
+                    ggml_backend_tensor_alloc(k->buffer, kv, k->data) != GGML_STATUS_SUCCESS)
+                    throw std::runtime_error("Cannot bind host CUDA DFlash QKV source");
+                projections.emplace(q, ProjectionSlice{joint, 0});
+                projections.emplace(k, ProjectionSlice{joint, q->ne[1]});
+                projections.emplace(v, ProjectionSlice{joint, q->ne[1] + k->ne[1]});
+                kv_projections.emplace(k, ProjectionSlice{kv, 0});
+                kv_projections.emplace(v, ProjectionSlice{kv, k->ne[1]});
+            }
+        }
+        std::vector<Tensor *> matrices;
+        auto add = [&](Tensor *w) {
+            if (cuda_affine_source(w) && w->buffer && ggml_backend_buffer_is_host(w->buffer) &&
+                std::find(matrices.begin(), matrices.end(), w) == matrices.end())
+                matrices.push_back(w);
+        };
+        for (const auto &[name, raw] : by_name) {
+            if (name == "selector.predecessor" || name == "selector.successor" ||
+                name == "selector_predecessor.weight" || name == "selector_successor.weight") continue;
+            if (!cuda_affine_source(raw) || !raw->buffer || !ggml_backend_buffer_is_host(raw->buffer)) continue;
+            auto *w = raw;
+            if (auto it = projections.find(raw); it != projections.end()) w = it->second.matrix;
+            add(w);
+        }
+        add(get("fc.weight"));
+        for (int i = 0; i < layers; ++i)
+            for (const char *nm : {"attn_k.weight", "attn_v.weight"}) {
+                auto *w = get(layer_name(i, nm));
+                if (auto it = kv_projections.find(w); it != kv_projections.end()) w = it->second.matrix;
+                add(w);
+            }
+        dflash_affine_views = arena((matrices.size() + 1) * ggml_tensor_overhead());
+        for (auto *w : matrices) {
+            auto *p = ggml_new_tensor_2d(dflash_affine_views.get(), GGML_TYPE_I8,
+                                         int64_t(dflash_affine::cuda_row_bytes(size_t(w->ne[0]))), w->ne[1]);
+            ggml_set_name(p, w->name);
+            dflash_affine_weights.emplace(w, p);
+        }
+        dflash_affine_buffer.reset(ggml_backend_alloc_ctx_tensors(dflash_affine_views.get(), dev.fast()));
+        if (!dflash_affine_buffer) throw std::bad_alloc();
+        ggml_backend_buffer_set_usage(dflash_affine_buffer.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        std::vector<std::vector<uint8_t>> packed_all(matrices.size());
+        {
+            std::atomic<size_t> next_m{0};
+            const unsigned nth = std::min<unsigned>(16u, std::max<unsigned>(1u, unsigned(matrices.size())));
+            std::vector<std::thread> workers;
+            workers.reserve(nth);
+            for (unsigned t = 0; t < nth; ++t) {
+                workers.emplace_back([&] {
+                    for (;;) {
+                        const size_t idx = next_m.fetch_add(1, std::memory_order_relaxed);
+                        if (idx >= matrices.size()) break;
+                        auto *w = matrices[idx];
+                        packed_all[idx] = dflash_affine::pack_cuda(
+                            static_cast<const ggml_bf16_t *>(w->data), size_t(w->ne[0]), size_t(w->ne[1]));
+                    }
+                });
+            }
+            for (auto &th : workers) th.join();
+        }
+        for (size_t idx = 0; idx < matrices.size(); ++idx) {
+            auto *w = matrices[idx];
+            ggml_backend_tensor_set(dflash_affine_weights.at(w), packed_all[idx].data(), 0, packed_all[idx].size());
+            discard_mapped_pages(*w);
+        }
+        std::fprintf(stderr, "CUDA DFlash AF4G64: %zu projections, %zu MiB BF16 -> %zu MiB AF4G64\n",
+                     matrices.size(), dflash_affine_host_bytes >> 20,
+                     ggml_backend_buffer_get_size(dflash_affine_buffer.get()) >> 20);
+    }
     if (mtp_slots) mtp_cache = make_draft_expert_cache(*this, dev.fast(), mtp_slots);
     if (blas.valid()) blas.get();
     if (dev.gpu && !draft && (architecture.graph == BlockGraph::Hybrid ||
@@ -1254,6 +1386,32 @@ class PleWarmer {
                 const uintptr_t start = reinterpret_cast<uintptr_t>(base) & ~(page - 1);
                 const uintptr_t end = (reinterpret_cast<uintptr_t>(base) + bytes + page - 1) & ~(page - 1);
                 posix_madvise(reinterpret_cast<void *>(start), end - start, POSIX_MADV_WILLNEED);
+                // Populate process PTEs in parallel when ample host RAM is available
+                // to eliminate minor page faults during latency-critical PLE decode lookups.
+                if (expert_pack_budget() > bytes + (4ull << 30)) {
+                    const size_t total_pages = (end - start) / page;
+                    const unsigned hw = std::thread::hardware_concurrency();
+                    const unsigned nthreads = std::min<unsigned>(32u, std::max<unsigned>(1u, hw / 2));
+                    std::atomic<uint64_t> sink{0};
+                    std::vector<std::thread> touchers;
+                    touchers.reserve(nthreads);
+                    for (unsigned t = 0; t < nthreads; ++t) {
+                        const size_t p0 = (total_pages * t) / nthreads;
+                        const size_t p1 = (total_pages * (t + 1)) / nthreads;
+                        touchers.emplace_back([this, start, page, p0, p1, &sink] {
+                            uint64_t acc = 0;
+                            const auto *ptr = reinterpret_cast<const volatile uint8_t *>(start);
+                            for (size_t p = p0; p < p1; ++p) {
+                                if ((p & 1023u) == 0 && stop.load(std::memory_order_relaxed)) return;
+                                acc += ptr[p * page];
+                            }
+                            sink.fetch_add(acc, std::memory_order_relaxed);
+                        });
+                    }
+                    for (auto &th : touchers) th.join();
+                    if (!stop.load(std::memory_order_relaxed))
+                        complete.store(true, std::memory_order_release);
+                }
             }
 #endif
         });
@@ -1463,11 +1621,19 @@ Tensor *Weights::get(const std::string &name) const {
         throw std::runtime_error("Missing tensor " + name);
     return t;
 }
+int Weights::dflash_vocab_size() const {
+    const int v = number(architecture.key("vocab_size"), -1);
+    if (v > 0) return v;
+    if (auto *p = find("selector.predecessor")) return int(p->ne[1]);
+    throw std::runtime_error("Missing DFlash vocabulary size");
+}
 int Weights::number(const std::string &k, int def) const {
     auto *h = header.get();
     auto i = gguf_find_key(h, k.c_str());
     if (i < 0)
         return def;
+    if (gguf_get_kv_type(h, i) == GGUF_TYPE_BOOL)
+        return gguf_get_val_bool(h, i) ? 1 : 0;
     if (gguf_get_kv_type(h, i) == GGUF_TYPE_UINT16)
         return int(gguf_get_val_u16(h, i));
     if (gguf_get_kv_type(h, i) == GGUF_TYPE_INT32)

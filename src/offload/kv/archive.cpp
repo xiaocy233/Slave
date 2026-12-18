@@ -1,4 +1,8 @@
 #include "archive.hpp"
+#include "qwenedge/inference.h"
+#ifdef QWENEDGE_HAS_CUDA
+#include "model/model.hpp"
+#endif
 
 namespace qwenedge::native::kv {
 
@@ -22,15 +26,29 @@ Archive::Archive(Devices &devices, const std::string &dir, int cells, int archiv
     if (!std::filesystem::is_directory(dir_path, ec))
         throw std::invalid_argument("Invalid or non-writable --kv-ssd-dir: " + dir);
 
-    if (host_mb < 0)
+    if (host_mb == QWENEDGE_KV_BUDGET_UNLIMITED) {
+        // Unlimited host cache tier (per-layer allocation is still bounded by total_pages * stride).
+        host_budget = size_t(256) << 30;
+    } else if (host_mb < 0) {
+#ifdef QWENEDGE_HAS_CUDA
+        // Safe automatic host budget: use available host RAM minus safety margin so large-RAM
+        // systems keep KV in RAM without spilling to SSD, while small-RAM systems avoid OOM.
+        const size_t pack = expert_pack_budget();
+        host_budget = pack > (4ull << 30) ? (pack - (4ull << 30)) : (256ull << 20);
+#else
         host_budget = 256ull << 20;
-    else
+#endif
+    } else {
         host_budget = size_t(host_mb) << 20;
+    }
 
     if (has_gpu) {
         size_t free_b = 0, total_b = 0;
         ggml_backend_dev_memory(ggml_backend_get_device(devices.fast()), &free_b, &total_b);
-        if (gpu_mb < 0) {
+        if (gpu_mb == QWENEDGE_KV_BUDGET_UNLIMITED) {
+            const size_t reserve = 640ull << 20;
+            gpu_budget = free_b > reserve ? (free_b - reserve) : 0;
+        } else if (gpu_mb < 0) {
             const size_t reserve = 640ull << 20;
             const size_t auto_bytes = free_b > reserve ? std::min<size_t>(128ull << 20, (free_b - reserve) / 2) : 0;
             gpu_budget = auto_bytes;

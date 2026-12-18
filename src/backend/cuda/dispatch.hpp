@@ -37,6 +37,10 @@ inline bool qwenedge_cuda_handles(const ggml_tensor *t) {
 inline bool qwenedge_cuda_capture_supported(const ggml_tensor *t) {
     return qwenedge_cuda_op(t).tag != qwenedge_cuda_tag::noc;
 }
+extern "C" {
+void *qwenedge_cuda_active_cublas_handle(void);
+}
+
 inline void qwenedge_cuda_attach(ggml_tensor *t, void (*fn)(ggml_tensor *, cudaStream_t, void *),
                               void *ctx, bool capture_supported = true) {
     static_assert(32 + sizeof(QwenEdgeCudaOp) <= GGML_MAX_OP_PARAMS);

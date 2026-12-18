@@ -21,6 +21,8 @@ struct ExpertBudget {
         // Single unified Metal safety reserve (command buffers, driver metadata, allocator slack).
         // Avoid stacked deductions across downstream modules when the user passes an explicit cap.
         const size_t reserve = requested.has_value() ? (size_t{192} << 20) : (size_t{256} << 20);
+#elif defined(QWENEDGE_HAS_CUDA)
+        const size_t reserve = requested.has_value() ? (size_t{256} << 20) : (size_t{512} << 20);
 #else
         constexpr size_t reserve = size_t{200} << 20;
 #endif

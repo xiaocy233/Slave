@@ -102,7 +102,9 @@ void Session::State::create_experts(const MeasureExpertGraphs &measure, Codebook
     cfg.build_miss_grid = model.architecture.graph == BlockGraph::HyperConnection &&
                           (use_kv_ssd || (!o.cpu_kv && !cb.place && !cb.host_kv));
 #else
-    cfg.cpu_cap = o.cpu_expert_cap < 0 ? 8 : o.cpu_expert_cap;
+    const bool large_moe = model.dimensions.experts >= 512;
+    if (large_moe && cfg.threads >= 16 && !o.prefetch_explicit && !has_loaded_profile) cfg.prefetch = 0;
+    cfg.cpu_cap = o.cpu_expert_cap < 0 ? (large_moe && cfg.threads >= 16 ? 24 : 8) : o.cpu_expert_cap;
     cfg.pin_layers = o.pin_layers;
     cfg.codebooks = codebooks.bytes ? &codebooks : nullptr;
     hw_plan.expert_threads = cfg.threads;
@@ -121,14 +123,15 @@ void Session::State::create_experts(const MeasureExpertGraphs &measure, Codebook
     if (split) hw_plan.gpu_experts = split->resident_slots();
     if (split && split->supports_autotune()) {
         const auto *init_costs = has_loaded_profile ? &loaded_profile.costs : nullptr;
+        const int eff_c_max = (large_moe && cfg.threads >= 16) ? std::max(hw_plan.c_max, 32) : hw_plan.c_max;
         if (o.offline_calibration_mode) {
-            autotune.init(AutotuneController::Mode::OfflineCalibration, split.get(), {o.prefetch, cfg.cpu_cap},
-                          model.dimensions.used, cfg.threads, hw_plan.p_max, hw_plan.c_max, init_costs);
+            autotune.init(AutotuneController::Mode::OfflineCalibration, split.get(), {cfg.prefetch, cfg.cpu_cap},
+                          model.dimensions.used, cfg.threads, hw_plan.p_max, eff_c_max, init_costs);
         } else if (!o.no_online_tune && !cb.place) {
-            autotune.init(AutotuneController::Mode::Online, split.get(), {o.prefetch, cfg.cpu_cap},
-                          model.dimensions.used, cfg.threads, hw_plan.p_max, hw_plan.c_max, init_costs);
+            autotune.init(AutotuneController::Mode::Online, split.get(), {cfg.prefetch, cfg.cpu_cap},
+                          model.dimensions.used, cfg.threads, hw_plan.p_max, eff_c_max, init_costs);
         } else {
-            split->set_tuning_policy(o.prefetch, cfg.cpu_cap,
+            split->set_tuning_policy(cfg.prefetch, cfg.cpu_cap,
                                      /*fixed_policy=*/true, /*tunable_graph=*/false);
         }
     }

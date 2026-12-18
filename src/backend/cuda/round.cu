@@ -28,24 +28,6 @@ __device__ __forceinline__ uint32_t ple_system_read_u32(const uint32_t *p) {
     return *reinterpret_cast<const volatile uint32_t *>(p);
 #endif
 }
-__device__ __forceinline__ uint16_t ple_system_read_u16(const uint16_t *p) {
-#if __CUDA_ARCH__ >= 700
-    uint16_t v;
-    asm volatile("ld.relaxed.sys.global.u16 %0, [%1];" : "=h"(v) : "l"(p) : "memory");
-    return v;
-#else
-    return *reinterpret_cast<const volatile uint16_t *>(p);
-#endif
-}
-__device__ __forceinline__ uint8_t ple_system_read_u8(const uint8_t *p) {
-#if __CUDA_ARCH__ >= 700
-    uint16_t v;
-    asm volatile("ld.relaxed.sys.global.u8 %0, [%1];" : "=h"(v) : "l"(p) : "memory");
-    return uint8_t(v);
-#else
-    return *reinterpret_cast<const volatile uint8_t *>(p);
-#endif
-}
 __global__ void publish_ple_mailbox(const int *ids, const int *positions, int count, PleMailbox *box) {
     if (box->timed_out) return;
     const int tid = threadIdx.x;
@@ -65,36 +47,61 @@ __global__ void publish_ple_mailbox(const int *ids, const int *positions, int co
 #endif
     }
 }
-__global__ void wait_and_unpack_ple_iq4(PleMailbox *box, const block_iq4_nl *blocks, float *values, int pairs) {
-    if (threadIdx.x == 0) {
-        const uint32_t seq = ple_system_read_u32(&box->published);
-        uint64_t start;
-        asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(start));
-        while (!box->timed_out && ple_system_read_u32(&box->completed) != seq) {
-            uint64_t now;
-            asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(now));
-            if (now - start > 5000000000ull) {
-                box->timed_out = 1;
-                __threadfence_system();
-                break;
-            }
+__device__ __forceinline__ uint32_t ple_system_read_u32_relaxed(const uint32_t *p) {
 #if __CUDA_ARCH__ >= 700
-            __nanosleep(64);
+    uint32_t v;
+    asm volatile("ld.relaxed.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+    return v;
+#else
+    return *reinterpret_cast<const volatile uint32_t *>(p);
 #endif
+}
+__global__ void wait_ple_mailbox_ready(PleMailbox *box) {
+    if (threadIdx.x != 0) return;
+    const uint32_t seq = ple_system_read_u32(&box->published);
+    uint64_t start;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(start));
+    while (!box->timed_out && ple_system_read_u32(&box->completed) != seq) {
+        uint64_t now;
+        asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(now));
+        if (now - start > 5000000000ull) {
+            box->timed_out = 1;
+            __threadfence_system();
+            break;
         }
+#if __CUDA_ARCH__ >= 700
+        __nanosleep(64);
+#endif
     }
-    __syncthreads();
+}
+// Coalesced 32-bit PCIe system-scope reads into shared memory (32 IQ4_NL blocks = 576 bytes = 144 u32 per CTA).
+__global__ void unpack_ple_iq4_coalesced(const PleMailbox *box, const block_iq4_nl *blocks,
+                                         float *values, int total_blocks) {
     if (box->timed_out) return;
-    const int i = int(blockIdx.x * blockDim.x + threadIdx.x);
-    if (i >= pairs) return;
-    const auto *block = blocks + (i / 16);
-    const int lane = i % 16;
-    const int q = ple_system_read_u8(&block->qs[lane]);
-    const uint16_t d_bits = ple_system_read_u16(reinterpret_cast<const uint16_t *>(&block->d));
-    const float d = __half2float(*reinterpret_cast<const __half *>(&d_bits));
-    float *out = values + (i / 16) * 32 + lane;
-    out[0] = d * kvalues_iq4nl[q & 15];
-    out[16] = d * kvalues_iq4nl[q >> 4];
+    constexpr int kBlocksPerCta = 32;
+    constexpr int kBytesPerCta = kBlocksPerCta * int(sizeof(block_iq4_nl)); // 576 bytes (multiple of 4)
+    constexpr int kWordsPerCta = kBytesPerCta / 4; // 144 u32 words
+    __shared__ uint32_t smem[kWordsPerCta];
+    const int base_blk = int(blockIdx.x) * kBlocksPerCta;
+    const int n_blks = min(kBlocksPerCta, total_blocks - base_blk);
+    if (n_blks <= 0) return;
+    const int n_words = (n_blks * int(sizeof(block_iq4_nl)) + 3) / 4;
+    const auto *src_u32 = reinterpret_cast<const uint32_t *>(blocks + base_blk);
+    for (int w = int(threadIdx.x); w < n_words; w += int(blockDim.x))
+        smem[w] = ple_system_read_u32_relaxed(src_u32 + w);
+    __syncthreads();
+    const auto *s_blocks = reinterpret_cast<const block_iq4_nl *>(smem);
+    const int total_pairs = n_blks * 16;
+    for (int p = int(threadIdx.x); p < total_pairs; p += int(blockDim.x)) {
+        const int b = p >> 4;
+        const int lane = p & 15;
+        const auto &blk = s_blocks[b];
+        const int q = blk.qs[lane];
+        const float d = __half2float(blk.d);
+        float *out = values + size_t(base_blk + b) * 32 + lane;
+        out[0] = d * kvalues_iq4nl[q & 15];
+        out[16] = d * kvalues_iq4nl[q >> 4];
+    }
 }
 __device__ __forceinline__ float ple_exact_silu(float x) {
     return __fdiv_rn(x, __fadd_rn(1.0f, expf(-x)));
@@ -243,36 +250,44 @@ void launch_norm(ggml_tensor *out, cudaStream_t stream, void *) {
             run.template operator()<4096, false>();
     }
 }
-template<bool Post>
+template<bool Post, int Width = 2048, int Threads = 1024>
 __global__ void hc_normalize_pack(const float *x, const float *scales, float *normalized,
                                   block_q8_1 *packed, int branches, float eps,
                                   const float *branch, const float *gates, float *combined) {
-    constexpr int width = 2048, threads = 1024;
-    const int row = blockIdx.x, pos = row * width + threadIdx.x;
-    float v0 = x[pos], v1 = x[pos + threads];
-    if constexpr (Post) {
-        const int first = (row / branches) * width + threadIdx.x;
-        v0 = fmaf(branch[first],gates[row],v0);
-        v1 = fmaf(branch[first+threads],gates[row],v1);
-        combined[pos] = v0;
-        combined[pos+threads] = v1;
+    constexpr int Elems = Width / Threads;
+    const int row = blockIdx.x, pos = row * Width + threadIdx.x;
+    float vals[Elems];
+    float local_ss = 0.f;
+    const int first = (row / branches) * Width + threadIdx.x;
+    const float gate = Post ? gates[row] : 0.f;
+#pragma unroll
+    for (int j = 0; j < Elems; ++j) {
+        float v = x[pos + j * Threads];
+        if constexpr (Post) {
+            v = fmaf(branch[first + j * Threads], gate, v);
+            combined[pos + j * Threads] = v;
+        }
+        vals[j] = v;
+        local_ss = fmaf(v, v, local_ss);
     }
     __shared__ float partial[32];
-    const float ss = block_reduce<block_reduce_method::SUM,threads>(fmaf(v1,v1,v0*v0), partial);
-    const float inv = rsqrtf(ss / width + eps);
-    for (int j = 0; j < 2; ++j) {
-        const int col = threadIdx.x + j * threads, k = pos + j * threads;
-        const float v = inv * (j ? v1 : v0) * scales[(row % branches) * width + col];
+    const float ss = block_reduce<block_reduce_method::SUM, Threads>(local_ss, partial);
+    const float inv = rsqrtf(ss / Width + eps);
+#pragma unroll
+    for (int j = 0; j < Elems; ++j) {
+        const int col = threadIdx.x + j * Threads, k = pos + j * Threads;
+        const float v = inv * vals[j] * scales[(row % branches) * Width + col];
         normalized[k] = v;
         const float maximum = warp_reduce_max<32>(fabsf(v)), sum = warp_reduce_sum<32>(v);
         const float d = maximum / 127.f;
-        auto &block = packed[k/32];
-        block.qs[col%32] = maximum == 0.f ? 0 : int8_t(roundf(v / d));
+        auto &block = packed[k / 32];
+        block.qs[col % 32] = maximum == 0.f ? 0 : int8_t(roundf(v / d));
         if (!(col % 32)) block.ds = make_half2(d, sum);
     }
 }
 void launch_hc_norm(ggml_tensor *out, cudaStream_t stream, void *) {
     auto *x = out->src[0];
+    const int width = int(x->ne[0]);
     const int rows = int(x->ne[1] * x->ne[2]);
     auto *dst = static_cast<float *>(out->data);
     float eps;
@@ -281,13 +296,23 @@ void launch_hc_norm(ggml_tensor *out, cudaStream_t stream, void *) {
     const auto *scale = static_cast<const float *>(out->src[1]->data);
     const auto count = ggml_nelements(x);
     const int branches = int(x->ne[1]);
-    if (out->src[2])
-        hc_normalize_pack<true><<<rows,1024,0,stream>>>(input,scale,dst+count,
-            reinterpret_cast<block_q8_1 *>(dst+2*count),branches,eps,
-            static_cast<const float *>(out->src[2]->data),static_cast<const float *>(out->src[3]->data),dst);
-    else
-        hc_normalize_pack<false><<<rows,1024,0,stream>>>(input,scale,dst,
-            reinterpret_cast<block_q8_1 *>(dst+count),branches,eps,nullptr,nullptr,nullptr);
+    if (width == 2560) {
+        if (out->src[2])
+            hc_normalize_pack<true, 2560, 512><<<rows, 512, 0, stream>>>(input, scale, dst + count,
+                reinterpret_cast<block_q8_1 *>(dst + 2 * count), branches, eps,
+                static_cast<const float *>(out->src[2]->data), static_cast<const float *>(out->src[3]->data), dst);
+        else
+            hc_normalize_pack<false, 2560, 512><<<rows, 512, 0, stream>>>(input, scale, dst,
+                reinterpret_cast<block_q8_1 *>(dst + count), branches, eps, nullptr, nullptr, nullptr);
+    } else {
+        if (out->src[2])
+            hc_normalize_pack<true, 2048, 1024><<<rows, 1024, 0, stream>>>(input, scale, dst + count,
+                reinterpret_cast<block_q8_1 *>(dst + 2 * count), branches, eps,
+                static_cast<const float *>(out->src[2]->data), static_cast<const float *>(out->src[3]->data), dst);
+        else
+            hc_normalize_pack<false, 2048, 1024><<<rows, 1024, 0, stream>>>(input, scale, dst,
+                reinterpret_cast<block_q8_1 *>(dst + count), branches, eps, nullptr, nullptr, nullptr);
+    }
 }
 template<bool Pack>
 __global__ void hc_branches(const float *projection, float *low, float *injection, block_q8_1 *packed,
@@ -484,18 +509,22 @@ void launch_features(ggml_tensor *out, cudaStream_t stream, void *) {
         inputs, static_cast<float *>(out->data), width, count);
 }
 template <bool SwiGLU>
-__global__ void standard_quant(const float *src, block_q8_1 *out, int width, int stride) {
+__global__ void standard_quant(const float *__restrict__ src, block_q8_1 *__restrict__ out, int width, int stride) {
     const int col = blockIdx.x * blockDim.x + threadIdx.x, row = blockIdx.y;
     if (col >= width)
         return;
-    float x = src[row * stride + col];
-    if constexpr (SwiGLU)
-        x = ggml_cuda_op_silu_single(x) * src[row * stride + col + width];
+    float x = src[size_t(row) * stride + col];
+    if constexpr (SwiGLU) {
+        const float up = src[size_t(row) * stride + col + width];
+        x = (x / (1.f + __expf(-x))) * up;
+    }
     const float maxval = warp_reduce_max<32>(fabsf(x));
-    const float sum = warp_reduce_sum<32>(x), d = maxval / 127.f;
+    const float sum = warp_reduce_sum<32>(x);
+    const float d = maxval * (1.f / 127.f);
+    const float inv_d = maxval == 0.f ? 0.f : (127.f / maxval);
     auto &b = out[(row * width + col) / 32];
-    b.qs[col % 32] = maxval == 0.f ? 0 : int8_t(roundf(x / d));
-    if (col % 32 == 0)
+    b.qs[col & 31] = int8_t(__float2int_rn(x * inv_d));
+    if ((col & 31) == 0)
         b.ds = make_half2(d, sum);
 }
 void launch_quant(ggml_tensor *out, cudaStream_t stream, void *) {
@@ -733,10 +762,12 @@ ggml_tensor *ple_mailbox_unpack_iq4(ggml_context *c, ggml_tensor *dep0, ggml_ten
     qwenedge_cuda_attach(out, [](ggml_tensor *dst, cudaStream_t stream, void *ctx) {
         const void *rows = nullptr;
         std::memcpy(&rows, dst->op_params + 6, sizeof(rows));
-        const int pairs = int(ggml_nelements(dst) / 2);
-        wait_and_unpack_ple_iq4<<<(pairs + 127) / 128, 128, 0, stream>>>(
-            static_cast<PleMailbox *>(ctx), static_cast<const block_iq4_nl *>(rows),
-            static_cast<float *>(dst->data), pairs);
+        const int total_blocks = int(ggml_nelements(dst) / 32);
+        auto *box = static_cast<PleMailbox *>(ctx);
+        wait_ple_mailbox_ready<<<1, 1, 0, stream>>>(box);
+        unpack_ple_iq4_coalesced<<<(total_blocks + 31) / 32, 256, 0, stream>>>(
+            box, static_cast<const block_iq4_nl *>(rows),
+            static_cast<float *>(dst->data), total_blocks);
     }, device_box);
     ggml_set_name(out, "ple_mailbox_unpack");
     return out;

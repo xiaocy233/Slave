@@ -14,14 +14,17 @@ const Architecture architectures[] = {
     {"qwen35", BlockGraph::Hybrid, nullptr, true, 4, "post_attention_norm.weight", &qwen_chat},
     {"qwen35moe", BlockGraph::Hybrid, &qwen_experts, true, 4, "post_attention_norm.weight", &qwen_chat},
     {"qwen4exp", BlockGraph::HyperConnection, &qwen_experts, true, 4, "post_attention_norm.weight", &qwen4_chat},
-    {"dflash", BlockGraph::FeatureDraft, nullptr, false, 1, "ffn_norm.weight", nullptr},
-    {"dflash2", BlockGraph::FeatureDraft, nullptr, false, 1, "ffn_norm.weight", nullptr},
+    {"dflash", BlockGraph::FeatureDraft, nullptr, false, 1, "ffn_norm.weight", nullptr, false, false},
+    {"dflash2", BlockGraph::FeatureDraft, nullptr, false, 1, "ffn_norm.weight", nullptr, true, false},
+    {"dflash", BlockGraph::FeatureDraft, nullptr, false, 1, "ffn_norm.weight", nullptr, true, true},
 };
 } // namespace
 
-const Architecture &architecture_for(std::string_view name) {
+const Architecture &architecture_for(std::string_view name, bool dflash_selector) {
+    if (name == "dflash" && dflash_selector)
+        return architectures[5];
     for (const auto &arch : architectures)
-        if (arch.name == name)
+        if (arch.name == name && !arch.hc_mean_capture)
             return arch;
     throw std::runtime_error("Unsupported GGUF architecture: " + std::string(name));
 }
@@ -137,6 +140,20 @@ void validate_draft(const Weights &target, const Weights &draft, int vocabulary,
         return;
     }
     const Shape shape(draft);
+    if (draft.architecture.hc_mean_capture) {
+        if (target.architecture.graph != BlockGraph::HyperConnection ||
+            draft.dflash_vocab_size() != vocabulary || shape.head_dim != 128 ||
+            shape.window != dflash2_window ||
+            draft.number(draft.architecture.key("selector_rank")) != 256 ||
+            draft.number(draft.architecture.key("selector_top_k")) != 16 ||
+            draft.number(draft.architecture.key("conv_kernel_size"), 2) != 2 ||
+            draft.number(draft.architecture.key("conv_group_size"), 16) != 16)
+            throw std::runtime_error("Incompatible Qwen4 DFlash2 (hc_mean) checkpoint");
+        for (int tap : shape.taps)
+            if (tap < 0 || tap >= target.dimensions.target_blocks())
+                throw std::runtime_error("DFlash2 hc_mean capture is outside target layers");
+        return;
+    }
     const int revision = draft.number("dflash2.converter_revision", 0);
     if (revision == 2 && (backend != Backend::Cuda || draft.text("dflash2.projection_dtype") != "af4"))
         throw std::runtime_error("DFlash2 revision 2 requires CUDA AF4G64");

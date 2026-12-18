@@ -100,20 +100,30 @@ Tensor *Plan::mm(Tensor *w, Tensor *x) {
     }
 #endif
 #ifdef QWENEDGE_HAS_CUDA
-    if (w->type == GGML_TYPE_I8 && model.architecture.dflash2()) {
-        if (!devices.gpu || !w->buffer || ggml_backend_buffer_is_host(w->buffer) ||
-            !ggml_is_contiguous(w) || !ggml_is_matrix(w) || !ggml_is_matrix(x) ||
-            x->type != GGML_TYPE_F32 || x->ne[0] % 64 || w->ne[0] != x->ne[0] / 64 * 36 ||
-            model.number("dflash2.converter_revision", 0) != 2)
-            throw std::runtime_error("Invalid CUDA AF4G64 draft projection or placement");
-        auto &packed = ggml_q8[x];
-        if (!packed) {
-            packed = round_quantize(c, x);
-            ggml_backend_sched_set_tensor_backend(sched, packed, devices.fast());
+    if (devices.gpu && model.architecture.dflash2()) {
+        Tensor *af4_w = nullptr;
+        if (auto it = model.dflash_affine_weights.find(w); it != model.dflash_affine_weights.end()) {
+            af4_w = it->second;
+        } else if (w->type == GGML_TYPE_I8) {
+            if (!w->buffer || ggml_backend_buffer_is_host(w->buffer) ||
+                !ggml_is_contiguous(w) || !ggml_is_matrix(w) ||
+                model.number("dflash2.converter_revision", 0) != 2)
+                throw std::runtime_error("Invalid CUDA AF4G64 draft projection or placement");
+            af4_w = w;
         }
-        auto *out = dense_af4_rows(c, w, packed);
-        ggml_backend_sched_set_tensor_backend(sched, out, devices.fast());
-        return out;
+        if (af4_w) {
+            if (!ggml_is_matrix(x) || x->type != GGML_TYPE_F32 || x->ne[0] % 64 ||
+                af4_w->ne[0] != x->ne[0] / 64 * 36)
+                throw std::runtime_error("Invalid CUDA AF4G64 draft activation shape");
+            auto &packed = ggml_q8[x];
+            if (!packed) {
+                packed = round_quantize(c, x);
+                ggml_backend_sched_set_tensor_backend(sched, packed, devices.fast());
+            }
+            auto *out = dense_af4_rows(c, af4_w, packed);
+            ggml_backend_sched_set_tensor_backend(sched, out, devices.fast());
+            return out;
+        }
     }
     if (auto it = model.router_words.find(w); it != model.router_words.end()) {
         // The following layer's router is used once to predict prefetch
@@ -153,6 +163,17 @@ Tensor *Plan::mm(Tensor *w, Tensor *x) {
         ggml_backend_sched_set_tensor_backend(sched, out, devices.fast());
         return out;
     }
+    if ((!split || split->resident_slots() >= s.experts) && pass == Pass::Prefill && devices.gpu && !mem.host_buffer &&
+        w->type == GGML_TYPE_Q6_K &&
+        w->buffer && !ggml_backend_buffer_is_host(w->buffer) &&
+        ggml_is_matrix(w) && ggml_is_contiguous(w) && (w->ne[0] % 256) == 0 && (w->ne[1] % 4) == 0 &&
+        w->ne[1] <= 16384 && ggml_is_matrix(x) && x->type == GGML_TYPE_F32 && ggml_is_contiguous(x) &&
+        x->ne[1] >= 256 && supports_fp16_prefill_gemm()) {
+        auto *out = dense_q6_prefill_fp16(c, w, x);
+        if (out->view_src) ggml_backend_sched_set_tensor_backend(sched, out->view_src, devices.fast());
+        ggml_backend_sched_set_tensor_backend(sched, out, devices.fast());
+        return out;
+    }
     const bool vocabulary = x->ne[1] == 1 && w->ne[1] >= 65536;
     const bool canonical = target.canonical_q6 && (x->ne[1] >= 4 || vocabulary ||
         (pass == Pass::Verify && x->ne[1] >= 2));
@@ -167,7 +188,8 @@ Tensor *Plan::mm(Tensor *w, Tensor *x) {
             packed = round_quantize(c, x);
             ggml_backend_sched_set_tensor_backend(sched, packed, devices.fast());
         }
-        const bool small_q8 = share_q8 && x->ne[1] >= 2 && x->ne[1] <= 8 && w->ne[0] <= 4096 && w->ne[1] <= 8192;
+        const bool small_q8 = share_q8 && x->ne[1] >= 2 && x->ne[1] <= 8 &&
+            size_t(x->ne[1]) * size_t(w->ne[0] / 32) * 36 <= 49152 && w->ne[1] <= 16384;
         auto *out = small_q8 ? dense_q8_rows(c, w, packed) : share_q8 ? round_q8_product(c, w, packed) :
             dense_standard(c, w, packed, pass == Pass::Verify ? active_rows : nullptr);
         ggml_backend_sched_set_tensor_backend(sched, out, devices.fast());

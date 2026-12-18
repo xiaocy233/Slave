@@ -41,8 +41,10 @@ Tensor *Plan::linear(int i, Tensor *x) {
             project(i, "ssm_alpha.weight", x, false), project(i, "ssm_beta.weight", x, false),
             weight(i, "ssm_dt.bias"), weight(i, "ssm_a"), s.eps);
         ggml_backend_sched_set_tensor_backend(sched, prepared, devices.fast());
+        auto *upd_ctrl = (continuation && chunk_index) ? continuation
+            : (record_control ? record_control : mem.update_control);
         auto *initial = state.updates
-            ? gdn_restore128(c, state.updates, record_control ? record_control : mem.update_control, hv, mem.slots)
+            ? gdn_restore128(c, state.updates, upd_ctrl, hv, mem.slots)
             : ggml_get_rows(c, state.recurrent, snapshot_index());
         ggml_backend_sched_set_tensor_backend(sched, initial, devices.fast());
         Tensor *next_state = nullptr, *next_history = nullptr;
@@ -125,9 +127,11 @@ Tensor *Plan::linear(int i, Tensor *x) {
 #ifdef QWENEDGE_HAS_CUDA
     if (conv_normalized &&
         weight(i, "ssm_dt.bias")->type == GGML_TYPE_F32 && weight(i, "ssm_a")->type == GGML_TYPE_F32) {
+        auto *step_ctrl = (continuation && chunk_index) ? continuation
+            : (record_control ? record_control : mem.update_control);
         auto *y = gdn_step128(c, mixed, project(i, "ssm_alpha.weight", x, false), project(i, "ssm_beta.weight", x, false),
                               weight(i, "ssm_dt.bias"), weight(i, "ssm_a"), state.updates ? state.updates : state.recurrent,
-                              state.updates ? (record_control ? record_control : mem.update_control) : snapshot,
+                              state.updates ? step_ctrl : snapshot,
                               active_rows, state.updates ? mem.slots : 0, tree_rows);
         ggml_backend_sched_set_tensor_backend(sched, y, devices.fast());
         attn = ggml_view_3d(c, y, d, hv, n, d * sizeof(float), d * hv * sizeof(float), 0);
@@ -145,7 +149,9 @@ Tensor *Plan::linear(int i, Tensor *x) {
 #ifdef QWENEDGE_HAS_CUDA
         if (state.updates) {
             GGML_ASSERT(slots == 1);
-            initial = gdn_restore128(c, state.updates, record_control ? record_control : mem.update_control, hv, mem.slots);
+            auto *upd_ctrl = (continuation && chunk_index) ? continuation
+                : (record_control ? record_control : mem.update_control);
+            initial = gdn_restore128(c, state.updates, upd_ctrl, hv, mem.slots);
             ggml_backend_sched_set_tensor_backend(sched, initial, devices.fast());
         } else
 #endif
@@ -182,7 +188,7 @@ Tensor *Plan::linear(int i, Tensor *x) {
         auto *out = gdn_gate_norm(c, attn, z, scale, s.eps, s.hc > 1, pack);
         ggml_backend_sched_set_tensor_backend(sched, out, devices.fast());
         if (pack) {
-            const bool small_q8 = n >= 2 && n <= 4 && w->ne[0] <= 4096 && w->ne[1] <= 4096;
+            const bool small_q8 = n >= 2 && n <= 8 && size_t(n) * size_t(w->ne[0] / 32) * 36 <= 49152 && w->ne[1] <= 16384;
             auto *projection = small_q8 ? dense_q8_rows(c, w, out) : round_q8_product(c, w, out);
             ggml_backend_sched_set_tensor_backend(sched, projection, devices.fast());
             return projection;

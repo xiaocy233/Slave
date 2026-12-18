@@ -5,7 +5,6 @@
 
 namespace qwenedge::native {
 namespace {
-constexpr int experts = 256, used = 8;
 
 template <bool Sum> __device__ __forceinline__ float warp_reduce(float x) {
     for (int delta = 16; delta; delta /= 2) {
@@ -18,42 +17,43 @@ template <bool Sum> __device__ __forceinline__ float warp_reduce(float x) {
     return x;
 }
 
-template <bool Sum> __device__ __forceinline__ float block_reduce(float x, float *scratch) {
+template <bool Sum, int Experts> __device__ __forceinline__ float block_reduce(float x, float *scratch) {
     int lane = threadIdx.x % 32;
     x = warp_reduce<Sum>(x);
     if (lane == 0)
         scratch[threadIdx.x / 32] = x;
     __syncthreads();
-    return warp_reduce<Sum>(lane < experts / 32 ? scratch[lane] : (Sum ? 0.f : -INFINITY));
+    return warp_reduce<Sum>(lane < Experts / 32 ? scratch[lane] : (Sum ? 0.f : -INFINITY));
 }
 
-// A single warp selects the top eight in registers. For tied selected
+// A single warp selects the top-K in registers. For tied selected
 // probabilities GGML's strict bitonic exchanges can permute equal IDs.
 // Only this rare case walks the same exchange network.
-__global__ void route(const float *logits, int *ids, float *weights, int stride) {
+template <int Experts, int Used>
+__global__ void route_kernel(const float *logits, int *ids, float *weights, int stride) {
     int tid = threadIdx.x, row = blockIdx.x, lane = tid % 32;
-    __shared__ float scratch[8], prob[experts];
-    __shared__ int winner[used], order[experts];
+    __shared__ float scratch[Experts / 32], prob[Experts];
+    __shared__ int winner[Used], order[Experts];
     float x = logits[row * stride + tid];
-    const float m = block_reduce<false>(x, scratch);
+    const float m = block_reduce<false, Experts>(x, scratch);
     const float expval = expf(x - m);
     __syncthreads();
-    const float sum = block_reduce<true>(expval, scratch);
+    const float sum = block_reduce<true, Experts>(expval, scratch);
     const float p = expval * (1.f / sum);
     prob[tid] = p;
     __syncthreads();
 
     if (tid < 32) {
-        float values[experts / 32];
+        float values[Experts / 32];
 #pragma unroll
-        for (int i = 0; i < experts / 32; ++i)
+        for (int i = 0; i < Experts / 32; ++i)
             values[i] = prob[32 * i + lane];
 #pragma unroll
-        for (int k = 0; k < used; ++k) {
+        for (int k = 0; k < Used; ++k) {
             float best = values[0];
             int slot = 0;
 #pragma unroll
-            for (int i = 1; i < experts / 32; ++i)
+            for (int i = 1; i < Experts / 32; ++i)
                 if (values[i] > best) {
                     best = values[i];
                     slot = i;
@@ -70,12 +70,12 @@ __global__ void route(const float *logits, int *ids, float *weights, int stride)
     __syncthreads();
     bool tie = !isfinite(p);
 #pragma unroll
-    for (int k = 0; k < used; ++k)
+    for (int k = 0; k < Used; ++k)
         tie |= (p == prob[winner[k]] && tid != winner[k]);
     if (__syncthreads_or(tie)) {
         order[tid] = tid;
         __syncthreads();
-        for (int span = 2; span <= experts; span *= 2)
+        for (int span = 2; span <= Experts; span *= 2)
             for (int distance = span / 2; distance; distance /= 2) {
                 const int other = tid ^ distance;
                 if (other > tid) {
@@ -87,25 +87,31 @@ __global__ void route(const float *logits, int *ids, float *weights, int stride)
                 }
                 __syncthreads();
             }
-        if (tid < used)
+        if (tid < Used)
             winner[tid] = order[tid];
         __syncthreads();
     }
     if (tid < 32) {
-        const float value = lane < used ? prob[winner[lane]] : 0.f;
+        const float value = lane < Used ? prob[winner[lane]] : 0.f;
         const float norm = fmaxf(warp_reduce<true>(value), 6.103515625e-5f);
-        if (lane < used) {
-            ids[row * used + lane] = winner[lane];
-            weights[row * used + lane] = value / norm;
+        if (lane < Used) {
+            ids[row * Used + lane] = winner[lane];
+            weights[row * Used + lane] = value / norm;
         }
     }
 }
 
 void launch(ggml_tensor *out, cudaStream_t stream, void *) {
     auto *ids = static_cast<int *>(out->data);
-    auto *scores = reinterpret_cast<float *>(ids + used * out->ne[1]);
-    route<<<unsigned(out->ne[1]), experts, 0, stream>>>(static_cast<const float *>(out->src[0]->data), ids,
-                                                        scores, int(out->src[0]->nb[1] / 4));
+    const int k = int(out->ne[0]);
+    const int n_exp = int(out->src[0]->ne[0]);
+    auto *scores = reinterpret_cast<float *>(ids + size_t(k) * out->ne[1]);
+    const auto *logits = static_cast<const float *>(out->src[0]->data);
+    const int stride = int(out->src[0]->nb[1] / 4);
+    if (n_exp == 512 && k == 10)
+        route_kernel<512, 10><<<unsigned(out->ne[1]), 512, 0, stream>>>(logits, ids, scores, stride);
+    else
+        route_kernel<256, 8><<<unsigned(out->ne[1]), 256, 0, stream>>>(logits, ids, scores, stride);
 }
 
 // Keep the reference float2 loads, FMA order and two-level 256-thread
@@ -152,19 +158,20 @@ ggml_tensor *router_projection_four(ggml_context *c, ggml_tensor *weight, ggml_t
     return out;
 }
 bool supports_fused_route(const ggml_tensor *logits, int top_k) {
-    return top_k == used && logits->ne[0] == experts && ggml_is_matrix(logits) &&
-           logits->type == GGML_TYPE_F32 && logits->nb[0] == sizeof(float);
+    return ((top_k == 8 && logits->ne[0] == 256) || (top_k == 10 && logits->ne[0] == 512)) &&
+           ggml_is_matrix(logits) && logits->type == GGML_TYPE_F32 && logits->nb[0] == sizeof(float);
 }
 ggml_tensor *route256x8(ggml_context *c, ggml_tensor *logits, ggml_tensor *&ids, ggml_tensor *&weights) {
-    GGML_ASSERT(supports_fused_route(logits, used));
+    const int k = logits->ne[0] == 512 ? 10 : 8;
+    GGML_ASSERT(supports_fused_route(logits, k));
     ggml_tensor *inputs[]{logits};
-    auto *out = ggml_custom_4d(c, GGML_TYPE_F32, used, logits->ne[1], 2, 1, inputs, 1, invalid, 1, nullptr);
+    auto *out = ggml_custom_4d(c, GGML_TYPE_F32, k, logits->ne[1], 2, 1, inputs, 1, invalid, 1, nullptr);
     qwenedge_cuda_attach(out, launch, nullptr);
-    ggml_set_name(out, "route256x8");
-    ids = ggml_view_2d(c, out, used, logits->ne[1], out->nb[1], 0);
+    ggml_set_name(out, k == 10 ? "route512x10" : "route256x8");
+    ids = ggml_view_2d(c, out, k, logits->ne[1], out->nb[1], 0);
     static_assert(sizeof(int32_t) == sizeof(float));
     ids->type = GGML_TYPE_I32;
-    weights = ggml_view_2d(c, out, used, logits->ne[1], out->nb[1], out->nb[2]);
+    weights = ggml_view_2d(c, out, k, logits->ne[1], out->nb[1], out->nb[2]);
     return out;
 }
 ggml_tensor *draft_q4_experts(ggml_context *c, ggml_tensor *gate, ggml_tensor *up, ggml_tensor *down,
@@ -195,14 +202,14 @@ __global__ void restore_routers(const unsigned short *words, float *out, int cou
     if (i < count) out[i] = restored_float(words[i]);
 }
 template<int Columns, bool Aligned2>
-__global__ void router_words_mv(const unsigned short *words, const float *x, float *out, int rows, int stride) {
-    const auto *w = reinterpret_cast<const unsigned *>(words + size_t(blockIdx.x) * 2048);
+__global__ void router_words_mv(const unsigned short *words, const float *x, float *out,
+                                int pairs, int rows, int stride) {
+    const auto *w = reinterpret_cast<const unsigned *>(words + size_t(blockIdx.x) * size_t(pairs) * 2);
     float values[Columns]{};
     if constexpr (Aligned2) {
         const auto *x2 = reinterpret_cast<const float2 *>(x);
         const int stride2 = stride / 2, tid = threadIdx.x;
-#pragma unroll
-        for (int base = 0; base < 1024; base += 256) {
+        for (int base = 0; base < pairs; base += 256) {
             const int k = base + tid;
             const unsigned pair = w[k];
             const float a = restored_float(pair), b = __uint_as_float(pair & 0xffff0000u);
@@ -214,7 +221,7 @@ __global__ void router_words_mv(const unsigned short *words, const float *x, flo
             }
         }
     } else {
-        for (int k = threadIdx.x; k < 1024; k += blockDim.x) {
+        for (int k = threadIdx.x; k < pairs; k += blockDim.x) {
             const unsigned pair = w[k];
             const float a = restored_float(pair), b = __uint_as_float(pair & 0xffff0000u);
 #pragma unroll
@@ -239,7 +246,7 @@ __global__ void router_words_mv(const unsigned short *words, const float *x, flo
 }
 }
 ggml_tensor *router_word_product(ggml_context *c, ggml_tensor *words, ggml_tensor *x) {
-    if (x->ne[1] > 4 || x->nb[0] != sizeof(float)) {
+    if (x->ne[1] > 8 || x->nb[0] != sizeof(float) || (words->ne[0] % 512) != 0) {
         auto *raw = ggml_custom_4d(c, GGML_TYPE_F32, words->ne[0], words->ne[1], 1, 1, &words, 1, invalid, 1, nullptr);
         qwenedge_cuda_attach(raw, [](ggml_tensor *t, cudaStream_t stream, void *) {
             const int count = int(ggml_nelements(t));
@@ -254,14 +261,19 @@ ggml_tensor *router_word_product(ggml_context *c, ggml_tensor *words, ggml_tenso
         const auto *w = static_cast<const unsigned short *>(t->src[0]->data);
         const auto *x = static_cast<const float *>(t->src[1]->data);
         auto *y = static_cast<float *>(t->data);
+        const int pairs = int(t->src[0]->ne[0] / 2);
         const int rows = int(t->ne[0]), stride = int(t->src[1]->nb[1] / sizeof(float));
         const bool aligned = (reinterpret_cast<uintptr_t>(x) & 7u) == 0 && (stride & 1) == 0;
         auto dispatch = [&]<bool A>() {
             switch (t->ne[1]) {
-                case 1: router_words_mv<1, A><<<rows,256,0,stream>>>(w,x,y,rows,stride); break;
-                case 2: router_words_mv<2, A><<<rows,256,0,stream>>>(w,x,y,rows,stride); break;
-                case 3: router_words_mv<3, A><<<rows,256,0,stream>>>(w,x,y,rows,stride); break;
-                default: router_words_mv<4, A><<<rows,256,0,stream>>>(w,x,y,rows,stride); break;
+                case 1: router_words_mv<1, A><<<rows,256,0,stream>>>(w,x,y,pairs,rows,stride); break;
+                case 2: router_words_mv<2, A><<<rows,256,0,stream>>>(w,x,y,pairs,rows,stride); break;
+                case 3: router_words_mv<3, A><<<rows,256,0,stream>>>(w,x,y,pairs,rows,stride); break;
+                case 4: router_words_mv<4, A><<<rows,256,0,stream>>>(w,x,y,pairs,rows,stride); break;
+                case 5: router_words_mv<5, A><<<rows,256,0,stream>>>(w,x,y,pairs,rows,stride); break;
+                case 6: router_words_mv<6, A><<<rows,256,0,stream>>>(w,x,y,pairs,rows,stride); break;
+                case 7: router_words_mv<7, A><<<rows,256,0,stream>>>(w,x,y,pairs,rows,stride); break;
+                default: router_words_mv<8, A><<<rows,256,0,stream>>>(w,x,y,pairs,rows,stride); break;
             }
         };
         if (aligned) dispatch.template operator()<true>();

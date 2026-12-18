@@ -56,7 +56,7 @@ Tensor *Plan::attention(int i, Tensor *x) {
     const bool gated = model.architecture.gated_query;
     bool packed_gate = false;
 #ifdef QWENEDGE_HAS_CUDA
-    if (s.hc > 1 && devices.gpu && pass == Pass::Verify && n <= 4)
+    if (s.hc > 1 && devices.gpu && pass == Pass::Verify && n <= 8)
         packed_gate = gated && weight(i, "attn_output.weight")->type == GGML_TYPE_Q8_0;
 #endif
     const bool q_need_cont = !packed_gate
@@ -106,6 +106,49 @@ Tensor *Plan::attention(int i, Tensor *x) {
     }
 #endif
 #ifdef QWENEDGE_HAS_CUDA
+    const int qsa_ratio_cuda = s.qsa_ratio(i);
+    const bool cuda_sparse_ok = devices.gpu && !tree_verification &&
+        mem.layers[i].pooled_index_keys && qsa_ratio_cuda > 0 &&
+        s.head_dim == 256 && (s.heads == 8 * s.kv_heads || s.heads == 12 * s.kv_heads) &&
+        !mem.layers[i].qsa_scales &&
+        !(mem.host_buffer && mem.layers[i].k && mem.layers[i].k->buffer == mem.host_buffer.get());
+    if (cuda_sparse_ok && (mem.layers[i].uses_mapped_kv || window > s.index_budget)) {
+        Tensor *k_dep = nullptr, *v_dep = nullptr;
+        if (mem.layers[i].uses_mapped_kv) {
+            k_dep = qsa_cuda_write_kv_mapped(c, k, v, positions,
+                mem.layers[i].k_mapped_dev, mem.layers[i].v_mapped_dev, s.kv_heads * s.head_dim,
+                mem.layers[i].k_gpu_hot, mem.layers[i].v_gpu_hot);
+            ggml_backend_sched_set_tensor_backend(sched, k_dep, devices.fast());
+            expand(k_dep);
+        } else {
+            k_dep = cache(mem.layers[i].k, k);
+            v_dep = cache(mem.layers[i].v, v);
+        }
+        auto *idx_dep = store_index_keys(i, x);
+        Tensor *sel_ids = window > s.index_budget ? qsa_select(i, x, idx_dep) : nullptr;
+        auto *a = qsa_cuda_sparse_attn(c, q, k_dep, v_dep, sel_ids, positions,
+            mem.layers[i].k_mapped_dev, mem.layers[i].v_mapped_dev,
+            s.kv_heads, s.head_dim, window, 1.f / std::sqrt(float(s.head_dim)),
+            mem.layers[i].k_gpu_hot, mem.layers[i].v_gpu_hot);
+        ggml_backend_sched_set_tensor_backend(sched, a->view_src, devices.fast());
+        ggml_backend_sched_set_tensor_backend(sched, a, devices.fast());
+        a = ggml_reshape_2d(c, a, s.head_dim * s.heads, n);
+        if (packed_gate && ggml_is_contiguous(a) && a->ne[0] % 128 == 0 && full->nb[0] == sizeof(float)) {
+            auto *w = weight(i, "attn_output.weight");
+            auto *q8 = attention_gate_q8(c, a, full, s.head_dim);
+            const bool small_q8 = n >= 2 && n <= 8 &&
+                size_t(n) * size_t(w->ne[0] / 32) * 36 <= 49152 && w->ne[1] <= 16384;
+            auto *out = small_q8 ? dense_q8_rows(c, w, q8) : round_q8_product(c, w, q8);
+            ggml_backend_sched_set_tensor_backend(sched, q8, devices.fast());
+            ggml_backend_sched_set_tensor_backend(sched, out, devices.fast());
+            return out;
+        }
+        if (gated) {
+            auto *g = ggml_view_3d(c, full, s.head_dim, s.heads, n, stride, full->nb[1], stride / 2);
+            a = ggml_mul(c, a, ggml_sigmoid(c, ggml_cont_2d(c, g, s.head_dim * s.heads, n)));
+        }
+        return project(i, "attn_output.weight", a);
+    }
     if (mem.layers[i].qsa_scales) {
         auto *kv = cache_q8(i, k, v);
         k = ggml_view_3d(c, kv, s.head_dim, s.kv_heads, window, kv->nb[1], kv->nb[2], 0);
@@ -211,7 +254,8 @@ Tensor *Plan::attention(int i, Tensor *x) {
     if (packed_gate && ggml_is_contiguous(a) && a->ne[0] % 128 == 0 && full->nb[0] == sizeof(float)) {
         auto *w = weight(i, "attn_output.weight");
         auto *q8 = attention_gate_q8(c, a, full, s.head_dim);
-        const bool small_q8 = n >= 2 && n <= 4 && w->ne[0] <= 4096 && w->ne[1] <= 4096;
+        const bool small_q8 = n >= 2 && n <= 8 &&
+            size_t(n) * size_t(w->ne[0] / 32) * 36 <= 49152 && w->ne[1] <= 16384;
         auto *out = small_q8 ? dense_q8_rows(c, w, q8) : round_q8_product(c, w, q8);
         ggml_backend_sched_set_tensor_backend(sched, q8, devices.fast());
         ggml_backend_sched_set_tensor_backend(sched, out, devices.fast());

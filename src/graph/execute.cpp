@@ -140,7 +140,7 @@ std::vector<int> Plan::run(int pos, int back, std::span<const int> tokens, std::
 #endif
     if (tree_config) {
         auto request = mem.tree_request;
-        const int vocabulary = model.number("dflash2.vocab_size");
+        const int vocabulary = model.dflash_vocab_size();
         auto &p = request.selector;
         p.vocabulary = vocabulary;
 #ifdef QWENEDGE_HAS_METAL
@@ -153,7 +153,7 @@ std::vector<int> Plan::run(int pos, int back, std::span<const int> tokens, std::
         p.columns = p.stride = p.leading + vocabulary - p.trailing;
         p.anchor = uint32_t(tokens.front());
         request.tree.anchor = p.anchor;
-        request.tree.softcap = model.real("dflash2.logit_softcap", 0);
+        request.tree.softcap = model.real(model.architecture.key("logit_softcap"), 0);
         ggml_backend_tensor_set(tree_config, &request, 0, sizeof(request));
     }
     if (tree_rows && !tree_rows->view_src) {
@@ -266,6 +266,10 @@ std::vector<int> Plan::run(int pos, int back, std::span<const int> tokens, std::
     } unbind;
 #endif
 #ifdef QWENEDGE_HAS_CUDA
+    if (continuation) {
+        const int zero[3]{};
+        ggml_backend_tensor_set(continuation, zero, 0, sizeof(zero));
+    }
     if (ple_graph_lookup) {
         std::future<void> ple_async;
         if (ple_needs_async_service(*ple_graph_lookup))

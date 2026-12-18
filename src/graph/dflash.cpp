@@ -2,6 +2,7 @@
 #include "runner.hpp"
 #include "dflash_ops.hpp"
 #ifdef QWENEDGE_HAS_CUDA
+#include "backend/cuda/dflash.hpp"
 #include "backend/cuda/linear/dense.hpp"
 #include "backend/cuda/round.hpp"
 #include "backend/cuda/tree.hpp"
@@ -121,7 +122,12 @@ void Plan::dflash2() {
         x = ggml_concat(c, anchor, ggml_repeat_4d(c, mask_embedding, s.hidden, n - 1, 1, 1), 1);
     }
     const int span = (std::min(window, s.window - 1 + n) + 63) / 64 * 64;
-    auto *visible = dflash_mask(c, positions, span, s.window, s.draft_causal);
+    bool cuda_ring = false;
+#ifdef QWENEDGE_HAS_CUDA
+    cuda_ring = devices.gpu && s.head_dim == 128 && n <= 8 && s.kv_heads > 0 &&
+                (s.heads % s.kv_heads) == 0 && (s.heads / s.kv_heads) <= 16;
+#endif
+    auto *visible = cuda_ring ? nullptr : dflash_mask(c, positions, span, s.window, s.draft_causal);
     for (int i = 0; i < s.layers; ++i) {
         auto *normed = norm(x, weight(i, "attn_norm.weight"));
         auto *dynamic = project(i, "attention_conv.weight", normed);
@@ -133,7 +139,7 @@ void Plan::dflash2() {
                      s.window == 2048 && s.head_dim == 128 &&
                      s.heads == 16 && s.kv_heads == 2;
 #endif
-        const bool strided = devices.gpu && (n == 8 || vector_gather);
+        const bool strided = devices.gpu && (n == 8 || vector_gather || cuda_ring);
         // The joined projection already holds Q/K/V in each token row.
         // RMS normalization accepts a row stride, and ring packing can read
         // V in place; copying each projection adds no useful computation.
@@ -152,7 +158,15 @@ void Plan::dflash2() {
             if (attn) ggml_backend_sched_set_tensor_backend(sched, attn->view_src, devices.fast());
         }
 #endif
+#ifdef QWENEDGE_HAS_CUDA
+        if (cuda_ring) {
+            attn = cuda_dflash_attention(c, q, k, v, mem.layers[i].k, mem.layers[i].v, positions,
+                                         s.window, s.draft_causal);
+            if (attn) ggml_backend_sched_set_tensor_backend(sched, attn->view_src, devices.fast());
+        }
+#endif
         if (!attn) {
+            if (!visible) visible = dflash_mask(c, positions, span, s.window, s.draft_causal);
             // RoPE already materializes K. Keep its original FP32 values
             // and the same FP16 gather and FP32 attention accumulation.
             auto *current_k = vector_gather && ggml_is_contiguous(k)
@@ -182,7 +196,7 @@ void Plan::dflash2() {
     auto *head = target.output_weight();
     Tensor *logits = nullptr;
     Tensor *candidate_ids = nullptr;
-    int candidate_count = model.number("dflash2.vocab_size");
+    int candidate_count = model.dflash_vocab_size();
 #ifdef QWENEDGE_HAS_CUDA
     if (auto *tiles = source ? source->proposal_tiles : nullptr) {
         // Use the target's latest MTP vocabulary tiles, refreshed after prefill
@@ -222,7 +236,7 @@ void Plan::dflash2() {
 #endif
     auto *partial = dflash_candidates(c, logits, candidate_count, 64, candidate_ids, dflash_subset);
     auto *selected = dflash_select(c, partial, hidden, model.get("selector.predecessor"), model.get("selector.successor"),
-        ids, model.number("dflash2.vocab_size"), model.real("dflash2.logit_softcap", 0), picks, confidence,
+        ids, model.dflash_vocab_size(), model.real(model.architecture.key("logit_softcap"), 0), picks, confidence,
         model.mapped_dflash_codebooks.get());
 #ifdef QWENEDGE_HAS_METAL
     // The GPU selector reserves seven independent position lists.

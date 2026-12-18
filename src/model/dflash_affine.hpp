@@ -44,4 +44,44 @@ inline std::vector<uint8_t> pack(const ggml_bf16_t *src, size_t k, size_t n) {
     }
     return out;
 }
+
+inline size_t cuda_row_bytes(size_t k) { return (k / 64) * 36; }
+inline size_t cuda_size(size_t k, size_t n) { return n * cuda_row_bytes(k); }
+
+inline std::vector<uint8_t> pack_cuda(const ggml_bf16_t *src, size_t k, size_t n) {
+    if (k % 64) throw std::runtime_error("DFlash CUDA AF4 requires K divisible by 64");
+    const size_t groups = k / 64;
+    std::vector<uint8_t> out(cuda_size(k, n), 0);
+    for (size_t row = 0; row < n; ++row) {
+        uint8_t *row_dst = out.data() + row * groups * 36;
+        const ggml_bf16_t *row_src = src + row * k;
+        for (size_t b = 0; b < groups; ++b) {
+            float w[64], minimum = ggml_bf16_to_fp32(row_src[b * 64]), maximum = minimum;
+            for (unsigned i = 0; i < 64; ++i) {
+                w[i] = ggml_bf16_to_fp32(row_src[b * 64 + i]);
+                if (!std::isfinite(w[i])) throw std::runtime_error("Nonfinite DFlash projection weight");
+                minimum = std::min(minimum, w[i]);
+                maximum = std::max(maximum, w[i]);
+            }
+            maximum = std::max(0.0f, maximum);
+            const bool minimum_edge = std::abs(minimum) > std::abs(maximum);
+            float step = std::max((maximum - minimum) / 15.0f, 1e-7f);
+            if (!minimum_edge) step = -step;
+            const float edge = minimum_edge ? minimum : maximum, q0 = std::round(edge / step);
+            float offset = 0.0f;
+            if (q0 != 0.0f) { step = edge / q0; offset = edge; }
+            uint8_t *dst = row_dst + b * 36;
+            for (unsigned sub = 0; sub < 8; ++sub) {
+                for (unsigned i = 0; i < 4; ++i) {
+                    const uint8_t lo = uint8_t(std::clamp(std::round((w[sub * 8 + i] - offset) / step), 0.0f, 15.0f));
+                    const uint8_t hi = uint8_t(std::clamp(std::round((w[sub * 8 + i + 4] - offset) / step), 0.0f, 15.0f));
+                    dst[sub * 4 + i] = uint8_t(lo | (hi << 4));
+                }
+            }
+            const ggml_bf16_t meta[2]{ggml_fp32_to_bf16(step), ggml_fp32_to_bf16(offset)};
+            std::memcpy(dst + 32, meta, 4);
+        }
+    }
+    return out;
+}
 } // namespace qwenedge::native::dflash_affine

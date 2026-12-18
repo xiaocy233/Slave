@@ -45,6 +45,14 @@ int Plan::graph_capacity(const Shape &shape, const DraftContext *draft, Pass pas
         nodes = 512 + layers * (per_layer - prefill_tiles) +
                 int64_t(attention) * 36 * ((rows + 31) / 32);
     }
+#elif defined(QWENEDGE_HAS_CUDA)
+    if (gpu && pass == Pass::Prefill && rows > 2048) {
+        const int chunks = (rows + 2047) / 2048;
+        nodes = 512 + int64_t(chunks) * layers * 280;
+    } else if (gpu && pass == Pass::Prefill && shape.hc > 1) {
+        nodes = 512 + layers * 280;
+    }
+    (void)memory;
 #else
     (void)memory;
     (void)gpu;

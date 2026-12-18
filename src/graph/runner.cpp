@@ -112,6 +112,11 @@ int Runner::graph_window(Pass p, int pos, int rows) const {
     if (p == Pass::Prefill && memory.metal_batch.fp16_kernels)
         win = kv_window(memory.capacity, pos + rows);
 #endif
+#ifdef QWENEDGE_HAS_CUDA
+    if (p == Pass::Prefill && devices.gpu && shape.index_budget > 0 &&
+        prefill_window_hint > 32768 && pos + rows > shape.index_budget)
+        win = kv_window(memory.capacity, pos + rows);
+#endif
     // A tree's accepted-path commit/injection may have fewer rows than its
     // verification at the same position. Near a KV bucket boundary this
     // must not discard the larger graph only to rebuild it next round.

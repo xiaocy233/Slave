@@ -40,10 +40,17 @@ class Plan {
     ggml_context *c;
     ggml_cgraph *graph;
     Buffer transfer_buffer;
+#if defined(QWENEDGE_HAS_METAL) || defined(QWENEDGE_HAS_CUDA)
+    Tensor *continuation = nullptr;
+    int chunk_index = 0, chunk_count = 1;
+#endif
+#ifdef QWENEDGE_HAS_CUDA
+    Tensor *cuda_grouped_prefill(Tensor *, Tensor *);
+#endif
 #ifdef QWENEDGE_HAS_METAL
     std::shared_ptr<void> indirect;
-    Tensor *kv_banks[2]{}, *kv_event = nullptr, *continuation = nullptr;
-    int kv_selection_width = 0, chunk_index = 0, chunk_count = 1;
+    Tensor *kv_banks[2]{}, *kv_event = nullptr;
+    int kv_selection_width = 0;
     bool kv_direct = false, kv_grouped = false;
     std::map<Tensor *, Tensor *> layer_planes;
     void reuse_layer_planes(Tensor *);

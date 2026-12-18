@@ -109,6 +109,7 @@ struct Weights : Part {
     void advise_ple_uncached(const Tensor &, std::span<const int> rows) const;
     bool gather_ple_rows(const Tensor &, std::span<const int> rows, void *dst) const;
 #endif
+    int dflash_vocab_size() const;
     int number(const std::string &key, int fallback = -1) const;
     float real(const std::string &key, float fallback) const;
     std::string text(const std::string &key) const;

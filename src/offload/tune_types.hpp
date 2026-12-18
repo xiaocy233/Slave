@@ -4,8 +4,8 @@
 namespace qwenedge::native {
 
 inline constexpr int kTuneMaxRows = 8;
-inline constexpr int kTuneMaxTopK = 8;
-inline constexpr int kTuneMaxRouteIds = kTuneMaxRows * kTuneMaxTopK; // 64
+inline constexpr int kTuneMaxTopK = 10;
+inline constexpr int kTuneMaxRouteIds = kTuneMaxRows * kTuneMaxTopK; // 80
 inline constexpr int kTuneRingSlots = 128;
 
 // Host-mapped control block read on-device inside captured CUDA Graphs.
@@ -20,6 +20,8 @@ struct alignas(64) TuneControl {
     int32_t round_slot;        // ring index [0 .. kTuneRingSlots - 1]
     int32_t n_layers;          // number of MoE layers per round slot
     int32_t cpu_workers;       // automatic entry budget when dispatch exceeds worker capacity
+    int32_t max_cpu_cold_rows; // 1 (default) or 2 when cost model confirms CPU beats PCIe demand copy
+    int32_t demand_load_cap;   // 0 = unlimited; >0 caps per-layer PCIe demand loads when CPU absorbs overflow
 };
 
 // Per-layer route and hardware timing record stored in host-mapped pinned memory.

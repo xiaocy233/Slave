@@ -91,6 +91,13 @@ int Session::State::prefill(int prompt, int limit, const RoundModes &modes) {
                               prompt % batch.group_rows != 0 && prompt % batch.group_rows <= o.prefill_rows;
 #else
     constexpr bool short_prefix = false;
+#ifdef QWENEDGE_HAS_CUDA
+    if (dual_guard.ex && devices.gpu && model.architecture.graph == BlockGraph::HyperConnection &&
+        !target->memory.final_hidden && o.prefill_rows == 2048 &&
+        dual_guard.ex->supports_cuda_grouped_prefill()) {
+        group_rows = dual_guard.ex->cuda_grouped_chunks() * o.prefill_rows; // 8,192 or 16,384 tokens/group!
+    }
+#endif
 #endif
     const int suffix = draft ? draft->shape.window - 1 : 0;
     const PrefillSchedule schedule{

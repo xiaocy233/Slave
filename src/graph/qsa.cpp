@@ -227,7 +227,7 @@ Tensor *Plan::qsa_select(int i, Tensor *x, Tensor *index_dep) {
     const int n_sel = raw_n_sel;
 #endif
 
-    int rank_tile = groups > 16384 ? 32 : 64;
+    int rank_tile = groups > 65536 ? 16 : groups > 16384 ? 32 : 64;
 #ifdef QWENEDGE_HAS_METAL
     // Linear verify with 5..16 rows has 20..64 index queries, using the same MM
     // reduction geometry as prefill. Shorter verifies can dispatch MV instead.
@@ -300,6 +300,17 @@ Tensor *Plan::qsa_select(int i, Tensor *x, Tensor *index_dep) {
         return sel;
     };
 
+#ifdef QWENEDGE_HAS_CUDA
+    if (devices.gpu && !mem.host_buffer && s.index_budget >= r &&
+        pooled->type == GGML_TYPE_F16 && q->type == GGML_TYPE_F32 &&
+        d == 128 && heads == 4 && groups > 0) {
+        auto *q2 = ggml_reshape_2d(c, q, d, heads * n);
+        auto *sel = qsa_cuda_select_tiled(c, devices.fast(), pooled, q2, positions, index_dep, heads, r, top);
+        ggml_backend_sched_set_tensor_backend(sched, sel->view_src, devices.fast());
+        ggml_backend_sched_set_tensor_backend(sched, sel, devices.fast());
+        return sel;
+    }
+#endif
     if (groups > 256 && n > rank_tile) {
         auto *q2 = ggml_reshape_2d(c, q, d, heads * n);
 #ifdef QWENEDGE_HAS_METAL
@@ -357,7 +368,7 @@ Tensor *Plan::attention_qsa(int i, Tensor *x) {
     const bool cpu = mem.host_buffer && mem.layers[i].pooled_index_keys->buffer == mem.host_buffer.get();
     bool packed_gate = false;
 #ifdef QWENEDGE_HAS_CUDA
-    if (s.hc > 1 && devices.gpu && pass == Pass::Verify && n <= 4)
+    if (s.hc > 1 && devices.gpu && pass == Pass::Verify && n <= 8)
         packed_gate = gated && weight(i, "attn_output.weight")->type == GGML_TYPE_Q8_0;
 #endif
 
@@ -417,14 +428,39 @@ Tensor *Plan::attention_qsa(int i, Tensor *x) {
         }
     } else
 #endif
+    const int32_t sparse_kv_max = (r > 0 && select) ? (s.index_budget + r) : 0;
+    auto broadcast_cache = [&](Tensor *t, int count) {
+        auto *alias = ggml_view_tensor(c, t);
+        alias->ne[3] = count;
+        alias->nb[3] = 0;
+        return alias;
+    };
+    const bool cuda_batch_verify_ok =
+#ifdef QWENEDGE_HAS_CUDA
+        devices.gpu && !cpu && s.heads % s.kv_heads == 0 && (s.heads / s.kv_heads) >= 2;
+#else
+        false;
+#endif
     if (use_mailbox) {
         auto tile = mem.kv_ssd->mailbox_finish_gather(c, sched, devices, global_layer, window,
                                                       s.index_budget, r, pub_node, k_cur, v_cur);
         auto *keys = perm(tile.k), *values = perm(tile.v);
         auto attend = [&](Tensor *query, Tensor *visible) {
-            return ggml_flash_attn_ext(c, perm(query), keys, values, visible, scale, 0, 0);
+            auto *res = ggml_flash_attn_ext(c, perm(query), keys, values, visible, scale, 0, 0);
+            if (sparse_kv_max > 0 && tile.cap > sparse_kv_max)
+                res->op_params[4] = sparse_kv_max;
+            return res;
         };
-        if (pass == Pass::Verify && n > 1) {
+        if (pass == Pass::Verify && n > 1 && cuda_batch_verify_ok &&
+            tile.cap % 256 == 0 && ggml_is_contiguous(tile.mask)) {
+            auto *qs = ggml_view_4d(c, q, s.head_dim, 1, s.heads, n, q->nb[1], q->nb[1], q->nb[2], 0);
+            auto *visible = ggml_view_4d(c, tile.mask, tile.cap, 1, 1, n,
+                                         tile.mask->nb[1], tile.mask->nb[1], tile.mask->nb[1], 0);
+            a = ggml_flash_attn_ext(c, qs, broadcast_cache(keys, n), broadcast_cache(values, n),
+                                    visible, scale, 0, 0);
+            if (sparse_kv_max > 0 && tile.cap > sparse_kv_max)
+                a->op_params[4] = sparse_kv_max;
+        } else if (pass == Pass::Verify && n > 1) {
             for (int row = 0; row < n; ++row) {
                 auto *q_one = ggml_view_3d(c, q, q->ne[0], q->ne[1], 1, q->nb[1], q->nb[2], size_t(row) * q->nb[2]);
                 auto *m_one = ggml_view_2d(c, tile.mask, tile.cap, 1, tile.mask->nb[1], size_t(row) * tile.mask->nb[1]);
@@ -471,13 +507,26 @@ Tensor *Plan::attention_qsa(int i, Tensor *x) {
             auto *keys = perm(tile.k), *values = perm(tile.v);
             auto attend = [&](Tensor *query, Tensor *visible) {
                 auto *res = ggml_flash_attn_ext(c, perm(query), keys, values, visible, scale, 0, 0);
+                if (sparse_kv_max > 0 && tile.cap > sparse_kv_max)
+                    res->op_params[4] = sparse_kv_max;
                 if (cpu || !devices.gpu)
                     ggml_backend_sched_set_tensor_backend(sched, res, devices.cpu.get());
                 return res;
             };
 
             Tensor *part = nullptr;
-            if (pass == Pass::Verify && devices.gpu && !cpu && rows > 1) {
+            if (pass == Pass::Verify && cuda_batch_verify_ok && rows > 1 &&
+                tile.cap % 256 == 0 && ggml_is_contiguous(tile.mask)) {
+                auto *qs = ggml_view_4d(c, q_tile, s.head_dim, 1, s.heads, rows,
+                                        q_tile->nb[1], q_tile->nb[1], q_tile->nb[2], 0);
+                auto *visible = ggml_view_4d(c, tile.mask, tile.cap, 1, 1, rows,
+                                             tile.mask->nb[1], tile.mask->nb[1], tile.mask->nb[1], 0);
+                part = ggml_flash_attn_ext(c, qs, broadcast_cache(keys, rows), broadcast_cache(values, rows),
+                                           visible, scale, 0, 0);
+                if (sparse_kv_max > 0 && tile.cap > sparse_kv_max)
+                    part->op_params[4] = sparse_kv_max;
+                part = ggml_reshape_3d(c, part, s.head_dim, s.heads, rows);
+            } else if (pass == Pass::Verify && devices.gpu && !cpu && rows > 1) {
                 for (int row = 0; row < rows; ++row) {
                     auto *q_one = ggml_view_3d(c, q_tile, q_tile->ne[0], q_tile->ne[1], 1,
                                                q_tile->nb[1], q_tile->nb[2], size_t(row) * q_tile->nb[2]);
@@ -498,7 +547,8 @@ Tensor *Plan::attention_qsa(int i, Tensor *x) {
     if (packed_gate && ggml_is_contiguous(a) && a->ne[0] % 128 == 0 && full->nb[0] == sizeof(float)) {
         auto *w = weight(i, "attn_output.weight");
         auto *q8 = attention_gate_q8(c, a, full, s.head_dim);
-        const bool small_q8 = n >= 2 && n <= 4 && w->ne[0] <= 4096 && w->ne[1] <= 4096;
+        const bool small_q8 = n >= 2 && n <= 8 &&
+            size_t(n) * size_t(w->ne[0] / 32) * 36 <= 49152 && w->ne[1] <= 16384;
         auto *out = small_q8 ? dense_q8_rows(c, w, q8) : round_q8_product(c, w, q8);
         ggml_backend_sched_set_tensor_backend(sched, q8, devices.fast());
         ggml_backend_sched_set_tensor_backend(sched, out, devices.fast());

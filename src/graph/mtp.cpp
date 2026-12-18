@@ -145,6 +145,15 @@ Tensor *Plan::mtp(Tensor *conditioning) {
             expand(mem.kv_ssd->write_only(c, sched, devices, s.first_layer, k, v, positions, allow_mb));
         } else {
             if (mem.layers[0].qsa_scales) cache_q8(0, k, v);
+#ifdef QWENEDGE_HAS_CUDA
+            else if (mem.layers[0].uses_mapped_kv) {
+                auto *wr = qsa_cuda_write_kv_mapped(c, k, v, positions,
+                    mem.layers[0].k_mapped_dev, mem.layers[0].v_mapped_dev, s.kv_heads * s.head_dim,
+                    mem.layers[0].k_gpu_hot, mem.layers[0].v_gpu_hot);
+                ggml_backend_sched_set_tensor_backend(sched, wr, devices.fast());
+                expand(wr);
+            }
+#endif
             else {
                 cache(mem.layers[0].k, k);
                 cache(mem.layers[0].v, v);
@@ -155,7 +164,11 @@ Tensor *Plan::mtp(Tensor *conditioning) {
         expand(ggml_cpy(c, carry, mem.pending));
         return nullptr;
     }
-    if (!(mem.kv_ssd && mem.layers[0].pooled_index_keys) &&
+    bool mapped_kv0 = false;
+#ifdef QWENEDGE_HAS_CUDA
+    mapped_kv0 = mem.layers[0].uses_mapped_kv;
+#endif
+    if (!mapped_kv0 && !(mem.kv_ssd && mem.layers[0].pooled_index_keys) &&
         !(mem.layers[0].index_keys && window > s.index_budget))
         mask = make_mask(0);
     if (s.hc > 1) {

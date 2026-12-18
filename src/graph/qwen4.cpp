@@ -40,8 +40,11 @@ Tensor *Plan::qwen4_pick(Tensor *x) {
     const bool collect = mem.proposal_tiles && (pass == Pass::Prefill || pass == Pass::Verify);
     const bool compact_peaks = collect && compact_vocab_policy(int(x->ne[1]), int(w->ne[1])) &&
                                target.mtp_tile_width % vocabulary_group_rows == 0 && w->ne[1] % target.mtp_tile_width == 0;
-    if (!mem.sample_target && !subset && (!collect || compact_peaks) && devices.gpu && target.canonical_q6 && x->ne[1] <= 8 &&
-        x->type == GGML_TYPE_F32 && ggml_is_matrix(x) && x->ne[0] == 2048 && dense_q6_weight(w)) {
+    const bool q8_head = w->type == GGML_TYPE_Q8_0 && w->buffer && !ggml_backend_buffer_is_host(w->buffer) &&
+                         ggml_is_matrix(w) && ggml_is_contiguous(w) && w->ne[0] % 32 == 0;
+    if (!mem.sample_target && !subset && (!collect || compact_peaks) && devices.gpu && x->ne[1] <= 8 &&
+        x->type == GGML_TYPE_F32 && ggml_is_matrix(x) &&
+        ((target.canonical_q6 && x->ne[0] == 2048 && dense_q6_weight(w)) || q8_head)) {
         auto *packed = round_quantize(c, x);
         auto *picked = vocabulary_argmax(c, w, packed);
         for (auto *node : {packed, picked->src[0], picked})
@@ -117,15 +120,23 @@ Tensor *Plan::mix(Tensor *&x, int i, std::string name, Tensor **inject, Tensor *
     const bool prefill = rows >= 32 &&
         (pass == Pass::Prefill || pass == Pass::WarmPrefill || pass == Pass::MtpSeed);
     if (!normalized && prefill && devices.gpu && !mem.host_buffer &&
-        s.hidden == 2048 && s.hc == 4 && x->type == GGML_TYPE_F32 && ggml_is_contiguous(x) &&
+        (s.hidden == 2048 || s.hidden == 2560) && s.hc == 4 && x->type == GGML_TYPE_F32 && ggml_is_contiguous(x) &&
         gamma->type == GGML_TYPE_F32 && ggml_is_contiguous(gamma)) {
-        const bool post = inject && x->op == GGML_OP_DSV4_HC_POST && !x->src[3] &&
+        const bool post = chunk_count == 1 && inject && x->op == GGML_OP_DSV4_HC_POST && !x->src[3] &&
             ggml_is_contiguous(x->src[1]) && x->src[0]->nb[0] == sizeof(float) && x->src[2]->nb[0] == sizeof(float);
-        auto *node = hc_prefill_norm(c, x, gamma, s.eps, normalized, post ? &x : nullptr);
+        auto *up_chk = w("up");
+        const bool full_res_vram = !split || split->resident_slots() >= s.experts;
+        const bool use_f16_norm = full_res_vram && pass == Pass::Prefill && rows >= 256 && merged && merged->type == GGML_TYPE_Q8_0 &&
+            merged->buffer && !ggml_backend_buffer_is_host(merged->buffer) && ggml_is_contiguous(merged) &&
+            (merged->ne[1] % 4) == 0 && up_chk->type == GGML_TYPE_Q8_0 &&
+            up_chk->buffer && !ggml_backend_buffer_is_host(up_chk->buffer) && ggml_is_contiguous(up_chk) &&
+            supports_fp16_prefill_gemm();
+        auto *node = hc_prefill_norm(c, x, gamma, s.eps, normalized, post ? &x : nullptr, use_f16_norm);
         ggml_backend_sched_set_tensor_backend(sched, node, devices.fast());
     }
-    if (!normalized && devices.gpu && rows <= 8 && s.hidden == 2048 && merged && merged->type == GGML_TYPE_Q8_0 &&
-        merged->buffer && !ggml_backend_buffer_is_host(merged->buffer) && gamma->type == GGML_TYPE_F32 &&
+    auto *down_q8 = merged ? merged : (i >= 0 ? w("down") : nullptr);
+    if (!normalized && devices.gpu && rows <= 8 && (s.hidden == 2048 || s.hidden == 2560) && down_q8 && down_q8->type == GGML_TYPE_Q8_0 &&
+        down_q8->buffer && !ggml_backend_buffer_is_host(down_q8->buffer) && gamma->type == GGML_TYPE_F32 &&
         x->type == GGML_TYPE_F32 && ggml_is_contiguous(x)) {
         const bool post = inject && x->op == GGML_OP_DSV4_HC_POST &&
                           !x->src[3] && ggml_is_contiguous(x->src[0]) && ggml_is_contiguous(x->src[1]) &&
@@ -147,8 +158,12 @@ Tensor *Plan::mix(Tensor *&x, int i, std::string name, Tensor **inject, Tensor *
         Tensor *both = nullptr;
 #ifdef QWENEDGE_HAS_CUDA
         if (packed) {
-            both = (rows <= 8 && merged->ne[0] == 8192) ? hc_q8_down(c, merged, packed)
+            both = (rows <= 8 && (merged->ne[0] == 8192 || merged->ne[0] == 10240)) ? hc_q8_down(c, merged, packed)
                                                        : round_q8_product(c, merged, packed);
+            ggml_backend_sched_set_tensor_backend(sched, both, devices.fast());
+        } else if (flattened->type == GGML_TYPE_F16) {
+            both = dense_q8_prefill_fp16(c, merged, flattened);
+            if (both->view_src) ggml_backend_sched_set_tensor_backend(sched, both->view_src, devices.fast());
             ggml_backend_sched_set_tensor_backend(sched, both, devices.fast());
         }
 #endif
@@ -185,7 +200,15 @@ Tensor *Plan::mix(Tensor *&x, int i, std::string name, Tensor **inject, Tensor *
             }
         }
     } else {
-        low = ggml_scale(c, mm(w("down"), flattened), 1.f / s.hc);
+        auto *down_w = w("down");
+        Tensor *raw_down = nullptr;
+#ifdef QWENEDGE_HAS_CUDA
+        if (packed && rows <= 8 && (down_w->ne[0] == 8192 || down_w->ne[0] == 10240)) {
+            raw_down = hc_q8_down(c, down_w, packed);
+            ggml_backend_sched_set_tensor_backend(sched, raw_down, devices.fast());
+        }
+#endif
+        low = ggml_scale(c, raw_down ? raw_down : mm(down_w, flattened), 1.f / s.hc);
         if (inject) injection = ggml_scale(c, mm(w("inject"), flattened), 1.f / s.hc);
     }
     if (!lo) {
@@ -221,8 +244,21 @@ Tensor *Plan::mix(Tensor *&x, int i, std::string name, Tensor **inject, Tensor *
     }
 #endif
 #ifdef QWENEDGE_HAS_CUDA
-    if (devices.gpu && rows <= 8 && s.hidden == 2048 && s.hc == 4 && up->ne[0] == 256 &&
-        up->ne[1] == 8192 && up->type == GGML_TYPE_Q8_0 && up->buffer && !ggml_backend_buffer_is_host(up->buffer) &&
+    if ((!split || split->resident_slots() >= s.experts) &&
+        devices.gpu && !mem.host_buffer && pass == Pass::Prefill && rows >= 256 && s.hc == 4 &&
+        (s.hidden % 4) == 0 && up->ne[1] == s.hidden * 4 && (up->ne[0] % 32) == 0 &&
+        up->type == GGML_TYPE_Q8_0 && up->buffer && !ggml_backend_buffer_is_host(up->buffer) &&
+        ggml_is_contiguous(normalized) && ggml_is_contiguous(up) && ggml_is_contiguous(lo) &&
+        lo->type == GGML_TYPE_F32 && supports_fp16_prefill_gemm()) {
+        auto *out = hc_prefill_mix_fp16(c, up, lo, normalized);
+        if (out->view_src) ggml_backend_sched_set_tensor_backend(sched, out->view_src, devices.fast());
+        ggml_backend_sched_set_tensor_backend(sched, out, devices.fast());
+        return out;
+    }
+    if (devices.gpu && rows <= 8 && s.hc == 4 &&
+        ((s.hidden == 2048 && up->ne[0] == 256 && up->ne[1] == 8192) ||
+         (s.hidden == 2560 && up->ne[0] == 320 && up->ne[1] == 10240)) &&
+        up->type == GGML_TYPE_Q8_0 && up->buffer && !ggml_backend_buffer_is_host(up->buffer) &&
         ggml_is_contiguous(normalized) && ggml_is_contiguous(up)) {
         auto *a = packed_low ? packed_low : round_quantize(c, lo);
         Tensor *q8 = nullptr;
@@ -260,6 +296,16 @@ Tensor *Plan::combine(Tensor *residual, Tensor *output, Tensor *inject) {
     }
     inject = ggml_scale(c, ggml_sigmoid(c, inject), 2.f);
 #endif
+#ifdef QWENEDGE_HAS_CUDA
+    if (devices.gpu && !mem.host_buffer && pass == Pass::Prefill && chunk_count > 1 &&
+        residual->ne[1] == 4 && (residual->ne[0] % 4) == 0 && residual->type == GGML_TYPE_F32 &&
+        ggml_is_contiguous(residual) && output->type == GGML_TYPE_F32 && output->nb[0] == sizeof(float) &&
+        (output->nb[1] % 16) == 0 && inject->type == GGML_TYPE_F32 && inject->nb[0] == sizeof(float)) {
+        auto *out = hc_prefill_post_vec4(c, output, residual, inject);
+        ggml_backend_sched_set_tensor_backend(sched, out, devices.fast());
+        return out;
+    }
+#endif
     return ggml_dsv4_hc_post(c, output, residual, inject, nullptr);
 }
 
@@ -267,7 +313,11 @@ void Plan::qwen4() {
     if (!ids) ids = input(GGML_TYPE_I32, n);
     bool need_dense_mask = false;
     for (int i = 0; i < s.layers; ++i) {
-        if (!s.recurrent[i] && (s.swa.empty() || !s.swa[i]) &&
+        bool mapped_kv = false;
+#ifdef QWENEDGE_HAS_CUDA
+        mapped_kv = mem.layers[i].uses_mapped_kv;
+#endif
+        if (!s.recurrent[i] && (s.swa.empty() || !s.swa[i]) && !mapped_kv &&
             !(mem.kv_ssd && mem.layers[i].pooled_index_keys) &&
             !(mem.layers[i].index_keys && window > s.index_budget))
             need_dense_mask = true;
@@ -276,7 +326,11 @@ void Plan::qwen4() {
         mask = make_mask(0);
     if (!s.swa.empty()) swa_mask = make_mask(s.window);
     auto *emb = token_rows(target.get("token_embd.weight"));
-    auto *x = ggml_repeat_4d(c, ggml_reshape_3d(c, emb, s.hidden, 1, n), s.hidden, s.hc, n, 1);
+    bool use_cuda_grouped = false;
+#ifdef QWENEDGE_HAS_CUDA
+    use_cuda_grouped = (pass == Pass::Prefill && devices.gpu && n > 2048 && split && split->supports_cuda_grouped_prefill());
+#endif
+    auto *x = use_cuda_grouped ? emb : ggml_repeat_4d(c, ggml_reshape_3d(c, emb, s.hidden, 1, n), s.hidden, s.hc, n, 1);
     Tensor *ple_pending = nullptr, *ple_emb = nullptr;
 #ifdef QWENEDGE_HAS_CUDA
     ple_pending = publish_ple_lookup();
@@ -304,6 +358,14 @@ void Plan::qwen4() {
         x = grouped_prefill(x, ple_emb);
     else
 #endif
+#ifdef QWENEDGE_HAS_CUDA
+    if (use_cuda_grouped) {
+        if (s.ple_layer >= 0 && s.ple_layer < s.layers) {
+            ple_emb = ple_embedding(nullptr, nullptr);
+        }
+        x = cuda_grouped_prefill(x, ple_emb);
+    } else
+#endif
         for (int i = 0; i < s.layers; ++i)
             x = qwen4_layer(i, x, ple_emb, ple_pending, next_norm, {n});
     if (auto *f = mem.final_hidden)
@@ -323,32 +385,43 @@ void Plan::qwen4() {
 }
 
 Tensor *Plan::qwen4_layer(int i, Tensor *x, Tensor *ple_emb, Tensor *ple_pending, Tensor *&next_norm, FeatureSpan capture) {
-    if (i == s.ple_layer)
-        x = ple(i, x, ple_emb ? ple_emb : ple_embedding(x, ple_pending));
-    Tensor *inj = nullptr;
-    auto *a = mix(x, i, "hc_attn", &inj, next_norm);
-    // Qwen4 DFlash2 was trained on the next layer's normalized HC attention mix.
-    if (capture.rows && i > 0 && mem.layers[i - 1].feature) {
-        auto *f = mem.layers[i - 1].feature;
+    auto record_feature = [&](int slot, Tensor *src_feat) {
+        auto *f = mem.layers[slot].feature;
         if (!captured_features.empty()) {
-            captured_features[i - 1] = a;
+            captured_features[slot] = src_feat;
         } else if (capture.rows > n) {
-            // Keep the group's suffix in the existing tap buffer. Each
-            // physical chunk contributes only its intersection with it.
             const int first = feature_row_start(capture.rows, int(f->ne[1]));
             const int begin = std::max(first, capture.offset);
             const int count = capture.offset + n - begin;
             if (count > 0) {
-                auto *src = ggml_view_2d(c, a, s.hidden, count, a->nb[1], size_t(begin - capture.offset) * a->nb[1]);
+                auto *src = ggml_view_2d(c, src_feat, s.hidden, count, src_feat->nb[1], size_t(begin - capture.offset) * src_feat->nb[1]);
                 auto *dst = ggml_view_2d(c, f, s.hidden, count, f->nb[1], size_t(begin - first) * f->nb[1]);
                 expand(ggml_cpy(c, src, dst));
             }
         } else if (n > f->ne[1]) {
             GGML_ASSERT(pass == Pass::Prefill);
             const int first = feature_row_start(n, int(f->ne[1]));
-            auto *tail = ggml_view_2d(c, a, s.hidden, n - first, a->nb[1], size_t(first) * a->nb[1]);
+            auto *tail = ggml_view_2d(c, src_feat, s.hidden, n - first, src_feat->nb[1], size_t(first) * src_feat->nb[1]);
             expand(ggml_cpy(c, tail, f));
-        } else expand(ggml_cpy(c, a, ggml_view_2d(c, f, s.hidden, n, f->nb[1], 0)));
+        } else {
+            expand(ggml_cpy(c, src_feat, ggml_view_2d(c, f, s.hidden, n, f->nb[1], 0)));
+        }
+    };
+    if (mem.capture_hc_mean && capture.rows && mem.layers[i].feature) {
+        // Raw HC stream mean before PLE and attention mixer (Qwen3.8-Flash-Next-DFlash2).
+        auto *mean = ggml_view_2d(c, x, s.hidden, n, x->nb[2], 0);
+        for (int b = 1; b < s.hc; ++b)
+            mean = ggml_add(c, mean, ggml_view_2d(c, x, s.hidden, n, x->nb[2], size_t(b) * x->nb[1]));
+        mean = ggml_scale(c, mean, 1.0f / float(s.hc));
+        record_feature(i, mean);
+    }
+    if (i == s.ple_layer)
+        x = ple(i, x, ple_emb ? ple_emb : ple_embedding(x, ple_pending));
+    Tensor *inj = nullptr;
+    auto *a = mix(x, i, "hc_attn", &inj, next_norm);
+    // Qwen4 DFlash2 was trained on the next layer's normalized HC attention mix.
+    if (!mem.capture_hc_mean && capture.rows && i > 0 && mem.layers[i - 1].feature) {
+        record_feature(i - 1, a);
     }
     next_norm = nullptr;
     auto *attention_result = s.recurrent[i] ? linear(i, a) : attention(i, a);
@@ -376,5 +449,52 @@ Tensor *Plan::qwen4_layer(int i, Tensor *x, Tensor *ple_emb, Tensor *ple_pending
 #endif
     return combine(x, ffn(i, f), inj);
 }
+
+#ifdef QWENEDGE_HAS_CUDA
+Tensor *Plan::cuda_grouped_prefill(Tensor *x, Tensor *ple_emb) {
+    const int total = n, step = 2048;
+    chunk_count = (total + step - 1) / step;
+    auto *all_pos = positions;
+    auto *first_snapshot = snapshot_index();
+    continuation = input(GGML_TYPE_I32, 3);
+    ggml_backend_sched_set_tensor_backend(sched, continuation, devices.fast());
+    auto *zero = ggml_view_1d(c, continuation, 1, 0);
+    std::vector<Tensor *> states(chunk_count);
+    Tensor *next_norm = nullptr;
+    for (int i = 0; i < s.layers; ++i) {
+        for (chunk_index = 0; chunk_index < chunk_count; ++chunk_index) {
+            const int first = chunk_index * step;
+            n = std::min(step, total - first);
+            positions = ggml_view_1d(c, all_pos, n, first * sizeof(int32_t));
+            snapshot = chunk_index ? zero : first_snapshot;
+            auto *&state = states[chunk_index];
+            if (!i) {
+                auto *emb_chunk_x = ggml_view_2d(c, x, s.hidden, n, x->nb[1], first * x->nb[1]);
+                state = ggml_repeat_4d(c, ggml_reshape_3d(c, emb_chunk_x, s.hidden, 1, n), s.hidden, s.hc, n, 1);
+            }
+            else if (state->type == GGML_TYPE_F16) {
+                state = cuda_cast_vec4(c, state, GGML_TYPE_F32);
+                ggml_backend_sched_set_tensor_backend(sched, state, devices.fast());
+            }
+            auto *emb_chunk = (i == s.ple_layer && ple_emb)
+                ? ggml_view_2d(c, ple_emb, ple_emb->ne[0], n, ple_emb->nb[1], first * ple_emb->nb[1])
+                : nullptr;
+            const FeatureSpan capture = FeatureSpan{chunk_index + 1 == chunk_count ? n : 0};
+            state = qwen4_layer(i, state, emb_chunk, nullptr, next_norm, capture);
+            if (chunk_count >= 2 && i + 1 < s.layers) {
+                state = cuda_cast_vec4(c, state, GGML_TYPE_F16);
+                ggml_backend_sched_set_tensor_backend(sched, state, devices.fast());
+            }
+            expand(state);
+        }
+    }
+    positions = all_pos;
+    snapshot = first_snapshot;
+    chunk_index = 0;
+    chunk_count = 1;
+    n = total;
+    return states.back();
+}
+#endif
 
 } // namespace qwenedge::native

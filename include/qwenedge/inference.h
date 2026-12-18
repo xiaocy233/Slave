@@ -15,15 +15,19 @@ typedef struct qwenedge_options {
     uint8_t chat, cpu_kv;
 } qwenedge_options;
 
+/* Special budget sentinels for qwenedge_runtime_options.kv_gpu_mb and kv_host_mb: */
+#define QWENEDGE_KV_BUDGET_UNLIMITED (-1) /* no explicit cap; fill this tier before spilling */
+#define QWENEDGE_KV_BUDGET_AUTO      (-2) /* automatic optimal/safe budget (default) */
+
 /* Initialize with qwenedge_default_runtime_options() before overriding fields. */
 typedef struct qwenedge_runtime_options {
     uint32_t struct_size;
     int32_t expert_prefetch, cpu_expert_cap, expert_threads;
     int32_t prefill_rows, mtp_vocab_tiles; /* prefill_rows: 0 auto, 1..4096; mtp_vocab_tiles: -1 auto, 0 full vocab (MTP) */
     uint8_t thinking;
-    const char *kv_ssd_dir;       /* optional directory for SSD-backed QSA KV archive */
-    int32_t kv_gpu_mb;            /* GPU KV MiB: -1 auto, 0 host KV or SSD staging only */
-    int32_t kv_host_mb;           /* host KV MiB: -1 auto, 0 no host KV or SSD page cache */
+    const char *kv_ssd_dir;       /* optional directory for SSD-backed QSA KV archive (NULL/empty or invalid disables) */
+    int32_t kv_gpu_mb;            /* GPU KV MiB: QWENEDGE_KV_BUDGET_AUTO (-2, default), -1 unlimited, 0 off, >0 cap */
+    int32_t kv_host_mb;           /* host KV MiB: QWENEDGE_KV_BUDGET_AUTO (-2, default), -1 unlimited, 0 off, >0 cap */
     uint8_t no_online_tune;       /* nonzero disables default online (p, c) search in dynamic cache mode */
     const char *tune_profile;     /* optional path to hardware-aware autotune JSON profile */
     const char *reasoning_effort; /* optional: "off", "low", "medium", "high", "xhigh" */

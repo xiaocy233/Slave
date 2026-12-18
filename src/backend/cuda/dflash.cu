@@ -6,6 +6,7 @@
 #include <climits>
 #include <cmath>
 #include <cstdlib>
+#include <type_traits>
 
 namespace qwenedge::native {
 namespace {
@@ -152,31 +153,80 @@ __global__ void merge_candidates(const float *parts, float *unary, int *choices,
     }
 }
 
-// Precompute the score for every possible preceding candidate. Only the
-// short walk depends on the previous selection, not these matrix products.
+// Coalesced SMEM-cached selector_pairs: 1 block per row loads each pred and
+// succ codebook row ONCE using 16-byte uint4 bursts (16x less PCIe traffic
+// and 8x better coalescing than per-predecessor strided 2-byte reads).
 __global__ void selector_pairs(const float *unary, const int *choices, const float *hidden,
                                const uint16_t *pred, const uint16_t *succ, const int *anchor,
                                int vocab, float cap, float *pairs) {
-    const int block = blockIdx.x, lane = threadIdx.x % 32, warp = threadIdx.x / 32;
-    const int row = block ? 1 + (block - 1) / top : 0;
-    const int previous = block ? choices[(row - 1) * top + (block - 1) % top] : anchor[0];
-    __shared__ float product[rank];
-    product[threadIdx.x] = previous >= 0 && previous < vocab ?
-        bf16(pred[size_t(previous) * rank + threadIdx.x]) * hidden[row * rank + threadIdx.x] : 0.f;
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int num_preds = row == 0 ? 1 : top;
+    const int base_block = row == 0 ? 0 : (1 + (row - 1) * top);
+
+    __shared__ float s_hidden[rank];
+    __shared__ float s_prod[top][rank];
+    __shared__ uint4 s_succ[top][rank / 8];
+    __shared__ int s_pred_tok[top];
+    __shared__ int s_succ_tok[top];
+    __shared__ float s_unary[top];
+
+    s_hidden[tid] = hidden[row * rank + tid];
+    if (tid < top) {
+        s_succ_tok[tid] = choices[row * top + tid];
+        s_unary[tid] = unary[row * top + tid];
+        s_pred_tok[tid] = row == 0 ? (tid == 0 ? anchor[0] : -1) : choices[(row - 1) * top + tid];
+    }
     __syncthreads();
-    for (int j = 0; j < 2; ++j) {
-        const int candidate = warp * 2 + j, token = choices[row * top + candidate];
+
+    for (int p = warp; p < num_preds; p += 8) {
+        const int prev = s_pred_tok[p];
+        if (prev >= 0 && prev < vocab) {
+            const uint4 v = reinterpret_cast<const uint4 *>(pred + size_t(prev) * rank)[lane];
+            const float *h = s_hidden + lane * 8;
+            float *dst = s_prod[p] + lane * 8;
+            dst[0] = bf16(v.x & 0xffffu) * h[0];
+            dst[1] = bf16(v.x >> 16) * h[1];
+            dst[2] = bf16(v.y & 0xffffu) * h[2];
+            dst[3] = bf16(v.y >> 16) * h[3];
+            dst[4] = bf16(v.z & 0xffffu) * h[4];
+            dst[5] = bf16(v.z >> 16) * h[5];
+            dst[6] = bf16(v.w & 0xffffu) * h[6];
+            dst[7] = bf16(v.w >> 16) * h[7];
+        }
+    }
+    for (int c = warp; c < top; c += 8) {
+        const int tok = s_succ_tok[c];
+        if (tok >= 0 && tok < vocab) {
+            s_succ[c][lane] = reinterpret_cast<const uint4 *>(succ + size_t(tok) * rank)[lane];
+        }
+    }
+    __syncthreads();
+
+    const int total_pairs = num_preds * top;
+    for (int pair_idx = warp; pair_idx < total_pairs; pair_idx += 8) {
+        const int p = pair_idx / top;
+        const int c = pair_idx % top;
+        const int prev = s_pred_tok[p];
+        const int tok = s_succ_tok[c];
         float edge = 0.f;
-        if (previous >= 0 && previous < vocab && token >= 0 && token < vocab) {
-#pragma unroll
-            for (int i = 0; i < 8; ++i)
-                edge += product[lane * 8 + i] * bf16(succ[size_t(token) * rank + lane * 8 + i]);
+        if (prev >= 0 && prev < vocab && tok >= 0 && tok < vocab) {
+            const uint4 sv = s_succ[c][lane];
+            const float *pr = s_prod[p] + lane * 8;
+            edge = pr[0] * bf16(sv.x & 0xffffu)
+                 + pr[1] * bf16(sv.x >> 16)
+                 + pr[2] * bf16(sv.y & 0xffffu)
+                 + pr[3] * bf16(sv.y >> 16)
+                 + pr[4] * bf16(sv.z & 0xffffu)
+                 + pr[5] * bf16(sv.z >> 16)
+                 + pr[6] * bf16(sv.w & 0xffffu)
+                 + pr[7] * bf16(sv.w >> 16);
         }
         for (int step = 16; step; step >>= 1) edge += __shfl_xor_sync(0xffffffffu, edge, step);
         if (!lane) {
-            float score = previous >= 0 && previous < vocab && token >= 0 && token < vocab ? unary[row * top + candidate] + edge : -INFINITY;
+            float score = prev >= 0 && prev < vocab && tok >= 0 && tok < vocab ? s_unary[c] + edge : -INFINITY;
             if (cap > 0 && isfinite(score)) score = cap * tanhf(score / cap);
-            pairs[block * top + candidate] = score;
+            pairs[(base_block + p) * top + c] = score;
         }
     }
 }
@@ -255,8 +305,7 @@ void launch(ggml_tensor *out, cudaStream_t stream, void *context) {
         const int vocab = out->op_params[7];
         merge_candidates<<<rows, 32, 0, stream>>>(static_cast<const float *>(a->data), unary, choices,
                                                  vocab, int(a->ne[0] / (2 * top)));
-        const int pred_count = 1 + (rows - 1) * top;
-        selector_pairs<<<pred_count, 256, 0, stream>>>(unary, choices,
+        selector_pairs<<<rows, 256, 0, stream>>>(unary, choices,
             static_cast<const float *>(b->data), pred, succ, anchor, vocab, cap, pairs);
         if (!out->op_params[14]) selector_walk<<<1, 32, 0, stream>>>(result, pairs, choices, anchor, rows, vocab);
         break;
@@ -266,6 +315,234 @@ void launch(ggml_tensor *out, cudaStream_t stream, void *context) {
     const cudaError_t error = cudaGetLastError();
     if (error != cudaSuccess) GGML_ABORT("DFlash CUDA: %s", cudaGetErrorString(error));
 }
+
+constexpr int kDflashRingSplits = 16;
+constexpr int kDflashRingTile = 16;
+
+// Direct circular-ring Split-K FlashAttention for DFlash2 (head_dim == 128).
+// Grid: (kDflashRingSplits, kv_heads, n_rows) fills SMs at ~94% utilization on 5090
+// while L2 serves shared ring_k/ring_v across rows; uses hardware __expf().
+__global__ void dflash_ring_attn_split(
+    const float *__restrict__ q,
+    const float *__restrict__ cur_k,
+    const float *__restrict__ cur_v,
+    const __half *__restrict__ ring_k,
+    const __half *__restrict__ ring_v,
+    const int *__restrict__ pos_ptr,
+    float *__restrict__ part_acc,
+    float *__restrict__ part_m,
+    float *__restrict__ part_l,
+    int heads, int kv_heads, int n_rows, int v_stride,
+    int ring, int sliding, bool causal) {
+
+    const int split = blockIdx.x;
+    const int kv_h = blockIdx.y;
+    const int row = blockIdx.z;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int gqa = heads / kv_heads;
+    const int q_h = kv_h * gqa + warp;
+
+    const int pos0 = pos_ptr[0];
+    const int old = max(0, min(pos0, sliding - 1));
+    const int start = pos0 - old;
+    const int first = max(0, old + row + 1 - sliding);
+    const int last = old + (causal ? row : (n_rows - 1));
+    const int total_keys = last - first + 1;
+
+    const int chunk = (total_keys + kDflashRingSplits - 1) / kDflashRingSplits;
+    const int col_begin = first + split * chunk;
+    const int col_end = min(last + 1, col_begin + chunk);
+
+    const int slot = ((row * heads + q_h) * kDflashRingSplits + split);
+
+    if (col_begin >= col_end) {
+        if (warp < gqa && lane == 0) {
+            part_m[slot] = -INFINITY;
+            part_l[slot] = 0.f;
+        }
+        return;
+    }
+
+    constexpr float kScale = 0.08838834764831844f; // 1 / sqrt(128)
+    float4 q_vec = make_float4(0.f, 0.f, 0.f, 0.f);
+    if (warp < gqa) {
+        q_vec = reinterpret_cast<const float4 *>(q + (size_t(row) * heads + q_h) * 128)[lane];
+        q_vec.x *= kScale;
+        q_vec.y *= kScale;
+        q_vec.z *= kScale;
+        q_vec.w *= kScale;
+    }
+
+    float4 acc = make_float4(0.f, 0.f, 0.f, 0.f);
+    float m = -INFINITY;
+    float l = 0.f;
+
+    __shared__ __half s_k[kDflashRingTile][128];
+    __shared__ __half s_v[kDflashRingTile][128];
+
+    const int kv_dim = kv_heads * 128;
+    const int kv_off = kv_h * 128;
+
+    for (int base = col_begin; base < col_end; base += kDflashRingTile) {
+        const int tile = min(kDflashRingTile, col_end - base);
+        for (int idx = tid; idx < tile * 16; idx += blockDim.x) {
+            const int r_t = idx >> 4;
+            const int c16 = idx & 15;
+            const int col = base + r_t;
+            if (col < old) {
+                const int ring_row = (start + col) % ring;
+                const size_t roff = size_t(ring_row) * kv_dim + kv_off;
+                reinterpret_cast<uint4 *>(s_k[r_t])[c16] =
+                    reinterpret_cast<const uint4 *>(ring_k + roff)[c16];
+                reinterpret_cast<uint4 *>(s_v[r_t])[c16] =
+                    reinterpret_cast<const uint4 *>(ring_v + roff)[c16];
+            } else {
+                const int cur = col - old;
+                const float *kp = cur_k + (size_t(cur) * kv_heads + kv_h) * 128 + c16 * 8;
+                const float *vp = cur_v + size_t(cur) * v_stride + kv_off + c16 * 8;
+                const float4 kf0 = reinterpret_cast<const float4 *>(kp)[0];
+                const float4 kf1 = reinterpret_cast<const float4 *>(kp)[1];
+                const float4 vf0 = reinterpret_cast<const float4 *>(vp)[0];
+                const float4 vf1 = reinterpret_cast<const float4 *>(vp)[1];
+                __half2 kh[4] = {
+                    __floats2half2_rn(kf0.x, kf0.y), __floats2half2_rn(kf0.z, kf0.w),
+                    __floats2half2_rn(kf1.x, kf1.y), __floats2half2_rn(kf1.z, kf1.w)
+                };
+                __half2 vh[4] = {
+                    __floats2half2_rn(vf0.x, vf0.y), __floats2half2_rn(vf0.z, vf0.w),
+                    __floats2half2_rn(vf1.x, vf1.y), __floats2half2_rn(vf1.z, vf1.w)
+                };
+                reinterpret_cast<uint4 *>(s_k[r_t])[c16] = *reinterpret_cast<const uint4 *>(kh);
+                reinterpret_cast<uint4 *>(s_v[r_t])[c16] = *reinterpret_cast<const uint4 *>(vh);
+            }
+        }
+        __syncthreads();
+
+        if (warp < gqa) {
+#pragma unroll
+            for (int j = 0; j < kDflashRingTile; ++j) {
+                if (j >= tile) break;
+                const uint2 kv2 = reinterpret_cast<const uint2 *>(s_k[j])[lane];
+                const float2 k0 = __half22float2(*reinterpret_cast<const __half2 *>(&kv2.x));
+                const float2 k1 = __half22float2(*reinterpret_cast<const __half2 *>(&kv2.y));
+                float dot = q_vec.x * k0.x + q_vec.y * k0.y + q_vec.z * k1.x + q_vec.w * k1.y;
+                dot += __shfl_xor_sync(0xffffffffu, dot, 16);
+                dot += __shfl_xor_sync(0xffffffffu, dot, 8);
+                dot += __shfl_xor_sync(0xffffffffu, dot, 4);
+                dot += __shfl_xor_sync(0xffffffffu, dot, 2);
+                dot += __shfl_xor_sync(0xffffffffu, dot, 1);
+
+                const float m_new = fmaxf(m, dot);
+                const float alpha = __expf(m - m_new);
+                const float p = __expf(dot - m_new);
+                l = l * alpha + p;
+                m = m_new;
+
+                const uint2 vv2 = reinterpret_cast<const uint2 *>(s_v[j])[lane];
+                const float2 v0 = __half22float2(*reinterpret_cast<const __half2 *>(&vv2.x));
+                const float2 v1 = __half22float2(*reinterpret_cast<const __half2 *>(&vv2.y));
+                acc.x = acc.x * alpha + p * v0.x;
+                acc.y = acc.y * alpha + p * v0.y;
+                acc.z = acc.z * alpha + p * v1.x;
+                acc.w = acc.w * alpha + p * v1.y;
+            }
+        }
+        __syncthreads();
+    }
+
+    if (warp < gqa) {
+        reinterpret_cast<float4 *>(part_acc + size_t(slot) * 128)[lane] = acc;
+        if (lane == 0) {
+            part_m[slot] = m;
+            part_l[slot] = l;
+        }
+    }
+}
+
+__global__ void dflash_ring_attn_reduce(
+    const float *__restrict__ part_acc,
+    const float *__restrict__ part_m,
+    const float *__restrict__ part_l,
+    float *__restrict__ out,
+    int heads) {
+
+    const int q_h = blockIdx.x;
+    const int row = blockIdx.y;
+    const int lane = threadIdx.x;
+    const int base = (row * heads + q_h) * kDflashRingSplits;
+
+    float m_max = -INFINITY;
+#pragma unroll
+    for (int s = 0; s < kDflashRingSplits; ++s) {
+        const float ms = part_m[base + s];
+        if (ms > m_max) m_max = ms;
+    }
+
+    float4 acc = make_float4(0.f, 0.f, 0.f, 0.f);
+    float l_sum = 0.f;
+#pragma unroll
+    for (int s = 0; s < kDflashRingSplits; ++s) {
+        const float ls = part_l[base + s];
+        if (ls > 0.f) {
+            const float w = __expf(part_m[base + s] - m_max);
+            l_sum += ls * w;
+            const float4 a = reinterpret_cast<const float4 *>(part_acc + size_t(base + s) * 128)[lane];
+            acc.x += a.x * w;
+            acc.y += a.y * w;
+            acc.z += a.z * w;
+            acc.w += a.w * w;
+        }
+    }
+    const float inv = l_sum > 0.f ? (1.f / l_sum) : 0.f;
+    acc.x *= inv;
+    acc.y *= inv;
+    acc.z *= inv;
+    acc.w *= inv;
+    reinterpret_cast<float4 *>(out + (size_t(row) * heads + q_h) * 128)[lane] = acc;
+}
+
+void launch_ring_attn(ggml_tensor *work, cudaStream_t stream, void *) {
+    const auto *q = work->src[0];
+    const auto *k = work->src[1];
+    const auto *v = work->src[2];
+    const auto *ring_k = work->src[3];
+    const auto *ring_v = work->src[4];
+    const auto *pos = work->src[5];
+
+    const int heads = int(q->ne[1]);
+    const int n_rows = int(q->ne[2]);
+    const int kv_heads = int(k->ne[1]);
+    const int gqa = heads / kv_heads;
+    const int v_stride = int(v->nb[1] / sizeof(float));
+    const int ring = int(ring_k->ne[1]);
+    const int sliding = work->op_params[7];
+    const bool causal = work->op_params[8] != 0;
+
+    auto *base = static_cast<float *>(work->data);
+    const size_t out_elems = size_t(n_rows) * heads * 128;
+    const size_t acc_elems = out_elems * kDflashRingSplits;
+    const size_t ml_elems = size_t(n_rows) * heads * kDflashRingSplits;
+    float *part_acc = base + out_elems;
+    float *part_m = part_acc + acc_elems;
+    float *part_l = part_m + ml_elems;
+
+    dflash_ring_attn_split<<<dim3(kDflashRingSplits, kv_heads, n_rows), gqa * 32, 0, stream>>>(
+        static_cast<const float *>(q->data),
+        static_cast<const float *>(k->data),
+        static_cast<const float *>(v->data),
+        static_cast<const __half *>(ring_k->data),
+        static_cast<const __half *>(ring_v->data),
+        static_cast<const int *>(pos->data),
+        part_acc, part_m, part_l,
+        heads, kv_heads, n_rows, v_stride, ring, sliding, causal);
+    dflash_ring_attn_reduce<<<dim3(heads, n_rows), 32, 0, stream>>>(
+        part_acc, part_m, part_l, base, heads);
+    const cudaError_t error = cudaGetLastError();
+    if (error != cudaSuccess) GGML_ABORT("DFlash ring attn CUDA: %s", cudaGetErrorString(error));
+}
+
 }
 
 MappedDflashCodebooks::~MappedDflashCodebooks() { if (host) cudaFreeHost(host); }
@@ -286,4 +563,44 @@ std::shared_ptr<MappedDflashCodebooks> map_dflash_codebooks(const ggml_tensor *p
     return mapped;
 }
 void dflash_cuda_attach(ggml_tensor *out, MappedDflashCodebooks *mapped) { qwenedge_cuda_attach(out, launch, mapped); }
+
+ggml_tensor *cuda_dflash_attention(ggml_context *c, ggml_tensor *q, ggml_tensor *k, ggml_tensor *v,
+                                   ggml_tensor *ring_k, ggml_tensor *ring_v, ggml_tensor *positions,
+                                   int sliding, bool causal) {
+    if (!q || !k || !v || !ring_k || !ring_v || !positions) return nullptr;
+    if (q->type != GGML_TYPE_F32 || k->type != GGML_TYPE_F32 || v->type != GGML_TYPE_F32 ||
+        !ggml_is_contiguous(q) || !ggml_is_contiguous(k) ||
+        v->nb[0] != sizeof(float) || (v->nb[1] % 16) != 0 || (v->view_offs % 16) != 0)
+        return nullptr;
+    if (q->ne[0] != 128 || k->ne[0] != 128 || q->ne[2] != k->ne[2] || q->ne[3] != 1 || k->ne[3] != 1)
+        return nullptr;
+    const int heads = int(q->ne[1]), kv_heads = int(k->ne[1]), n_rows = int(q->ne[2]);
+    if (kv_heads <= 0 || heads <= 0 || (heads % kv_heads) != 0 || (heads / kv_heads) > 16 ||
+        n_rows <= 0 || n_rows > 8)
+        return nullptr;
+    if (!ggml_is_matrix(v) || v->ne[0] != kv_heads * 128 || v->ne[1] != n_rows)
+        return nullptr;
+    if (ring_k->type != GGML_TYPE_F16 || ring_v->type != GGML_TYPE_F16 ||
+        !ggml_is_matrix(ring_k) || !ggml_are_same_shape(ring_k, ring_v) ||
+        !ggml_is_contiguous(ring_k) || !ggml_is_contiguous(ring_v) ||
+        ring_k->ne[0] != kv_heads * 128 || ring_k->ne[1] <= 0)
+        return nullptr;
+    if (positions->type != GGML_TYPE_I32 || ggml_nelements(positions) < n_rows)
+        return nullptr;
+
+    const int64_t total_elems = int64_t(n_rows) * heads * (128 + kDflashRingSplits * 130);
+    auto *work = ggml_new_tensor_1d(c, GGML_TYPE_F32, total_elems);
+    work->op = GGML_OP_CUSTOM;
+    work->src[0] = q;
+    work->src[1] = k;
+    work->src[2] = v;
+    work->src[3] = ring_k;
+    work->src[4] = ring_v;
+    work->src[5] = positions;
+    work->op_params[7] = sliding;
+    work->op_params[8] = causal ? 1 : 0;
+    ggml_set_name(work, "cuda.dflash.ring_attn");
+    qwenedge_cuda_attach(work, launch_ring_attn, nullptr);
+    return ggml_view_3d(c, work, 128, heads, n_rows, 128 * sizeof(float), heads * 128 * sizeof(float), 0);
+}
 } // namespace qwenedge::native

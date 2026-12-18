@@ -1,6 +1,7 @@
 #pragma once
 #include "model/model.hpp"
 #include "model/kv_format.hpp"
+#include "qwenedge/inference.h"
 #include "offload/experts.hpp"
 #include "offload/kv_ssd.hpp"
 #include "execution_limits.hpp"
@@ -22,6 +23,14 @@ struct LayerState {
 #if defined(QWENEDGE_HAS_METAL) || defined(QWENEDGE_HAS_CUDA)
     Tensor *updates = nullptr;
 #endif
+#ifdef QWENEDGE_HAS_CUDA
+    bool uses_mapped_kv = false;
+    void *k_mapped_host = nullptr, *k_mapped_dev = nullptr;
+    void *v_mapped_host = nullptr, *v_mapped_dev = nullptr;
+    size_t mapped_kv_bytes = 0;
+    Tensor *k_gpu_hot = nullptr, *v_gpu_hot = nullptr;
+    int gpu_hot_cells = 0;
+#endif
 };
 
 // K/V payload budgets are shared by the target and proposal runners.
@@ -31,7 +40,9 @@ struct KvBudget {
     size_t gpu_bytes = 0, host_bytes = 0;
     int gpu_layers = 0, host_layers = 0;
     static int remaining(int limit, size_t used) {
-        return limit < 0 ? -1 : int(((size_t(limit) << 20) - used) >> 20);
+        if (limit < 0) return limit; // preserve QWENEDGE_KV_BUDGET_AUTO (-2) and UNLIMITED (-1)
+        const size_t cap = size_t(limit) << 20;
+        return cap > used ? int((cap - used) >> 20) : 0;
     }
     std::vector<uint8_t> plan(const Weights &, int context, bool gpu, bool force_host,
                               const qwenedge_callbacks &, bool draft, bool tree, bool ssd, QsaKvFormat);
@@ -50,9 +61,13 @@ struct RunnerConfig {
     std::span<const uint8_t> host_layers{};
     std::shared_ptr<QsaSsdStore> kv_ssd{};
     QsaKvFormat kv_format = QsaKvFormat::F16;
+    int kv_gpu_mb = QWENEDGE_KV_BUDGET_AUTO;
+    int kv_host_mb = QWENEDGE_KV_BUDGET_AUTO;
+    int kv_gpu_hot_mb = -1;
     std::span<const int> taps{};
     bool capture_final = false;
     bool capture_decode = false;
+    bool capture_hc_mean = false;
     bool tree_verification = false;
     const Memory *source = nullptr;
     Experts *experts = nullptr;
@@ -87,6 +102,7 @@ struct Memory {
 #endif
     // Only the target runner exports logits. Draft heads still return proposals.
     bool sample_target = false;
+    bool capture_hc_mean = false;
     std::vector<float> logits;
     Tensor *final_hidden = nullptr, *pending = nullptr, *chain = nullptr;
     Tensor *proposal_tiles = nullptr;
@@ -104,6 +120,9 @@ struct Memory {
     int update_rows = 0, read_half = 0;
 #endif
     Memory(Devices &, const Weights &, const Shape &, const qwenedge_callbacks &, const RunnerConfig &);
+    ~Memory();
+    Memory(const Memory &) = delete;
+    Memory &operator=(const Memory &) = delete;
     void copy_to(Memory &, int live_positions) const;
     void reset();
 };

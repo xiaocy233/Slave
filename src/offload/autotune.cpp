@@ -2,6 +2,7 @@
 #include "graph/execution_limits.hpp"
 #include "ggml.h"
 #ifdef QWENEDGE_HAS_CUDA
+#include "backend/cpu/cpu_pool.hpp"
 #include <cuda_runtime.h>
 #endif
 #include <algorithm>
@@ -128,7 +129,8 @@ const ShapeCostModel *DeviceCostProfile::find_shape(const std::string &key) cons
 namespace {
 
 uint64_t estimate_single_memory_vram(const Weights &w, const Shape &s, int cap, int width,
-                                     int prefill_rows, bool cpu_kv, bool use_kv_ssd) {
+                                     int prefill_rows, bool cpu_kv, bool use_kv_ssd,
+                                     bool exclude_qsa_kv_data = false) {
     const int slots = width + 1;
     uint64_t bytes = 0;
     for (int i = 0; i < s.layers; ++i) {
@@ -143,8 +145,10 @@ uint64_t estimate_single_memory_vram(const Weights &w, const Shape &s, int cap, 
         } else if (!cpu_kv) {
             const int global_layer = i + s.first_layer;
             const int ratio = !s.ratios.empty() ? s.ratios[global_layer] : 0;
-            if (use_kv_ssd && ratio > 0) {
-                const int ring_cap = ((std::max(prefill_rows, std::max(slots, 16)) + 32 + 63) / 64) * 64;
+            if (ratio > 0 && (use_kv_ssd || exclude_qsa_kv_data)) {
+                const int ring_cap = use_kv_ssd
+                                         ? ((std::max(prefill_rows, std::max(slots, 16)) + 32 + 63) / 64) * 64
+                                         : std::max(2112, ((std::max(prefill_rows, std::max(slots, 16)) + 32 + 63) / 64) * 64);
                 const uint64_t max_groups = (uint64_t(cap) + uint64_t(ratio) - 1) / uint64_t(ratio);
                 bytes += uint64_t(s.index_dim) * (uint64_t(ring_cap) + max_groups) * 2ull;
             } else {
@@ -168,7 +172,86 @@ uint64_t estimate_single_memory_vram(const Weights &w, const Shape &s, int cap, 
     return bytes;
 }
 
+struct NonKvVramBreakdown {
+    uint64_t state_bytes = 0;
+    uint64_t workspace_bytes = 0;
+    uint64_t headroom_bytes = 0;
+};
+
+NonKvVramBreakdown estimate_non_kv_vram_breakdown(const Weights &target, const Weights *drafter,
+                                                  uint64_t total_vram_bytes, int context, int prefill_rows,
+                                                  int draft_tokens, bool cpu_kv, bool use_kv_ssd, bool mixed,
+                                                  bool exclude_qsa_kv_data) {
+    NonKvVramBreakdown out{};
+    const bool compact_q4 = total_vram_bytes > 0 && total_vram_bytes <= (uint64_t(10) << 30) &&
+                            target.architecture.graph == BlockGraph::HyperConnection;
+    const int eff_prefill = compact_q4 ? std::min(prefill_rows, 128) : prefill_rows;
+    Shape target_shape(target);
+    out.state_bytes = estimate_single_memory_vram(
+        target, target_shape, context, draft_tokens, eff_prefill, cpu_kv, use_kv_ssd, exclude_qsa_kv_data);
+    if (drafter) {
+        Shape draft_shape(*drafter);
+        out.state_bytes += estimate_single_memory_vram(
+            *drafter, draft_shape, context, 0, eff_prefill, cpu_kv, false, false);
+    } else if (target.dimensions.mtp_blocks > 0 && draft_tokens > 0) {
+        Shape mtp_shape(target, true);
+        out.state_bytes += estimate_single_memory_vram(
+            target, mtp_shape, context, 0, eff_prefill, cpu_kv, use_kv_ssd, exclude_qsa_kv_data);
+    }
+
+    if (mixed && target.dimensions.used > 0 && target.architecture.routed) {
+        const auto &names = *target.architecture.routed;
+        const auto *g0 = target.get(target.layer_name(0, names.gate));
+        const uint64_t width = uint64_t(g0->ne[0]), inner = uint64_t(g0->ne[1]);
+        const uint64_t work_rows = uint64_t(std::min(std::max(eff_prefill, draft_tokens + 1), context));
+        const uint64_t fb_rows = std::min<uint64_t>(work_rows, 255);
+        const uint64_t top_k = uint64_t(target.dimensions.used);
+        out.workspace_bytes =
+            fb_rows * width * 4ull +
+            work_rows * (width / 32ull) * 36ull +
+            (20ull << 20) +
+            fb_rows * top_k * inner * 4ull +
+            work_rows * top_k * (inner / 32ull) * 36ull +
+            std::min<uint64_t>(fb_rows, 128) * top_k * width * 4ull;
+    }
+
+    const uint64_t approx_win = uint64_t(std::min(34816, std::max(context, 2048)));
+    const uint64_t mask_arena = uint64_t(std::min(prefill_rows, 512)) * approx_win * 2ull;
+    const uint64_t base_headroom = (total_vram_bytes <= (10ull << 30)) ? (960ull << 20)
+                                 : (total_vram_bytes <= (18ull << 30)) ? (1152ull << 20)
+                                                                       : (1536ull << 20);
+    out.headroom_bytes = base_headroom + mask_arena;
+    return out;
+}
+
 } // namespace
+
+uint64_t estimate_cuda_non_kv_vram(
+    const Weights &target,
+    const Weights *drafter,
+    Devices &devices,
+    int context,
+    int prefill_rows,
+    int draft_width,
+    bool cpu_kv,
+    bool use_kv_ssd,
+    bool mixed) {
+    if (!devices.gpu) return 0;
+    size_t free_b = 0, total_b = 0;
+    ggml_backend_dev_memory(ggml_backend_get_device(devices.fast()), &free_b, &total_b);
+#ifdef QWENEDGE_HAS_CUDA
+    size_t cuda_free = 0, cuda_total = 0;
+    if (cudaMemGetInfo(&cuda_free, &cuda_total) == cudaSuccess && cuda_total > 0) {
+        free_b = cuda_free;
+        total_b = cuda_total;
+    }
+#endif
+    (void)free_b;
+    const int draft_tokens = draft_width > 0 ? draft_width : 0;
+    const auto b = estimate_non_kv_vram_breakdown(
+        target, drafter, uint64_t(total_b), context, prefill_rows, draft_tokens, cpu_kv, use_kv_ssd, mixed, true);
+    return b.state_bytes + b.workspace_bytes + b.headroom_bytes;
+}
 
 HardwareOffloadPlan plan_hardware_offload(
     const Weights &target,
@@ -184,7 +267,8 @@ HardwareOffloadPlan plan_hardware_offload(
     int requested_mtp_tiles,
     bool cpu_kv,
     bool use_kv_ssd,
-    int kv_gpu_mb) {
+    int kv_gpu_mb,
+    std::optional<uint64_t> planned_gpu_kv_bytes) {
     HardwareOffloadPlan plan{};
     plan.logical_cpu_cores = std::max(1u, std::thread::hardware_concurrency());
     plan.host_ram_available_bytes = uint64_t(expert_pack_budget()) * 4ull / 3ull;
@@ -201,9 +285,23 @@ HardwareOffloadPlan plan_hardware_offload(
         plan.expert_threads = requested_expert_threads;
         plan.threads = 1;
     } else {
-        // Use physical-core sweet spot (~half of SMT logical threads, capped to avoid DDR5 saturation).
-        const int phys_est = std::max(2, plan.logical_cpu_cores / 2);
-        plan.expert_threads = std::clamp(phys_est >= 8 ? phys_est / 2 + 2 : phys_est - 1, 2, 16);
+        // Cap auto expert threads to GPU-local NUMA physical cores on Linux to avoid cross-socket NUMA traffic.
+        int phys_cap = std::max(2, plan.logical_cpu_cores / 2);
+#if defined(QWENEDGE_HAS_CUDA) && defined(__linux__)
+        {
+            int gpu_node = -1;
+            char pci_id[32]{};
+            if (cudaDeviceGetPCIBusId(pci_id, sizeof(pci_id), 0) == cudaSuccess) {
+                for (char &ch : pci_id) if (ch >= 'A' && ch <= 'Z') ch = char(ch - 'A' + 'a');
+                std::ifstream nf(std::string("/sys/bus/pci/devices/") + pci_id + "/numa_node");
+                int parsed = -1;
+                if (nf >> parsed && parsed >= 0 && parsed < 64) gpu_node = parsed;
+            }
+            const auto local_phys = discover_numa_physical_cores(gpu_node);
+            if (local_phys.size() >= 2) phys_cap = int(local_phys.size());
+        }
+#endif
+        plan.expert_threads = std::clamp(phys_cap >= 8 ? phys_cap : phys_cap - 1, 2, phys_cap);
         plan.threads = 1;
     }
 
@@ -249,51 +347,24 @@ HardwareOffloadPlan plan_hardware_offload(
     plan.free_vram_after_backbone = free_b;
     plan.backbone_vram_bytes = total_b > free_b ? total_b - free_b : 0;
 
-    // Exact Target + Draft state VRAM budget at full requested context.
-    const bool compact_q4 = total_b > 0 && total_b <= (size_t(10) << 30) &&
-                            target.architecture.graph == BlockGraph::HyperConnection;
-    const int eff_prefill = compact_q4 ? std::min(prefill_rows, 128) : prefill_rows;
-    Shape target_shape(target);
-    plan.state_vram_bytes = estimate_single_memory_vram(
-        target, target_shape, context, plan.draft_tokens, eff_prefill, cpu_kv, use_kv_ssd);
-    if (drafter) {
-        Shape draft_shape(*drafter);
-        plan.state_vram_bytes += estimate_single_memory_vram(
-            *drafter, draft_shape, context, 0, eff_prefill, cpu_kv, false);
-    } else if (target.dimensions.mtp_blocks > 0 && plan.draft_tokens > 0) {
-        Shape mtp_shape(target, true);
-        plan.state_vram_bytes += estimate_single_memory_vram(
-            target, mtp_shape, context, 0, eff_prefill, cpu_kv, use_kv_ssd);
-    }
-    if (use_kv_ssd && !cpu_kv) {
+    // Exact Target + Draft state, split workspace, and headroom VRAM budget.
+    const bool use_planned_kv = planned_gpu_kv_bytes.has_value();
+    const auto breakdown = estimate_non_kv_vram_breakdown(
+        target, drafter, uint64_t(total_b), context, prefill_rows, plan.draft_tokens, cpu_kv, use_kv_ssd,
+        true, use_planned_kv);
+    plan.state_vram_bytes = breakdown.state_bytes;
+    if (use_planned_kv) {
+        plan.state_vram_bytes += *planned_gpu_kv_bytes;
+    } else if (use_kv_ssd && !cpu_kv) {
         const uint64_t ssd_gpu_cache = kv_gpu_mb > 0 ? (uint64_t(kv_gpu_mb) << 20)
                                      : kv_gpu_mb < 0 ? (192ull << 20) : 0ull;
         plan.state_vram_bytes += ssd_gpu_cache;
     }
-
-    // Split workspace VRAM budget.
-    const auto &names = *target.architecture.routed;
-    const auto *g0 = target.get(target.layer_name(0, names.gate));
-    const uint64_t width = uint64_t(g0->ne[0]), inner = uint64_t(g0->ne[1]);
-    const uint64_t work_rows = uint64_t(std::min(std::max(eff_prefill, plan.draft_tokens + 1), context));
-    const uint64_t fb_rows = std::min<uint64_t>(work_rows, 255);
-    plan.workspace_vram_bytes =
-        fb_rows * width * 4ull +                              // device_sum
-        work_rows * (width / 32ull) * 36ull +                 // gpu_x (block_q8_1)
-        (20ull << 20) +                                       // iq_scratch + metadata
-        fb_rows * uint64_t(plan.top_k) * inner * 4ull +       // mid
-        work_rows * uint64_t(plan.top_k) * (inner / 32ull) * 36ull + // gpu_mid
-        std::min<uint64_t>(fb_rows, 128) * uint64_t(plan.top_k) * width * 4ull; // partial
-
-    // GGML CUDA VMM compute graph arena + WDDM zero-spill physical headroom.
-    const uint64_t approx_win = uint64_t(std::min(34816, std::max(context, 2048)));
-    const uint64_t mask_arena = uint64_t(std::min(prefill_rows, 512)) * approx_win * 2ull;
-    const uint64_t base_headroom = (total_b <= (10ull << 30)) ? (960ull << 20)
-                                 : (total_b <= (18ull << 30)) ? (1152ull << 20)
-                                                              : (1536ull << 20);
-    plan.headroom_vram_bytes = base_headroom + mask_arena;
+    plan.workspace_vram_bytes = breakdown.workspace_bytes;
+    plan.headroom_vram_bytes = breakdown.headroom_bytes;
 
     // Sum per-expert bytes across pinned layers and dynamic layers.
+    const auto &names = *target.architecture.routed;
     std::vector<uint64_t> per_expert_layer_bytes(plan.total_moe_layers, 0);
     uint64_t all_experts_bytes = 0;
     for (int i = 0; i < plan.total_moe_layers; ++i) {
@@ -566,6 +637,7 @@ void AutotuneController::init(Mode mode,
         }
         experts_->set_tuning_policy(policy_.prefetch, policy_.cpu_cap,
                                     /*fixed_policy=*/true, /*tunable_graph=*/true);
+        update_cold_policy();
     }
 }
 
@@ -774,6 +846,7 @@ void AutotuneController::learn_from_records(const TuneLayerRecord *records, int 
         }
     }
     ++sampled_rounds_;
+    update_cold_policy();
 }
 
 void AutotuneController::advance_anchor_one_round(const TracedRound &oldest) {
@@ -1056,7 +1129,7 @@ std::vector<PolicyEvaluation> AutotuneController::rank_policies(int max_rounds, 
             if (c >= 0 && c <= c_max_ && std::find(c_grid.begin(), c_grid.end(), c) == c_grid.end())
                 c_grid.push_back(c);
         };
-        for (int c : {0, 2, 4, 8, 12, 16, policy_.cpu_cap - 2, policy_.cpu_cap, policy_.cpu_cap + 2, c_max_})
+        for (int c : {0, 2, 4, 8, 12, 16, 24, 32, policy_.cpu_cap - 2, policy_.cpu_cap, policy_.cpu_cap + 2, c_max_})
             add_c(c);
     } else {
         for (int p = 0; p <= p_max_; ++p) p_grid.push_back(p);
@@ -1102,7 +1175,39 @@ bool AutotuneController::try_adapt(int decode_round, size_t recent_window, doubl
     events_.push_back({decode_round, policy_, best.policy, gain_pct, reason});
     policy_ = best.policy;
     experts_->set_tuning_policy(policy_.prefetch, policy_.cpu_cap, true, true);
+    update_cold_policy();
     return true;
+}
+
+void AutotuneController::update_cold_policy() {
+    if (!experts_) return;
+    if (policy_.cpu_cap < 16) {
+        experts_->set_cold_policy(1, 0);
+        return;
+    }
+    int max_experts = 0;
+    for (const auto &st : shape_prototypes_) max_experts = std::max(max_experts, st.total);
+    bool cpu_beats_pcie = false;
+    bool has_measured = false;
+    for (const auto &[_, sh] : costs_.shapes) {
+        if (sh.cpu_slope_us.count > 0 && sh.demand_copy_us.count > 0) {
+            has_measured = true;
+            const double cpu_per_exp = sh.get_cpu_us(2, expert_threads_) * 0.5;
+            if (cpu_per_exp < sh.get_demand_us()) {
+                cpu_beats_pcie = true;
+                break;
+            }
+        }
+    }
+    if (!has_measured) {
+        // Prior before first timing sample: only enable aggressive cold-2/demand-cap on high-core hosts.
+        cpu_beats_pcie = (expert_threads_ >= 32);
+    }
+    if (cpu_beats_pcie) {
+        experts_->set_cold_policy(2, max_experts >= 512 ? 4 : 0);
+    } else {
+        experts_->set_cold_policy(1, 0);
+    }
 }
 
 std::vector<PolicyPair> AutotuneController::pick_trial_finalists(

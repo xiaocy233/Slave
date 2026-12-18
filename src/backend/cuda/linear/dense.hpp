@@ -16,6 +16,10 @@ Tensor *vocabulary_partial_peaks(ggml_context *, Tensor *partial, int groups_per
 Tensor *dense_af4_rows(ggml_context *, Tensor *weight, Tensor *q8);
 Tensor *dense_q8_rows(ggml_context *, Tensor *weight, Tensor *q8);
 Tensor *dense_bf16_rows(ggml_context *, Tensor *weight, Tensor *x);
+Tensor *dense_q6_prefill_fp16(ggml_context *, Tensor *weight, Tensor *x);
+Tensor *dense_q8_prefill_fp16(ggml_context *, Tensor *weight, Tensor *x);
+Tensor *hc_prefill_mix_fp16(ggml_context *, Tensor *up_weight, Tensor *lo, Tensor *normalized);
+bool supports_fp16_prefill_gemm();
 Tensor *hc_q8_down(ggml_context *, Tensor *weight, Tensor *q8);
 Tensor *hc_q8_mix(ggml_context *, Tensor *weight, Tensor *q8, Tensor *normalized,
                   Tensor **packed, Tensor *&routed);

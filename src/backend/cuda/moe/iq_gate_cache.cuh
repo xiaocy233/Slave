@@ -211,10 +211,62 @@ __global__ void cached_gate_q8(const void *gate, const void *up, const block_q8_
             table[k] = std::is_same_v<Block, block_iq3_s> ? iq3s_grid[k] : iq3xxs_grid[k];
         __syncthreads();
     }
+    constexpr int width = 2048, inner = 512, groups = width / 32;
+    constexpr int tile_bytes = rows * width / 256 * sizeof(Block);
+    constexpr int vectors = tile_bytes / sizeof(uint4);
+    constexpr int num_tiles = 32 / rows;
+    const int lane = tid & 31, row = tid >> 5;
+
+    __shared__ uint4 tile[2][2 * vectors];
     __shared__ float mid[MaxTokens * 32];
-    for (int i = 0; i < 32 / rows; ++i) {
-        gate_tile<Block, rows, true, SharedTable, Mask>(gate, up, inputs, ids, jobs, mid, fill, job,
-                                                  group * (32 / rows) + i, slot, voters, table);
+
+    auto issue_tile = [&](int buf, int tile_id) {
+        const size_t start = (size_t(slot) * (inner / rows) + tile_id) * vectors;
+        for (int k = tid; k < 2 * vectors; k += blockDim.x) {
+            auto *base = static_cast<const uint4 *>(k < vectors ? gate : up);
+#if __CUDA_ARCH__ >= 800
+            if (fill.async_stage) {
+                const unsigned dst = static_cast<unsigned>(__cvta_generic_to_shared(tile[buf] + k));
+                asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(dst),
+                             "l"(base + start + (k < vectors ? k : k - vectors)) : "memory");
+            } else
+#endif
+                tile[buf][k] = base[start + (k < vectors ? k : k - vectors)];
+        }
+#if __CUDA_ARCH__ >= 800
+        if (fill.async_stage) asm volatile("cp.async.commit_group;" ::: "memory");
+#endif
+    };
+
+    const int base_tile = group * num_tiles;
+    issue_tile(0, base_tile);
+    for (int i = 0; i < num_tiles; ++i) {
+        const int cur = i & 1;
+        if (i + 1 < num_tiles) {
+            issue_tile(cur ^ 1, base_tile + i + 1);
+#if __CUDA_ARCH__ >= 800
+            if (fill.async_stage) asm volatile("cp.async.wait_group 1;" ::: "memory");
+#endif
+        } else {
+#if __CUDA_ARCH__ >= 800
+            if (fill.async_stage) asm volatile("cp.async.wait_group 0;" ::: "memory");
+#endif
+        }
+        __syncthreads();
+
+        auto *wg = reinterpret_cast<const Block *>(tile[cur]) + row * (width / 256);
+        auto *wu = reinterpret_cast<const Block *>(tile[cur] + vectors) + row * (width / 256);
+        const Iq2Group g0 = unpack_cached<Block, SharedTable>(wg, lane, table);
+        const Iq2Group g1 = unpack_cached<Block, SharedTable>(wg, lane + 32, table);
+        const Iq2Group u0 = unpack_cached<Block, SharedTable>(wu, lane, table);
+        const Iq2Group u1 = unpack_cached<Block, SharedTable>(wu, lane + 32, table);
+        for (Mask mask = voters; mask; mask &= mask - 1) {
+            const int j = first_voter(mask);
+            const auto *x = inputs + size_t(j / top) * groups + lane;
+            const float g = warp_reduce_sum<32>(cached_projection<Block>(g0, x[0]) + cached_projection<Block>(g1, x[32]));
+            const float u = warp_reduce_sum<32>(cached_projection<Block>(u0, x[0]) + cached_projection<Block>(u1, x[32]));
+            if (!lane) mid[(j / top) * 32 + i * rows + row] = (g / (1.f + __expf(-g))) * u;
+        }
         __syncthreads();
     }
     if (tid < 32) {
@@ -222,9 +274,10 @@ __global__ void cached_gate_q8(const void *gate, const void *up, const block_q8_
             const int j = first_voter(mask);
             const float v = mid[(j / top) * 32 + tid];
             const float a = warp_reduce_max<32>(fabsf(v)), sum = warp_reduce_sum<32>(v);
-            const float d = a / 127.f;
+            const float d = a * (1.f / 127.f);
+            const float inv_d = a == 0.f ? 0.f : (127.f / a);
             auto &b = out[j * blocks + group];
-            b.qs[tid] = a == 0 ? 0 : int8_t(roundf(v / d));
+            b.qs[tid] = int8_t(__float2int_rn(v * inv_d));
             if (!tid) b.ds = make_half2(d, sum);
         }
     }

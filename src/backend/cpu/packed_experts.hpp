@@ -19,9 +19,13 @@ struct RawExpertOps {
     using Gate = void (*)(const void *, const void *, const void *, float *, int, int);
     using Down = void (*)(const void *, const void *, float *, int, int);
     using GatePair = void (*)(const void *, const void *, const void *const *, float *const *, int, int);
+    using GateMulti = void (*)(const void *, const void *, int, const void *const *, float *const *, int, int);
+    using DownMulti = void (*)(const void *, int, const void *const *, float *const *, int, int);
     Gate gate = nullptr;
     Down down = nullptr;
     GatePair pair = nullptr;
+    GateMulti gate_multi = nullptr;
+    DownMulti down_multi = nullptr;
 };
 RawExpertOps raw_expert_ops(ggml_type gate, ggml_type up, ggml_type down, int width, int inner);
 ggml_from_float_t expert_quantizer(ggml_type);

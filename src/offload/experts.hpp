@@ -58,6 +58,8 @@ class Experts {
     // True only when the same resident and staged slots stay valid until
     // all four chunks in a layer have finished reading the expert weights.
     virtual bool stable_group_slots(int) const { return false; }
+    virtual bool supports_cuda_grouped_prefill() const { return false; }
+    virtual int cuda_grouped_chunks() const { return 4; }
     // Only a non-seeding group may omit unused final-layer routes.
     virtual bool can_skip_prefix_routes(int) const { return false; }
     virtual void end_prefill() {}
@@ -81,6 +83,10 @@ class Experts {
     virtual void get_tuning_policy(int &prefetch, int &cpu_cap) const {
         prefetch = 0;
         cpu_cap = 0;
+    }
+    virtual void set_cold_policy(int max_cold_rows, int demand_cap) {
+        (void)max_cold_rows;
+        (void)demand_cap;
     }
     virtual void prepare_tuning_round(int round_slot, bool record_routes, bool sample_timings,
                                       int probe_cpu_cap = -1) {

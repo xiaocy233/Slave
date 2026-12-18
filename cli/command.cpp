@@ -105,6 +105,10 @@ int integer(std::string_view value, int min, int max) {
         throw std::invalid_argument("Integer outside supported range: " + std::string(value));
     return n;
 }
+int kv_budget_value(std::string_view value, int max_mb) {
+    if (value == "auto") return QWENEDGE_KV_BUDGET_AUTO;
+    return integer(value, QWENEDGE_KV_BUDGET_UNLIMITED, max_mb);
+}
 size_t memory_bytes(std::string_view value) {
     double gib = 0;
     const auto [end, err] = std::from_chars(value.data(), value.data() + value.size(), gib);
@@ -216,9 +220,9 @@ int gguf_command(int argc, char **argv) {
                    "  --expert-prefetch N    maximum predicted expert loads per layer (default: 8)\n"
                    "  --cpu-expert-cap N     maximum CPU misses per decode layer when slots suffice (default: 8)\n"
                    "  --expert-threads N     CPU expert workers (auto for CUDA offload, else --threads)\n"
-                   "  --kv-ssd-dir DIR       archive QSA KV or Metal target-only hybrid KV to SSD\n"
-                   "  --kv-gpu-mb N          GPU KV budget in MiB (-1: auto, 0: host / SSD staging)\n"
-                   "  --kv-host-mb N|auto    host KV budget in MiB (-1|auto: auto, 0: off)\n"
+                   "  --kv-ssd-dir DIR       archive QSA KV or Metal target-only hybrid KV to SSD (invalid path disables)\n"
+                   "  --kv-gpu-mb N|auto     GPU KV budget in MiB (auto: optimal [default], -1: unlimited, 0: off, >0: cap)\n"
+                   "  --kv-host-mb N|auto    host KV budget in MiB (auto: safe max / Metal plan [default], -1: unlimited, 0: off, >0: cap)\n"
                    "  --tune-profile FILE    load hardware-aware autotune JSON profile (硬件感知调优配置)\n"
                    "  --no-online-tune       disable default online (p, c) adaptation in dynamic cache mode\n"
                    "  --cpu-kv               keep attention KV and its attention computation on CPU\n"
@@ -369,9 +373,9 @@ int gguf_command(int argc, char **argv) {
         else if (key == "--kv-ssd-dir")
             o.kv_ssd_dir = v;
         else if (key == "--kv-gpu-mb")
-            o.kv_gpu_mb = integer(v, -1, 65536);
+            o.kv_gpu_mb = kv_budget_value(v, 65536);
         else if (key == "--kv-host-mb")
-            o.kv_host_mb = std::string_view(v) == "auto" ? -1 : integer(v, -1, 262144);
+            o.kv_host_mb = kv_budget_value(v, 262144);
         else if (key == "--tune-profile")
             o.tune_profile = v;
         else
@@ -480,8 +484,8 @@ int autotune_command(int argc, char **argv, int first_arg) {
                    "  --cpu-kv               在 CPU 存放 KV 并执行注意力计算\n"
                    "  --expert-prefetch N    每层专家预取上限 (默认: 8)\n"
                    "  --cpu-expert-cap N     每层 CPU 专家分流上限 (默认: 8)\n"
-                   "  --kv-gpu-mb N          GPU KV 预算 MiB (-1 自动，0 主存或 SSD 暂存)\n"
-                   "  --kv-host-mb N         主存 KV 预算 MiB (-1 自动，0 禁用)\n"
+                   "  --kv-gpu-mb N|auto     GPU KV 预算 MiB (auto 自动最优 [默认]，-1 不限，0 禁用，>0 上限)\n"
+                   "  --kv-host-mb N|auto    主存 KV 预算 MiB (auto 安全自动 [默认]，-1 不限，0 禁用，>0 上限)\n"
                    "  --pin-expert-layers N  固定常驻显存的首层数 (默认自动: 1)\n"
                    "  --gpu-experts N        其余层 GPU 专家缓存槽位数 (默认自动按剩余显存测算)\n"
                    "  --threads N            主干 CPU 线程数 (GPU 主干 1，CPU 8)\n"
@@ -489,7 +493,7 @@ int autotune_command(int argc, char **argv, int first_arg) {
                    "  --draft-tokens N       每轮投机草稿步数上限 (默认: 3)\n"
                    "  --mtp-vocab-tiles N    MTP 草稿词表分块裁剪数 (Qwen4 默认自动: 256)\n"
                    "  --kv-q8 0|1           QSA KV: 0 FP16 (default), 1 Q8 (CUDA/Metal)\n"
-                   "  --kv-ssd-dir DIR       配合 QSA KV SSD 分层卸载测算显存\n";
+                   "  --kv-ssd-dir DIR       配合 QSA KV SSD 分层卸载测算显存（无效路径则不开启）\n";
             return 0;
         }
         if (key == "--debug") {
@@ -568,9 +572,9 @@ int autotune_command(int argc, char **argv, int first_arg) {
         else if (key == "--kv-ssd-dir")
             opts.base.kv_ssd_dir = v;
         else if (key == "--kv-gpu-mb")
-            opts.base.kv_gpu_mb = integer(v, -1, 65536);
+            opts.base.kv_gpu_mb = kv_budget_value(v, 65536);
         else if (key == "--kv-host-mb")
-            opts.base.kv_host_mb = integer(v, -1, 262144);
+            opts.base.kv_host_mb = kv_budget_value(v, 262144);
         else
             throw std::invalid_argument("Unknown autotune option: " + std::string(key));
     }

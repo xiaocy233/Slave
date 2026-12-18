@@ -80,7 +80,8 @@ Tensor *Plan::ffn(int i, Tensor *x, Tensor **shared, Tensor **shared_gate) {
     if (!expert)
 #endif
 #ifdef QWENEDGE_HAS_CUDA
-    if (((pass == Pass::Verify && (model.resident_backbone || split)) || q4_mtp) &&
+    if (((pass == Pass::Verify && (model.resident_backbone || split)) ||
+         pass == Pass::Prefill || pass == Pass::WarmPrefill || q4_mtp) &&
         devices.gpu && supports_fused_route(logits, s.used)) {
         auto *route = route256x8(c, logits, expert, weights);
         ggml_backend_sched_set_tensor_backend(sched, route, devices.fast());
@@ -112,7 +113,8 @@ Tensor *Plan::ffn(int i, Tensor *x, Tensor **shared, Tensor **shared_gate) {
             (q4_shared || (!split && model.gpu_moe && supports_round_q8_product(dw)))) {
             auto *q = round_swiglu_q8(c, joined);
             ggml_backend_sched_set_tensor_backend(sched, q, devices.fast());
-            const bool small_q8 = s.hc > 1 && dw->type == GGML_TYPE_Q8_0 && n >= 2 && n <= 4 && dw->ne[1] <= 4096;
+            const bool small_q8 = s.hc > 1 && dw->type == GGML_TYPE_Q8_0 && n >= 2 && n <= 8 &&
+                size_t(n) * size_t(dw->ne[0] / 32) * 36 <= 49152 && dw->ne[1] <= 16384;
             down = small_q8 ? dense_q8_rows(c, dw, q) :
                    target.canonical_q6 && n == 8 && dense_q6_weight(dw)
                        ? dense_standard(c, dw, q, active_rows) : round_q8_product(c, dw, q);

@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <deque>
 #include <map>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -131,6 +132,17 @@ struct SavedTuneProfile {
     std::vector<PolicyEvaluation> device_trials;
 };
 
+uint64_t estimate_cuda_non_kv_vram(
+    const Weights &target,
+    const Weights *drafter,
+    Devices &devices,
+    int context,
+    int prefill_rows,
+    int draft_width,
+    bool cpu_kv,
+    bool use_kv_ssd,
+    bool mixed);
+
 HardwareOffloadPlan plan_hardware_offload(
     const Weights &target,
     const Weights *drafter,
@@ -145,7 +157,8 @@ HardwareOffloadPlan plan_hardware_offload(
     int requested_mtp_tiles,
     bool cpu_kv,
     bool use_kv_ssd,
-    int kv_gpu_mb);
+    int kv_gpu_mb,
+    std::optional<uint64_t> planned_gpu_kv_bytes = std::nullopt);
 
 void save_tune_profile_json(const std::string &path, const SavedTuneProfile &profile);
 bool load_tune_profile_json(const std::string &path, SavedTuneProfile &out, std::string *error = nullptr);
@@ -227,6 +240,7 @@ class AutotuneController {
     void advance_anchor_one_round(const TracedRound &oldest);
     PolicyEvaluation evaluate_single_policy(PolicyPair cand, size_t start_idx) const;
     bool try_adapt(int decode_round, size_t recent_window, double min_gain_ratio, const char *reason);
+    void update_cold_policy();
 
     Mode mode_ = Mode::Disabled;
     Experts *experts_ = nullptr;

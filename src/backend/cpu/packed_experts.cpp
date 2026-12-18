@@ -323,14 +323,27 @@ template <bool Iq2> class Packed final : public PackedExperts {
 RawExpertOps raw_expert_ops(ggml_type gate, ggml_type up, ggml_type down, int width, int inner) {
     RawExpertOps ops;
 #ifdef QWENEDGE_WIDE
-    if (width == 2048 && inner == 512 && has_expert_vnni()) {
-        if (gate == GGML_TYPE_IQ2_S && up == GGML_TYPE_IQ2_S) {
-            ops.gate = raw_gate_up_rows;
-            ops.pair = raw_gate_two_rows;
+    if (has_expert_vnni()) {
+        if (width == 2048 && inner == 512) {
+            if (gate == GGML_TYPE_IQ2_S && up == GGML_TYPE_IQ2_S) {
+                ops.gate = raw_gate_up_rows;
+                ops.pair = raw_gate_two_rows;
+            }
+            if (gate == GGML_TYPE_IQ4_XS && up == GGML_TYPE_IQ4_XS)
+                ops.gate = raw_iq4_gate_one;
+            if (gate == GGML_TYPE_Q4_K && up == GGML_TYPE_Q4_K)
+                ops.gate_multi = raw_qk_gate_up_multi<2048, false>;
+            if (gate == GGML_TYPE_Q5_K && up == GGML_TYPE_Q5_K)
+                ops.gate_multi = raw_qk_gate_up_multi<2048, true>;
+            if (down == GGML_TYPE_IQ4_XS) ops.down = raw_down_rows;
+        } else if (width == 2560 && inner == 640) {
+            if (gate == GGML_TYPE_Q4_K && up == GGML_TYPE_Q4_K)
+                ops.gate_multi = raw_qk_gate_up_multi<2560, false>;
+            if (gate == GGML_TYPE_Q5_K && up == GGML_TYPE_Q5_K)
+                ops.gate_multi = raw_qk_gate_up_multi<2560, true>;
+            if (down == GGML_TYPE_Q5_1) ops.down_multi = raw_q5_1_down_multi<640>;
+            if (down == GGML_TYPE_Q8_0) ops.down_multi = raw_q8_0_down_multi<640>;
         }
-        if (gate == GGML_TYPE_IQ4_XS && up == GGML_TYPE_IQ4_XS)
-            ops.gate = raw_iq4_gate_one;
-        if (down == GGML_TYPE_IQ4_XS) ops.down = raw_down_rows;
     }
 #endif
     return ops;
