@@ -80,7 +80,16 @@ ExpertWorkspace Session::State::measure_expert_graphs(Experts *ex,
     // Runner caches one plan per pass and physical row count within a KV window.
     const int verify_rows = std::min(width + 1, o.context);
     size_t cached_seed = 0;
+    const bool spec_io_bkt =
+#ifdef QWENEDGE_HAS_METAL
+        devices.gpu && ex && !tree_dflash && draft && !mtp &&
+        drafter && drafter->architecture.dflash2() && !cb.keep && o.draft_min_p <= 0.0f;
+#else
+        false;
+#endif
     for (int n = 1; n <= verify_rows; ++n) {
+        if (spec_io_bkt && verify_rows == 8 && n != 1 && n != 2 && n != 4 && n != 8)
+            continue;
         if (tree_dflash) {
             // Short tails use smaller trees. Only the final anchor can
             // reach normal verification without a proposal.
@@ -110,9 +119,10 @@ ExpertWorkspace Session::State::measure_expert_graphs(Experts *ex,
 #endif
     } else if (draft && !mtp && !modes.joined_round) {
         for (int n = 2; n <= verify_rows; ++n) {
-            const Pass proposal_pass = tree_dflash                     ? Pass::ProposeTree
-                                       : !cb.keep && o.draft_min_p > 0 ? Pass::ProposeScored
-                                                                       : Pass::Propose;
+            if (spec_io_bkt && verify_rows == 8 && n != 8) continue;
+            const Pass proposal_pass = tree_dflash                                      ? Pass::ProposeTree
+                                       : !cb.keep && (o.draft_min_p > 0 || spec_io_bkt) ? Pass::ProposeScored
+                                                                                        : Pass::Propose;
             size_t proposal = draft_bytes(proposal_pass, n);
             if (use_static_draft_subset())
                 proposal =

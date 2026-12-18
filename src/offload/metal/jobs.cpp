@@ -222,10 +222,13 @@ void MetalExperts::handle_job(const sm_dispatched_job &dj) {
         if (dstats.count > 0)
             apply_deferred_stats(l, dstats);
 
+        // On 3:1 GDN:QSA hybrid models, skip speculative MoE prefetch directly before QSA layers
+        // so background expert reads do not contend with synchronous QSA KV SSD reads on single-NVMe Macs.
+        const bool next_qsa = (layers.size() % 4 == 0) && (((l.index + 1) % 4) == 3);
         Layer *deferred_pref = nullptr;
         if (!pref_in_flight && l.demand_transfers.empty()) {
             bool launched = false;
-            if (dj.pred_mode && prefetcher->is_idle()) {
+            if (dj.pred_mode && !next_qsa && prefetcher->is_idle()) {
                 if (Layer *nx = plan_next_prefetch(l, pred_ids, live, 1)) {
                     prefetcher->submit(*nx);
                     launched = true;
@@ -244,7 +247,7 @@ void MetalExperts::handle_job(const sm_dispatched_job &dj) {
                 l.finish_prefetch_gpu_map();
             }
             sm_storage_signal_done(storage.get(), dj.seq);
-            if (dj.pred_mode && l.demand_transfers.empty() && prefetcher->is_idle()) {
+            if (dj.pred_mode && !next_qsa && prefetcher->is_idle()) {
                 if (!l.is_prefetch_busy() && !l.prefetch_transfers.empty())
                     l.finish_prefetch_gpu_map();
                 deferred_pref = plan_next_prefetch(l, pred_ids, live, 1);

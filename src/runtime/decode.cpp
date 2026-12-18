@@ -2,6 +2,7 @@
 #include "draft_prefix.hpp"
 #include "performance_policy.hpp"
 #include "graph/dflash_policy.hpp"
+#include "spec_io_controller.hpp"
 #include <algorithm>
 
 namespace qwenedge {
@@ -42,6 +43,15 @@ bool Session::State::use_static_draft_subset() const {
     if (devices.gpu) return false;
 #endif
     return drafter && drafter->architecture.dflash2() && vocab.size() == native::DFlashVocabulary::vocabulary;
+}
+
+bool Session::State::use_metal_spec_io() const {
+#ifdef QWENEDGE_HAS_METAL
+    return devices.gpu && split && !tree_dflash && draft && !mtp &&
+           drafter && drafter->architecture.dflash2() && !cb.keep && o.draft_min_p <= 0.0f;
+#else
+    return false;
+#endif
 }
 
 #ifdef QWENEDGE_HAS_METAL
@@ -138,7 +148,7 @@ Session::State::LinearRound Session::State::propose_linear(const RoundModes &mod
 #endif
         block.resize(proposal_width + 1, mask);
         const bool subset = use_static_draft_subset() && native::DFlashVocabulary::use_subset(history);
-        const Pass proposal_pass = subset ? Pass::ProposeSubset : confidence ? Pass::ProposeScored : Pass::Propose;
+        const Pass proposal_pass = confidence ? Pass::ProposeScored : subset ? Pass::ProposeSubset : Pass::Propose;
         auto proposal = draft->run(proposal_pass, position, 0, block, confidence);
         if (proposal.size() != size_t(proposal_width) ||
             std::any_of(proposal.begin(), proposal.end(), [&](int id) { return id < 0 || id >= vocab.size(); }))
@@ -156,11 +166,15 @@ void Session::State::decode(Output &output, int output_end, const RoundModes &mo
                             bool active) {
     const bool dflash_suffix = !tree_dflash && draft && !mtp && drafter && drafter->architecture.dflash2() && !cb.keep;
     std::vector<float> confidence;
-    const bool score = draft && !mtp && !tree_dflash && !cb.keep && o.draft_min_p > 0;
+    const bool spec_io_on = use_metal_spec_io();
+    const bool score = draft && !mtp && !tree_dflash && !cb.keep && (o.draft_min_p > 0 || spec_io_on);
     const bool fixed =
-        split && score && model.architecture.accepts_feature_draft() && !(drafter && drafter->architecture.dflash2());
+        split && (o.draft_min_p > 0) && model.architecture.accepts_feature_draft() && !(drafter && drafter->architecture.dflash2());
     const float min_confidence = o.draft_min_p;
     SuffixPolicy suffix_policy;
+    native::SpecIoController spec_ctrl;
+    native::PromptSuffixIndex prompt_sidx;
+    if (spec_io_on) prompt_sidx.build(history);
     if (split) split->decode_io(drafter && drafter->architecture.dflash2());
     while (active && int(history.size()) < output_end) {
 
@@ -173,9 +187,13 @@ void Session::State::decode(Output &output, int output_end, const RoundModes &mo
         // The final output position never needs a draft or another expert row.
         const int remaining = output_end - int(history.size()) - 1;
         const int ceiling = std::min(width, o.context - position - 1);
-        auto continuation = (dflash_suffix && suffix_policy.use(result.rounds)) && remaining > 0
-                                ? consensus_suffix(history, ceiling)
-                                : std::vector<int>{};
+        if (spec_io_on) prompt_sidx.extend(history);
+        std::vector<int> continuation;
+        if (spec_io_on && remaining > 0) {
+            continuation = prompt_sidx.lookup_skip(history, ceiling);
+        } else if (dflash_suffix && suffix_policy.use(result.rounds) && remaining > 0) {
+            continuation = consensus_suffix(history, ceiling);
+        }
         const bool reuse = !continuation.empty() && int(continuation.size()) == ceiling;
         const int depth = reuse ? ceiling : width;
         const int k = std::min(depth, remaining);
@@ -201,7 +219,11 @@ void Session::State::decode(Output &output, int output_end, const RoundModes &mo
             size_t kept = cb.keep(cb.user, position, block.data() + 1, block.size() - 1);
             if (kept >= block.size()) throw std::runtime_error("Draft policy returned an invalid prefix");
             block.resize(kept + 1);
-        } else if (!confidence.empty()) {
+        } else if (spec_io_on && !reuse && !confidence.empty()) {
+            const int max_k = int(block.size()) - 1;
+            const size_t kept = spec_ctrl.choose_prefix(std::span<const float>(confidence).first(max_k), max_k);
+            block.resize(1 + kept);
+        } else if (!confidence.empty() && min_confidence > 0.0f) {
             if (confidence.size() < block.size() - 1) throw std::runtime_error("Incomplete draft confidence vector");
             size_t end = 1 + draft_prefix(std::span<const float>(confidence).first(block.size() - 1), min_confidence);
             block.resize(end);
@@ -248,6 +270,7 @@ void Session::State::decode(Output &output, int output_end, const RoundModes &mo
         const double round_us = std::chrono::duration<double, std::micro>(verify_end - round_start).count();
         autotune.finish_round(result.rounds - 1, physical, keep, round_us);
         if (dflash_suffix) suffix_policy.observe(reuse, keep, round_us, result.rounds - 1);
+        if (spec_io_on) spec_ctrl.observe_round(physical, keep, round_us / 1000.0, confidence, reuse);
         position += keep;
         if (seeded_mtp) target->commit_mtp(*draft, keep);
         deferred_rows = draft && !injected && !seeded_mtp ? keep : 0;

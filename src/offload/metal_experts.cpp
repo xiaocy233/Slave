@@ -66,7 +66,7 @@ MetalExperts::MetalExperts(const Weights &m, ggml_backend_t gpu, int slots, int 
       top(m.dimensions.used), total(m.dimensions.experts), cap(slots),
       pin_layers(!movable && slots != 0 ? 0 : -1), prefetch_budget(prefetch), cpu_cap(cpu_max),
       cpu_threads(std::max(1, threads)), saved_gpu(gpu),
-      pool(std::max(12, threads), threads >= 4 ? 65536 : 0) {
+      pool(std::max(12, threads), threads >= 4 ? 65536 : 16384) {
     const int n_layers = m.dimensions.target_blocks();
     manual_slots = slots >= 0;
     host_miss_grid = build_miss_grid;

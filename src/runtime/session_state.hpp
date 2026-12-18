@@ -105,6 +105,7 @@ struct Session::State {
     void report_memory(const char *phase);
     int sample_row(int row, int pick);
     bool use_static_draft_subset() const;
+    bool use_metal_spec_io() const;
     RoundModes round_modes(const native::Experts *) const;
     int serial_prefill_rows(bool split_active, bool q4_graph, bool query_free) const;
     native::ExpertWorkspace measure_expert_graphs(native::Experts *, std::map<std::pair<native::Pass, int>, size_t> &);

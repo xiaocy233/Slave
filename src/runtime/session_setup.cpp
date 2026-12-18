@@ -207,11 +207,14 @@ Weights *Session::State::load_draft(std::vector<int> &taps) {
     if (o.width < 0 && devices.gpu && (mixed || resident_round(model))) {
         width = df2 ? (devices.backend() == Backend::Metal ? 7 : 4) : devices.backend() == Backend::Metal ? 2 : 5;
 #ifdef QWENEDGE_HAS_METAL
-        // With streamed experts, seven proposals multiply SSD
-        // misses before their acceptance is known. Four target
-        // rows reuse the deduplicated hit/miss overlap path.
-        // Keep an explicit --draft-tokens choice authoritative.
-        if (df2 && mixed && expert_budget.limit && estimate_metal_full_residency_bytes(o, model) > expert_budget.limit)
+        // With streamed experts in tree mode, seven fixed rows multiply SSD
+        // misses; linear mode uses the adaptive I/O-aware bucketed cutoff (k in {0,1,3,7})
+        // so width=7 stays beneficial when --kv-ssd-dir selects linear DFlash2.
+        const bool will_use_tree =
+            o.dflash_strategy == DFlashStrategy::Tree ||
+            (o.dflash_strategy == DFlashStrategy::Default && o.kv_ssd_dir.empty());
+        if (df2 && mixed && (will_use_tree || o.draft_min_p > 0.0f || cb.keep) &&
+            expert_budget.limit && estimate_metal_full_residency_bytes(o, model) > expert_budget.limit)
             width = 3;
 #endif
     }
@@ -344,7 +347,8 @@ MetalAutoPlan Session::State::resolve_metal_auto_plan(const Weights *draft_weigh
             in.top_k = std::max(1, model.dimensions.used);
             in.hidden = s.hidden;
             in.hc = std::max(1, s.hc);
-            in.verify_rows = std::max(1, width + 1);
+            const bool adaptive_linear_spec = is_df2 && !tree_dflash && !cb.keep && o.draft_min_p <= 0.0f;
+            in.verify_rows = adaptive_linear_spec ? std::min(std::max(1, width + 1), 4) : std::max(1, width + 1);
             in.draft_window = draft_window;
             in.draft_dflash2 = is_df2;
             in.supports_wide_4096 = supports_wide;

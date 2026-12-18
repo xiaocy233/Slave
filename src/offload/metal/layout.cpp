@@ -41,7 +41,6 @@ MetalSlotLayout slot_layout(const std::vector<ExpertMatrices> &weights, int cap,
 
     std::array<size_t, 2> banks{};
     size_t ordinal = 0;
-    int pool_slots = 0;
     for (int i = 0; i < n_layers; ++i) {
         const int slots = init_slots[i];
         if (staging && slots < total) {
@@ -54,19 +53,7 @@ MetalSlotLayout slot_layout(const std::vector<ExpertMatrices> &weights, int cap,
         }
         if (!slots) continue;
         if (use_pools && slots < total) {
-            // Shader slot indices and the shared pool scheduling group bound each matrix.
-            constexpr int max_pool_slots = 1024, group_layers = 4;
-            const bool compatible = !layout.pools.empty() && layout.pools.back().back() == i - 1 &&
-                layout.pools.back().front() / group_layers == i / group_layers &&
-                pool_slots + slots <= max_pool_slots &&
-                std::equal(weights[i].begin(), weights[i].end(), weights[i - 1].begin(),
-                           [](auto *w, auto *prev) { return w->type == prev->type && w->nb[2] == prev->nb[2]; });
-            if (!compatible) {
-                layout.pools.emplace_back();
-                pool_slots = 0;
-            }
-            layout.pools.back().push_back(i);
-            pool_slots += slots;
+            continue;
         } else if (!movable && cap == total) {
             for (auto *w : weights[i]) {
                 const size_t offset = reinterpret_cast<uintptr_t>(w->data) % page;
@@ -74,6 +61,43 @@ MetalSlotLayout slot_layout(const std::vector<ExpertMatrices> &weights, int cap,
             }
         } else {
             layout.bytes.resident += aligned_bytes(BankLayout(buft, weights[i], slots, false).bytes, page);
+        }
+    }
+    if (use_pools) {
+        constexpr int max_pool_slots = 1024;
+        // Group dynamic layers with identical matrix geometry, then stripe across model depth
+        // so high-entropy early layers share ARC pools with low-entropy middle/deep layers.
+        std::vector<std::vector<int>> buckets;
+        for (int i = 0; i < n_layers; ++i) {
+            if (init_slots[i] <= 0 || init_slots[i] >= total) continue;
+            int found = -1;
+            for (size_t b = 0; b < buckets.size(); ++b) {
+                const int ref = buckets[b].front();
+                if (init_slots[ref] == init_slots[i] &&
+                    std::equal(weights[i].begin(), weights[i].end(), weights[ref].begin(),
+                               [](auto *w, auto *prev) { return w->type == prev->type && w->nb[2] == prev->nb[2]; })) {
+                    found = int(b);
+                    break;
+                }
+            }
+            if (found < 0) {
+                buckets.emplace_back();
+                found = int(buckets.size()) - 1;
+            }
+            buckets[found].push_back(i);
+        }
+        for (const auto &b : buckets) {
+            const int s = init_slots[b.front()];
+            const int max_by_slots = std::max(1, max_pool_slots / std::max(1, s));
+            // Keep 4-layer pools when initial slots > 80 so expand_for_decode retains full 256-slot headroom
+            // (1024 / 4 = 256); use 8-layer strided pools on tighter budgets where decode cap <= 128.
+            const int target_group = s <= 80 ? 8 : 4;
+            const int gsz = std::min(target_group, max_by_slots);
+            const int npools = std::max(1, (int(b.size()) + gsz - 1) / gsz);
+            const size_t base = layout.pools.size();
+            layout.pools.resize(base + npools);
+            for (size_t idx = 0; idx < b.size(); ++idx)
+                layout.pools[base + (idx % npools)].push_back(b[idx]);
         }
     }
     for (const auto &group : layout.pools) {

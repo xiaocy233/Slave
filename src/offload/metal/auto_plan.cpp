@@ -77,7 +77,7 @@ MetalDecodeKvPlan solve_metal_decode_kv(const MetalDecodeKvInput &in) {
         return out;
 
     const double b_ssd_seq = (in.ssd_seq_gbps > 0.0 ? in.ssd_seq_gbps : 5.5) * kGiB;
-    const double b_ssd_rand = (in.ssd_rand_gbps > 0.0 ? in.ssd_rand_gbps : 2.6) * kGiB;
+    const double b_ssd_rand = (in.ssd_rand_gbps > 0.0 ? in.ssd_rand_gbps : 1.8) * kGiB;
 
     const uint64_t m_kv_actual = uint64_t(in.qsa_layers) * in.kv_row_bytes * uint64_t(in.actual_tokens);
     const int m_kv_actual_mb = std::max(1, int((m_kv_actual + (uint64_t{1} << 20) - 1) >> 20));
@@ -164,7 +164,7 @@ MetalAutoPlan solve_metal_kv_ubatch(const MetalAutoPlanInput &in) {
 
     // Conservative Apple Silicon Metal priors (overridable via SavedTuneProfile).
     const double b_ssd_seq = (in.ssd_seq_gbps > 0.0 ? in.ssd_seq_gbps : 5.5) * kGiB;
-    const double b_ssd_rand = (in.ssd_rand_gbps > 0.0 ? in.ssd_rand_gbps : 2.6) * kGiB;
+    const double b_ssd_rand = (in.ssd_rand_gbps > 0.0 ? in.ssd_rand_gbps : 1.8) * kGiB;
     const double gpu_tps_2048 =
         in.gpu_prefill_tps > 0.0 ? in.gpu_prefill_tps : (avail_gib <= 10.5 ? 1450.0 : 2050.0);
 

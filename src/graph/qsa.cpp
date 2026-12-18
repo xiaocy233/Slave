@@ -428,6 +428,7 @@ Tensor *Plan::attention_qsa(int i, Tensor *x) {
         }
     } else
 #endif
+    {
     const int32_t sparse_kv_max = (r > 0 && select) ? (s.index_budget + r) : 0;
     auto broadcast_cache = [&](Tensor *t, int count) {
         auto *alias = ggml_view_tensor(c, t);
@@ -540,6 +541,7 @@ Tensor *Plan::attention_qsa(int i, Tensor *x) {
             }
             a = a ? ggml_concat(c, a, part, 2) : part;
         }
+    }
     }
 
     a = ggml_reshape_2d(c, a, s.head_dim * s.heads, n);
