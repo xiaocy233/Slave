@@ -67,7 +67,7 @@ Session::State::LinearRound Session::State::propose_linear(const RoundModes &mod
                                                            std::span<const int> continuation,
                                                            std::vector<float> *confidence, int round) {
     const bool reuse = !continuation.empty();
-    const int draft_width = modes.joined_round ? std::min(width, ceiling) : k;
+    const int draft_width = modes.joined_round ? ceiling : k;
     const int anchor = history.back();
     LinearRound result;
     auto &[block, picks, live, injected, seeded_mtp] = result;
@@ -175,6 +175,13 @@ void Session::State::decode(Output &output, int output_end, const RoundModes &mo
     native::SpecIoController spec_ctrl;
     native::PromptSuffixIndex prompt_sidx;
     if (spec_io_on) prompt_sidx.build(history);
+#ifdef QWENEDGE_HAS_CUDA
+    FullSuffixIndex full_suffix;
+    AdaptiveJoinedWidth adaptive_width;
+    const bool cuda_adaptive = modes.joined_round && dflash_suffix && o.width < 0 && width >= 4 && !o.sampling.needs_logits();
+    const bool is_moe_offload = split && split->resident_slots() < model.dimensions.experts;
+    adaptive_width.init(cuda_adaptive, is_moe_offload, width);
+#endif
     if (split) split->decode_io(drafter && drafter->architecture.dflash2());
     while (active && int(history.size()) < output_end) {
 
@@ -186,6 +193,20 @@ void Session::State::decode(Output &output, int output_end, const RoundModes &mo
         // Verification already returns a next token for its last live row.
         // The final output position never needs a draft or another expert row.
         const int remaining = output_end - int(history.size()) - 1;
+#ifdef QWENEDGE_HAS_CUDA
+        const int target_w = adaptive_width.active() ? adaptive_width.select() : width;
+        const int ceiling = std::min(target_w, o.context - position - 1);
+        if (dflash_suffix) full_suffix.sync(history);
+        std::vector<int> continuation;
+        if (dflash_suffix && suffix_policy.use(result.rounds) && remaining > 0) {
+            const int s_len = std::min(width, o.context - position - 1);
+            continuation = full_suffix.query(history, s_len);
+            if (continuation.empty()) continuation = consensus_suffix(history, ceiling);
+        }
+        const bool reuse = !continuation.empty() && int(continuation.size()) >= ceiling;
+        const int depth = reuse ? int(continuation.size()) : target_w;
+        const int k = std::min(depth, remaining);
+#else
         const int ceiling = std::min(width, o.context - position - 1);
         if (spec_io_on) prompt_sidx.extend(history);
         std::vector<int> continuation;
@@ -197,6 +218,7 @@ void Session::State::decode(Output &output, int output_end, const RoundModes &mo
         const bool reuse = !continuation.empty() && int(continuation.size()) == ceiling;
         const int depth = reuse ? ceiling : width;
         const int k = std::min(depth, remaining);
+#endif
         const int anchor = history.back();
         // The tree mailbox reads the anchor and its descendants together.
         // Starting another PLE read here would serialize the two requests.
@@ -271,6 +293,10 @@ void Session::State::decode(Output &output, int output_end, const RoundModes &mo
         autotune.finish_round(result.rounds - 1, physical, keep, round_us);
         if (dflash_suffix) suffix_policy.observe(reuse, keep, round_us, result.rounds - 1);
         if (spec_io_on) spec_ctrl.observe_round(physical, keep, round_us / 1000.0, confidence, reuse);
+#ifdef QWENEDGE_HAS_CUDA
+        if (adaptive_width.active() && !reuse && ceiling > 0 && k == ceiling)
+            adaptive_width.observe(ceiling, keep - 1, std::max(1, live - 1), round_us);
+#endif
         position += keep;
         if (seeded_mtp) target->commit_mtp(*draft, keep);
         deferred_rows = draft && !injected && !seeded_mtp ? keep : 0;

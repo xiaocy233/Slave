@@ -16,6 +16,7 @@ struct PrefillSchedule {
     int prompt, chunk_rows, group_rows, minimum_tail;
     bool dense_prefix, short_prefix;
     int draft_suffix = 0;
+    bool head_remainder = false;
 
     PrefillGroup at(int pos) const {
         const int step = pos == 0 && dense_prefix ? std::min(chunk_rows, 2048) : chunk_rows;
@@ -27,6 +28,7 @@ struct PrefillSchedule {
         if (draft_suffix > step)
             chunks = std::clamp(1 + (remaining - draft_suffix) / step, 1, chunks);
         const int size = std::min({remaining, group_rows, chunks * step});
+        if (head_remainder) return {size, step};
         const int tail = size % step;
         // Every chunk in a group must support staged expert loads.
         return {tail && tail < minimum_tail ? size - tail : size, step};

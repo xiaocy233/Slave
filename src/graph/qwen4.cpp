@@ -454,6 +454,7 @@ Tensor *Plan::qwen4_layer(int i, Tensor *x, Tensor *ple_emb, Tensor *ple_pending
 Tensor *Plan::cuda_grouped_prefill(Tensor *x, Tensor *ple_emb) {
     const int total = n, step = 2048;
     chunk_count = (total + step - 1) / step;
+    const int head_rem = (chunk_count > 1 && (total % step) != 0) ? (total % step) : 0;
     auto *all_pos = positions;
     auto *first_snapshot = snapshot_index();
     continuation = input(GGML_TYPE_I32, 3);
@@ -463,8 +464,12 @@ Tensor *Plan::cuda_grouped_prefill(Tensor *x, Tensor *ple_emb) {
     Tensor *next_norm = nullptr;
     for (int i = 0; i < s.layers; ++i) {
         for (chunk_index = 0; chunk_index < chunk_count; ++chunk_index) {
-            const int first = chunk_index * step;
-            n = std::min(step, total - first);
+            const int first = head_rem
+                ? (chunk_index == 0 ? 0 : head_rem + (chunk_index - 1) * step)
+                : (chunk_index * step);
+            n = head_rem
+                ? (chunk_index == 0 ? head_rem : step)
+                : std::min(step, total - first);
             positions = ggml_view_1d(c, all_pos, n, first * sizeof(int32_t));
             snapshot = chunk_index ? zero : first_snapshot;
             auto *&state = states[chunk_index];

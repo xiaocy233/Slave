@@ -692,9 +692,10 @@ struct Layer {
     // Prefill staging: trailing slots lent to the expert ring (their experts stream like
     // uncached ones until the prefill returns them) and this layer's view of the ring.
     int borrowed = 0;
-    int ring_cap = 0;
+    int ring_cap[2]{0, 0};
+    int dyn_ord = -1;
     bool identity_map = false;
-    RingSegs ring_segs[3]{};
+    RingSegs ring_segs[2][3]{};
     int dual_cap() const { return int(contents.size()) - borrowed; }
     ~Layer() { if (ready) cudaEventDestroy(ready); }
     bool dynamic() const { return policy.ptr != nullptr; }
@@ -729,6 +730,12 @@ struct CpuBranch {
         if (stream) cudaStreamDestroy(stream);
     }
 };
+__global__ void accumulate_prefill_votes(const int *ids, int count, int *votes, int total) {
+    for (int i = threadIdx.x; i < count; i += blockDim.x) {
+        const int e = ids[i];
+        if (unsigned(e) < unsigned(total)) atomicAdd(votes + e, 1);
+    }
+}
 struct Split final : Experts {
     const int top, resident, width, inner, total;
     const bool mixed_iq_cache;
@@ -782,13 +789,15 @@ struct Split final : Experts {
     uint64_t cpu_jobs = 0, gpu_jobs = 0, captures = 0;
 
     static constexpr int kDualMinPrefillRows = 256;
+    static constexpr int kRingBanks = 2;
     cudaStream_t prefill_dma_stream = nullptr;
-    cudaEvent_t ring_ready[3]{}, ring_free[3]{};
+    cudaEvent_t ring_ready[kRingBanks][3]{}, ring_free[kRingBanks][3]{};
     Storage<char> ring_buf[3];
     Storage<int> dual_cursors, dual_sorted_jobs;
     Storage<DualTile> dual_tiles;
     int dual_max_jobs = 0, dual_max_tiles = 0;
     int ring_expert_cap = 0;
+    int ring_banks = 1;
     bool ring_allocated = false;
     bool mapped_zero_ring = false;
     bool dual_chunk_active = false;
@@ -796,15 +805,16 @@ struct Split final : Experts {
     bool dual_seeded_any = false;
     int prefill_group_chunks = 1;
     int prefill_group_chunk_idx = 0;
-    bool ring_has_consumer[3]{false, false, false};
-    // VRAM regions backing the ring, per matrix (gate, up, down): the dedicated ring_buf and
-    // the trailing slots lent by `donors` while `borrow_active`.
-    const char *seg_base[3][kRingMaxSegs]{};
-    size_t seg_bytes[3][kRingMaxSegs]{};
-    int seg_count = 0;
+    bool ring_has_consumer[kRingBanks][3]{};
+    // VRAM regions backing up to 2 disjoint ping-pong ring banks, per matrix (gate, up, down):
+    // dedicated ring_buf (bank 0) and trailing slots lent by `donors` while `borrow_active`.
+    const char *seg_base[kRingBanks][3][kRingMaxSegs]{};
+    size_t seg_bytes[kRingBanks][3][kRingMaxSegs]{};
+    int seg_count[kRingBanks]{0, 0};
     std::vector<int> donors;
     bool borrow_active = false;
     bool borrow_reported = false;
+    int prefill_total_rows_ = 0;
     size_t measured_prefill_bytes = 0;
     int prefill_row_limit = 0;
     int cuda_group_chunks_ = 4;
@@ -1057,16 +1067,20 @@ struct Split final : Experts {
         dispatcher.join();
     }
     void destroy_prefill_dma() {
-        for (int m = 0; m < 3; ++m) {
-            ring_buf[m].replace(0);
-            if (ring_ready[m]) { cudaEventDestroy(ring_ready[m]); ring_ready[m] = nullptr; }
-            if (ring_free[m])  { cudaEventDestroy(ring_free[m]);  ring_free[m]  = nullptr; }
-            ring_has_consumer[m] = false;
+        for (int m = 0; m < 3; ++m) ring_buf[m].replace(0);
+        for (int b = 0; b < kRingBanks; ++b) {
+            for (int m = 0; m < 3; ++m) {
+                if (ring_ready[b][m]) { cudaEventDestroy(ring_ready[b][m]); ring_ready[b][m] = nullptr; }
+                if (ring_free[b][m])  { cudaEventDestroy(ring_free[b][m]);  ring_free[b][m]  = nullptr; }
+                ring_has_consumer[b][m] = false;
+            }
+            seg_count[b] = 0;
         }
         if (prefill_dma_stream) {
             cudaStreamDestroy(prefill_dma_stream);
             prefill_dma_stream = nullptr;
         }
+        ring_banks = 1;
         ring_allocated = false;
         dual_chunk_active = false;
         dual_seed_chunk = false;
@@ -1088,8 +1102,10 @@ struct Split final : Experts {
     }
     void refresh_dual_maps_and_spans(bool direct_host_index = false) {
         std::vector<int> dual_host(total);
+        int ord = 0;
         for (auto &lp : layers) {
             auto &l = *lp;
+            l.dyn_ord = l.dynamic() ? ord++ : -1;
             l.dma_spans.clear();
             const int cap_l = l.dual_cap();
             int rank = 0;
@@ -1117,6 +1133,9 @@ struct Split final : Experts {
                 l.seed_count.allocate(1);
                 l.seed_votes.allocate(total);
             }
+            if (l.dynamic() && l.seed_votes.ptr) {
+                require_cuda(cudaMemset(l.seed_votes.ptr, 0, size_t(total) * sizeof(int)));
+            }
         }
     }
     struct RingSlice {
@@ -1128,31 +1147,31 @@ struct Split final : Experts {
     int layer_uncached_count(int layer_idx) const {
         return total - layers[layer_idx]->dual_cap();
     }
-    RingSlice make_ring_slice(int layer_idx, int sub_idx) const {
+    RingSlice make_ring_slice(int layer_idx, int sub_idx, int bank = 0) const {
         if (layer_idx < 0) return {-1, -1, 0, 0};
-        const int cap = layers[layer_idx]->ring_cap;
+        const int cap = layers[layer_idx]->ring_cap[bank];
         const int u = layer_uncached_count(layer_idx);
         const int lo = sub_idx * cap;
         if (cap <= 0 || lo >= u) return {-1, -1, 0, 0};
         return {layer_idx, sub_idx, lo, std::min(u, lo + cap)};
     }
-    RingSlice next_ring_slice(int layer_idx, int sub_idx) const {
+    RingSlice next_ring_slice(int layer_idx, int sub_idx, int bank = 0) const {
         const int u = layer_uncached_count(layer_idx);
-        if ((sub_idx + 1) * layers[layer_idx]->ring_cap < u) {
-            return make_ring_slice(layer_idx, sub_idx + 1);
+        if ((sub_idx + 1) * layers[layer_idx]->ring_cap[bank] < u) {
+            return make_ring_slice(layer_idx, sub_idx + 1, bank);
         }
         const int nd = next_dynamic_layer(layer_idx);
-        return nd >= 0 ? make_ring_slice(nd, 0) : RingSlice{-1, -1, 0, 0};
+        return nd >= 0 ? make_ring_slice(nd, 0, bank) : RingSlice{-1, -1, 0, 0};
     }
-    void issue_ring_dma_slice(const RingSlice &sl, int m) {
+    void issue_ring_dma_slice(const RingSlice &sl, int m, int bank = 0) {
         if (sl.layer < 0 || sl.rank_lo >= sl.rank_hi) return;
         auto &l = *layers[sl.layer];
         const Matrix &mat = (m == 0) ? l.gate : (m == 1) ? l.up : l.down;
-        if (ring_has_consumer[m]) {
-            require_cuda(cudaStreamWaitEvent(prefill_dma_stream, ring_free[m], 0));
+        if (ring_has_consumer[bank][m]) {
+            require_cuda(cudaStreamWaitEvent(prefill_dma_stream, ring_free[bank][m], 0));
         }
         const size_t stride = mat.t->nb[2];
-        const RingSegs &segs = l.ring_segs[m];
+        const RingSegs &segs = l.ring_segs[bank][m];
         for (const auto &sp : l.dma_spans) {
             int lo = std::max(sp.first_rank, sl.rank_lo);
             const int hi = std::min(sp.first_rank + sp.count, sl.rank_hi);
@@ -1170,17 +1189,17 @@ struct Split final : Experts {
                                                 cudaMemcpyHostToDevice, prefill_dma_stream);
                 if (rc != cudaSuccess) {
                     cudaGetLastError();
-                    const auto bank = mat.bank();
-                    const size_t vecs = size_t(cnt) * bank.stride;
+                    const auto mbank = mat.bank();
+                    const size_t vecs = size_t(cnt) * mbank.stride;
                     stream_dma_span_h2d<<<16, 256, 0, prefill_dma_stream>>>(
-                        bank.host + size_t(first_expert) * bank.stride,
+                        mbank.host + size_t(first_expert) * mbank.stride,
                         reinterpret_cast<uint4 *>(dst), vecs);
                     require_cuda(cudaPeekAtLastError());
                 }
                 lo += cnt;
             }
         }
-        require_cuda(cudaEventRecord(ring_ready[m], prefill_dma_stream));
+        require_cuda(cudaEventRecord(ring_ready[bank][m], prefill_dma_stream));
     }
     bool supports_staged_prefill() const {
         return resident && (total == 256 || total == 512) && width % 256 == 0 && inner % 32 == 0;
@@ -1196,6 +1215,7 @@ struct Split final : Experts {
         dual_seeded_any = false;
         mapped_zero_ring = false;
         ring_expert_cap = 0;
+        prefill_total_rows_ = total_new_rows;
         if (!supports_staged_prefill() || std::min(total_new_rows, prefill_row_limit) < kDualMinPrefillRows) return;
 
         const int first_dyn = next_dynamic_layer(-1);
@@ -1229,30 +1249,40 @@ struct Split final : Experts {
             return;
         }
 
-        // Dynamically choose grouped prefill width G in {8, 4, 2, 1} from exact available VRAM
-        // so 24 GB (RTX 4090) safely steps down instead of OOMing while 32-48 GB gets G=8.
+        // Dynamically choose grouped prefill width G (up to 16 chunks = 32,768 tokens/pass)
+        // from exact available VRAM: 24 GB (RTX 4090) steps down cleanly while 32-48 GB amortizes
+        // cold-expert PCIe streaming over 9-16 chunks (eliminating tail passes on 16K and halving
+        // PCIe passes on 100K/200K/1M).
         cuda_group_chunks_ = 1;
-        const bool can_group = first_dyn >= 0 && all_layers_dual_mma() && total_new_rows >= 2 * prefill_row_limit;
-        auto calc_grouped_extra = [&](int g) -> size_t {
-            if (g <= 1) return 0;
-            // All grouped passes (G >= 2) store inter-chunk states in FP16.
-            return size_t(g) * size_t(width) * 4 * size_t(prefill_row_limit) * sizeof(uint16_t) + (96ull << 20);
+        ring_banks = 1;
+        const bool can_group = first_dyn >= 0 && all_layers_dual_mma() && total_new_rows > prefill_row_limit;
+        // Empirical GGML gallocr model for G-chunk grouped prefill:
+        // base single-chunk workspace (~280 MiB) + ~92 MiB per chunk (FP16 state + live graph buffers).
+        auto calc_grouped_graph = [&](int g) -> size_t {
+            if (g <= 1) return measured_prefill_bytes ? (measured_prefill_bytes + (160ull << 20)) : (512ull << 20);
+            const size_t per_chunk = size_t(width) * 4 * size_t(prefill_row_limit) * sizeof(uint16_t) * 2 + (12ull << 20);
+            const size_t base = (280ull << 20);
+            return std::max(measured_prefill_bytes, base + size_t(g) * per_chunk);
         };
-        const size_t base_prefill = measured_prefill_bytes ? (measured_prefill_bytes + (192ull << 20)) : (512ull << 20);
         if (can_group) {
-            const int candidates[] = {8, 4, 2};
+            const int need_chunks = (total_new_rows + prefill_row_limit - 1) / prefill_row_limit;
+            std::vector<int> candidates;
+            if (need_chunks <= 12) {
+                candidates = {need_chunks, 8, 4, 2};
+            } else {
+                candidates = {12, 10, 8, 4, 2};
+            }
             for (int g : candidates) {
-                if (g == 8 && total_new_rows < 6 * prefill_row_limit) continue;
-                const size_t extra = calc_grouped_extra(g);
-                const size_t slack = g == 8 ? (256ull << 20) : (128ull << 20);
-                if (free_b >= base_prefill + extra + slack + meta_bytes) {
+                if (g < 2) continue;
+                const size_t need_graph = calc_grouped_graph(g);
+                const size_t slack = g >= 10 ? (192ull << 20) : (160ull << 20);
+                if (free_b >= need_graph + slack + meta_bytes) {
                     cuda_group_chunks_ = g;
                     break;
                 }
             }
         }
-        const size_t grouped_extra = can_group ? calc_grouped_extra(cuda_group_chunks_) : 0;
-        size_t graph_arena_headroom = measured_prefill_bytes ? (measured_prefill_bytes + (192ull << 20) + grouped_extra) : 0;
+        size_t graph_arena_headroom = calc_grouped_graph(cuda_group_chunks_) + (128ull << 20);
         if (!graph_arena_headroom) { // legacy manual placement, without a measured plan
             const size_t approx_win = size_t(std::min(34816, std::max(total_new_rows + 1280, 2048)));
             graph_arena_headroom = (225ull << 20) + size_t(max_rows) * approx_win * sizeof(uint16_t);
@@ -1268,22 +1298,99 @@ struct Split final : Experts {
             if (!sub_bank_ok && chosen_cap < max_uncached) chosen_cap = 0;
         }
 
-        // The free VRAM cannot hold a ring for every uncached expert of a layer (the cache slots
-        // filled it). Lend trailing slots of a few layers to the ring for this prefill: their
-        // experts are streamed like uncached ones and copied back when the prefill ends. A full
-        // ring keeps each layer to one DMA slice that overlaps the previous layer's compute,
-        // instead of the MMA kernels pulling weights over PCIe themselves.
+        // True 2-bank ping-pong prefill ring: borrow two disjoint donor sets (Bank 0 and Bank 1)
+        // so Layer L computes all G chunks from Bank (L & 1) while prefill_dma_stream overlaps
+        // Layer L+1's entire uncached expert transfer into Bank ((L+1) & 1) with zero PCIe stall.
+        const int second_dyn = first_dyn >= 0 ? next_dynamic_layer(first_dyn) : -1;
+        if (max_uncached > 0 && sub_bank_ok && can_group && cuda_group_chunks_ >= 2 && second_dyn >= 0) {
+            // Symmetric 2-bank donor borrow with 0 bytes of extra ring_buf VRAM: leaves 100% of
+            // free VRAM available for grouped prefill states and GGML VMM pool scratch.
+            std::vector<int> cand;
+            for (int i = int(layers.size()) - 1; i >= 0; --i)
+                if (layers[i]->dynamic() && !layers[i]->contents.empty()) cand.push_back(i);
+            const int max_d = std::min(int(cand.size()) / 2, kRingMaxSegs);
+            int best_d = 0, best_k = 0;
+            for (int d = 1; d <= max_d; ++d) {
+                int cap_min = INT_MAX;
+                for (int j = 0; j < 2 * d; ++j)
+                    cap_min = std::min(cap_min, int(layers[cand[j]]->contents.size()));
+                for (int k = 1; k <= cap_min; ++k) {
+                    bool fits = true;
+                    for (int bank_id = 0; bank_id < 2 && fits; ++bank_id) {
+                        for (int m = 0; m < 3 && fits; ++m) {
+                            long long room = 0;
+                            for (int j = 0; j < d; ++j) {
+                                const auto &l = *layers[cand[bank_id * d + j]];
+                                const size_t nb2 = (m == 0 ? l.gate : m == 1 ? l.up : l.down).t->nb[2];
+                                room += (long long) (size_t(k) * nb2 / max_nb2[m]);
+                            }
+                            fits = room >= max_uncached + k;
+                        }
+                    }
+                    if (fits) {
+                        if (!best_d || d * k < best_d * best_k) {
+                            best_d = d;
+                            best_k = k;
+                        }
+                        break;
+                    }
+                }
+            }
+            if (best_d > 0) {
+                ensure_prefill_dma();
+                seg_count[0] = seg_count[1] = 0;
+                for (int m = 0; m < 3; ++m) {
+                    ring_buf[m].replace(0);
+                    ring_has_consumer[0][m] = false;
+                    ring_has_consumer[1][m] = false;
+                }
+                donors.clear();
+                size_t lent_bytes = 0;
+                for (int bank_id = 0; bank_id < 2; ++bank_id) {
+                    for (int j = 0; j < best_d; ++j) {
+                        const int d = cand[bank_id * best_d + j];
+                        auto &l = *layers[d];
+                        const size_t first = l.contents.size() - size_t(best_k);
+                        const size_t g = l.gate.t->nb[2], u = l.up.t->nb[2], dn = l.down.t->nb[2];
+                        add_ring_segment(bank_id,
+                                         {l.gate.gpu.ptr + first * g, l.up.gpu.ptr + first * u, l.down.gpu.ptr + first * dn},
+                                         {size_t(best_k) * g, size_t(best_k) * u, size_t(best_k) * dn});
+                        l.borrowed = best_k;
+                        donors.push_back(d);
+                        lent_bytes += size_t(best_k) * (g + u + dn);
+                    }
+                }
+                ring_banks = 2;
+                borrow_active = true;
+                ensure_dual_metadata(max_jobs, max_tiles);
+                refresh_dual_maps_and_spans(false);
+                assign_ring_segments();
+                ring_expert_cap = max_uncached;
+                ring_allocated = true;
+                if (!borrow_reported) {
+                    borrow_reported = true;
+                    std::fprintf(stderr,
+                                 "Prefill expert ring (2-bank ping-pong, G=%d): 0 free + %d slots x %zu donors (%.0f MiB lent)\n",
+                                 cuda_group_chunks_, best_k, donors.size(), double(lent_bytes) / (1 << 20));
+                }
+                return;
+            }
+        }
+
+        // Single-bank fallback borrow when VRAM or donor layers are too tight for 2 banks.
         int lend = 0;
+        std::vector<bool> no_excl(layers.size(), false);
         if (max_uncached > 0 && chosen_cap < max_uncached && sub_bank_ok &&
-            plan_slot_borrow(max_uncached, chosen_cap, max_nb2, lend)) {
+            plan_slot_borrow_bank(max_uncached, chosen_cap, max_nb2, no_excl, donors, lend)) {
             ensure_prefill_dma();
-            seg_count = 0;
+            seg_count[0] = seg_count[1] = 0;
             for (int m = 0; m < 3; ++m) {
                 ring_buf[m].replace(size_t(chosen_cap) * max_nb2[m]);
-                ring_has_consumer[m] = false;
+                ring_has_consumer[0][m] = false;
+                ring_has_consumer[1][m] = false;
             }
             if (chosen_cap > 0)
-                add_ring_segment({ring_buf[0].ptr, ring_buf[1].ptr, ring_buf[2].ptr},
+                add_ring_segment(0, {ring_buf[0].ptr, ring_buf[1].ptr, ring_buf[2].ptr},
                                  {size_t(chosen_cap) * max_nb2[0], size_t(chosen_cap) * max_nb2[1],
                                   size_t(chosen_cap) * max_nb2[2]});
             size_t lent_bytes = 0;
@@ -1291,11 +1398,12 @@ struct Split final : Experts {
                 auto &l = *layers[d];
                 const size_t first = l.contents.size() - size_t(lend);
                 const size_t g = l.gate.t->nb[2], u = l.up.t->nb[2], dn = l.down.t->nb[2];
-                add_ring_segment({l.gate.gpu.ptr + first * g, l.up.gpu.ptr + first * u, l.down.gpu.ptr + first * dn},
+                add_ring_segment(0, {l.gate.gpu.ptr + first * g, l.up.gpu.ptr + first * u, l.down.gpu.ptr + first * dn},
                                  {size_t(lend) * g, size_t(lend) * u, size_t(lend) * dn});
                 l.borrowed = lend;
                 lent_bytes += size_t(lend) * (g + u + dn);
             }
+            ring_banks = 1;
             borrow_active = true;
             ensure_dual_metadata(max_jobs, max_tiles);
             refresh_dual_maps_and_spans(false);
@@ -1311,14 +1419,13 @@ struct Split final : Experts {
         }
 
         if (chosen_cap <= 0 && max_uncached > 0) {
-            // Ultra-tight VRAM (e.g. 32K context at 68 slots): zero-VRAM mapped-host dual-base MMA!
-            // Uses 0 MiB of ring VRAM (-50 MiB net vs baseline thanks to reserve_rows trim) while
-            // decoding uncached experts directly over PCIe Gen4 x8 with 32-token TensorCore MMA reuse.
             if (sub_bank_ok && all_mapped_host) {
                 for (int m = 0; m < 3; ++m) {
                     ring_buf[m].replace(0);
-                    ring_has_consumer[m] = false;
+                    ring_has_consumer[0][m] = false;
+                    ring_has_consumer[1][m] = false;
                 }
+                ring_banks = 1;
                 ensure_dual_metadata(max_jobs, max_tiles);
                 mapped_zero_ring = true;
                 ring_expert_cap = total;
@@ -1331,15 +1438,17 @@ struct Split final : Experts {
         }
 
         ensure_prefill_dma();
-        seg_count = 0;
+        seg_count[0] = seg_count[1] = 0;
         for (int m = 0; m < 3; ++m) {
             ring_buf[m].replace(max_uncached > 0 ? size_t(chosen_cap) * max_nb2[m] : 0);
-            ring_has_consumer[m] = false;
+            ring_has_consumer[0][m] = false;
+            ring_has_consumer[1][m] = false;
         }
         if (max_uncached > 0)
-            add_ring_segment({ring_buf[0].ptr, ring_buf[1].ptr, ring_buf[2].ptr},
+            add_ring_segment(0, {ring_buf[0].ptr, ring_buf[1].ptr, ring_buf[2].ptr},
                              {size_t(chosen_cap) * max_nb2[0], size_t(chosen_cap) * max_nb2[1],
                               size_t(chosen_cap) * max_nb2[2]});
+        ring_banks = 1;
         ring_expert_cap = chosen_cap;
         ensure_dual_metadata(max_jobs, max_tiles);
         refresh_dual_maps_and_spans(false);
@@ -1349,9 +1458,11 @@ struct Split final : Experts {
     void ensure_prefill_dma() {
         if (prefill_dma_stream) return;
         require_cuda(cudaStreamCreateWithFlags(&prefill_dma_stream, cudaStreamNonBlocking));
-        for (int m = 0; m < 3; ++m) {
-            require_cuda(cudaEventCreateWithFlags(&ring_ready[m], cudaEventDisableTiming));
-            require_cuda(cudaEventCreateWithFlags(&ring_free[m],  cudaEventDisableTiming));
+        for (int b = 0; b < kRingBanks; ++b) {
+            for (int m = 0; m < 3; ++m) {
+                require_cuda(cudaEventCreateWithFlags(&ring_ready[b][m], cudaEventDisableTiming));
+                require_cuda(cudaEventCreateWithFlags(&ring_free[b][m],  cudaEventDisableTiming));
+            }
         }
     }
     void ensure_dual_metadata(int max_jobs, int max_tiles) {
@@ -1365,46 +1476,51 @@ struct Split final : Experts {
             dual_max_tiles = max_tiles;
         }
     }
-    void add_ring_segment(std::array<const char *, 3> base, std::array<size_t, 3> bytes) {
-        if (seg_count >= kRingMaxSegs) throw std::runtime_error("Too many expert ring segments");
+    void add_ring_segment(int bank, std::array<const char *, 3> base, std::array<size_t, 3> bytes) {
+        if (seg_count[bank] >= kRingMaxSegs) throw std::runtime_error("Too many expert ring segments");
         for (int m = 0; m < 3; ++m) {
-            seg_base[m][seg_count] = base[m];
-            seg_bytes[m][seg_count] = bytes[m];
+            seg_base[bank][m][seg_count[bank]] = base[m];
+            seg_bytes[bank][m][seg_count[bank]] = bytes[m];
         }
-        ++seg_count;
+        ++seg_count[bank];
     }
-    // Each layer sees the segments in its own expert strides (quant types differ per layer).
+    // Each layer sees the segments of each bank in its own expert strides (quant types differ per layer).
     void assign_ring_segments() {
         for (auto &lp : layers) {
             auto &l = *lp;
-            l.ring_cap = 0;
-            for (auto &s : l.ring_segs) s = {};
+            l.ring_cap[0] = l.ring_cap[1] = 0;
+            for (int b = 0; b < kRingBanks; ++b)
+                for (auto &s : l.ring_segs[b]) s = {};
             if (!l.dynamic()) continue;
-            int cap = INT_MAX;
-            for (int m = 0; m < 3; ++m) {
-                const size_t stride = (m == 0 ? l.gate : m == 1 ? l.up : l.down).t->nb[2];
-                auto &segs = l.ring_segs[m];
-                int acc = 0;
-                for (int s = 0; s < seg_count; ++s) {
-                    const int n = int(seg_bytes[m][s] / stride);
-                    if (n <= 0) continue;
-                    segs.base[segs.count] = seg_base[m][s];
-                    segs.start[segs.count] = acc;
-                    acc += n;
-                    segs.start[++segs.count] = acc;
+            for (int b = 0; b < ring_banks; ++b) {
+                int cap = INT_MAX;
+                for (int m = 0; m < 3; ++m) {
+                    const size_t stride = (m == 0 ? l.gate : m == 1 ? l.up : l.down).t->nb[2];
+                    auto &segs = l.ring_segs[b][m];
+                    int acc = 0;
+                    for (int s = 0; s < seg_count[b]; ++s) {
+                        const int n = int(seg_bytes[b][m][s] / stride);
+                        if (n <= 0) continue;
+                        segs.base[segs.count] = seg_base[b][m][s];
+                        segs.start[segs.count] = acc;
+                        acc += n;
+                        segs.start[++segs.count] = acc;
+                    }
+                    cap = std::min(cap, acc);
                 }
-                cap = std::min(cap, acc);
+                l.ring_cap[b] = cap == INT_MAX ? 0 : cap;
             }
-            l.ring_cap = cap;
         }
     }
-    // Pick the fewest lent slots (D layers x K trailing slots each) for which every layer's
-    // uncached experts, the lenders' K included, fit the ring in one slice.
-    bool plan_slot_borrow(int need, int ring0_cap, const size_t max_nb2[3], int &out_k) {
-        donors.clear();
+    // Pick the fewest lent slots (D layers x K trailing slots each) for one bank so every layer's
+    // uncached experts (including lenders' K) fit in one slice, excluding already-used donor layers.
+    bool plan_slot_borrow_bank(int need, int ring0_cap, const size_t max_nb2[3],
+                               const std::vector<bool> &exclude,
+                               std::vector<int> &out_donors, int &out_k) {
+        out_donors.clear();
         std::vector<int> cand;
         for (int i = int(layers.size()) - 1; i >= 0; --i)
-            if (layers[i]->dynamic() && !layers[i]->contents.empty()) cand.push_back(i);
+            if (!exclude[i] && layers[i]->dynamic() && !layers[i]->contents.empty()) cand.push_back(i);
         const int max_donors = std::min(int(cand.size()), kRingMaxSegs - (ring0_cap > 0 ? 1 : 0));
         int best_d = 0, best_k = 0;
         for (int d = 1; d <= max_donors; ++d) {
@@ -1431,33 +1547,174 @@ struct Split final : Experts {
             }
         }
         if (!best_d) return false;
-        donors.assign(cand.begin(), cand.begin() + best_d);
+        out_donors.assign(cand.begin(), cand.begin() + best_d);
         out_k = best_k;
         return true;
     }
     // Copy the lenders' own experts back into the slots the ring used. Every reader of the ring
     // (the dual kernels and its DMA) must have finished.
+    // Use real per-layer routing frequencies accumulated during Prefill to warm the GPU
+    // decode cache directly (replaces cold dummy restore of borrowed slots + seeds LFU).
+    bool seed_hot_slots_from_prefill_votes() {
+        if (!prefill_dma_stream) return false;
+        std::vector<std::vector<int>> all_votes(layers.size());
+        for (size_t li = 0; li < layers.size(); ++li) {
+            auto &l = *layers[li];
+            if (!l.dynamic() || !l.seed_votes.ptr || l.contents.empty()) continue;
+            all_votes[li].resize(total);
+            require_cuda(cudaMemcpyAsync(all_votes[li].data(), l.seed_votes.ptr, size_t(total) * sizeof(int),
+                                         cudaMemcpyDeviceToHost, prefill_dma_stream));
+        }
+        require_cuda(cudaStreamSynchronize(prefill_dma_stream));
+        std::vector<int> order(total);
+        std::vector<int> pol(size_t(3) * total + 2, 0);
+        bool any_seeded = false;
+        for (size_t li = 0; li < layers.size(); ++li) {
+            auto &l = *layers[li];
+            if (all_votes[li].empty()) continue;
+            const auto &votes = all_votes[li];
+            int max_vote = 0;
+            for (int v : votes) if (v > max_vote) max_vote = v;
+            if (max_vote <= 0) continue;
+
+            const int cap = int(l.contents.size());
+            const int valid_slots = cap - l.borrowed;
+            for (int e = 0; e < total; ++e) order[e] = e;
+            std::partial_sort(order.begin(), order.begin() + cap, order.end(), [&](int a, int b) {
+                if (votes[a] != votes[b]) return votes[a] > votes[b];
+                const bool a_res = l.lookup[a] >= 0 && l.lookup[a] < valid_slots;
+                const bool b_res = l.lookup[b] >= 0 && l.lookup[b] < valid_slots;
+                if (a_res != b_res) return a_res > b_res;
+                return a < b;
+            });
+
+            std::vector<uint8_t> want(total, 0);
+            for (int i = 0; i < cap; ++i) want[order[i]] = 1;
+
+            std::vector<int> new_contents(cap, -1);
+            std::vector<int> free_slots;
+            free_slots.reserve(cap);
+            std::vector<uint8_t> kept(total, 0);
+            // Keep desired experts in non-borrowed slots; cap extra non-borrowed evictions to 48
+            // (borrowed slots are ALWAYS filled with top hot experts at zero extra DMA cost).
+            std::vector<std::pair<int, int>> cold_non_borrowed;
+            for (int s = 0; s < valid_slots; ++s) {
+                const int e = l.contents[s];
+                if (e >= 0 && want[e]) {
+                    new_contents[s] = e;
+                    kept[e] = 1;
+                } else if (e >= 0) {
+                    cold_non_borrowed.push_back({votes[e], s});
+                } else {
+                    free_slots.push_back(s);
+                }
+            }
+            std::sort(cold_non_borrowed.begin(), cold_non_borrowed.end());
+            const size_t max_extra_swaps = 48;
+            for (size_t i = 0; i < cold_non_borrowed.size(); ++i) {
+                const int s = cold_non_borrowed[i].second;
+                if (i < max_extra_swaps) {
+                    free_slots.push_back(s);
+                } else {
+                    new_contents[s] = l.contents[s];
+                    kept[l.contents[s]] = 1;
+                }
+            }
+            for (int s = valid_slots; s < cap; ++s) free_slots.push_back(s);
+
+            std::vector<int> to_load;
+            to_load.reserve(free_slots.size());
+            for (int i = 0; i < cap; ++i) {
+                if (!kept[order[i]]) to_load.push_back(order[i]);
+            }
+            // Sort by expert ID so adjacent host experts coalesce into fewer larger H2D DMAs.
+            std::sort(to_load.begin(), to_load.end());
+            const size_t n_move = std::min(free_slots.size(), to_load.size());
+            for (size_t i = 0; i < n_move; ++i) {
+                new_contents[free_slots[i]] = to_load[i];
+            }
+
+            // Issue coalesced H2D DMA for newly loaded slots (only slots whose expert changed or was borrowed).
+            std::vector<std::pair<int, int>> moves;
+            moves.reserve(n_move);
+            for (size_t i = 0; i < n_move; ++i) moves.push_back({free_slots[i], to_load[i]});
+            std::sort(moves.begin(), moves.end());
+            for (size_t i = 0; i < moves.size();) {
+                const int s0 = moves[i].first, e0 = moves[i].second;
+                int cnt = 1;
+                while (i + size_t(cnt) < moves.size() &&
+                       moves[i + cnt].first == s0 + cnt &&
+                       moves[i + cnt].second == e0 + cnt) {
+                    ++cnt;
+                }
+                for (Matrix *mat : {&l.gate, &l.up, &l.down}) {
+                    const size_t stride = mat->t->nb[2];
+                    char *dst = mat->gpu.ptr + size_t(s0) * stride;
+                    if (cudaMemcpyAsync(dst, mat->host_expert(e0), size_t(cnt) * stride,
+                                        cudaMemcpyHostToDevice, prefill_dma_stream) != cudaSuccess) {
+                        cudaGetLastError();
+                        const auto bank = mat->bank();
+                        stream_dma_span_h2d<<<16, 256, 0, prefill_dma_stream>>>(
+                            bank.host + size_t(e0) * bank.stride, reinterpret_cast<uint4 *>(dst), size_t(cnt) * bank.stride);
+                        require_cuda(cudaPeekAtLastError());
+                    }
+                }
+                i += size_t(cnt);
+            }
+
+            l.contents = std::move(new_contents);
+            std::fill(l.lookup.begin(), l.lookup.end(), -1);
+            for (int s = 0; s < cap; ++s) {
+                if (l.contents[s] >= 0) l.lookup[l.contents[s]] = s;
+            }
+            require_cuda(cudaMemcpyAsync(l.map.ptr, l.lookup.data(), size_t(total) * sizeof(int),
+                                         cudaMemcpyHostToDevice, prefill_dma_stream));
+
+            // Pre-warm LFU frequency & recency so hot Prefill experts are immediately protected.
+            std::fill(pol.begin(), pol.end(), 0);
+            for (int e = 0; e < total; ++e) {
+                if (l.lookup[e] >= 0 && votes[e] > 0) {
+                    pol[e] = std::clamp(int((int64_t(votes[e]) * 32 + max_vote - 1) / max_vote), 1, 32);
+                    pol[total + e] = 1; // last_use
+                }
+            }
+            pol[size_t(3) * total] = 1; // epoch = 1
+            require_cuda(cudaMemcpyAsync(l.policy.ptr, pol.data(), pol.size() * sizeof(int),
+                                         cudaMemcpyHostToDevice, prefill_dma_stream));
+            l.borrowed = 0;
+            any_seeded = true;
+        }
+        if (any_seeded) {
+            require_cuda(cudaStreamSynchronize(prefill_dma_stream));
+            donors.clear();
+            borrow_active = false;
+        }
+        return any_seeded;
+    }
     void return_borrowed_slots() {
         if (!borrow_active) return;
         require_cuda(cudaDeviceSynchronize());
         for (int d : donors) {
             auto &l = *layers[d];
             const int cap = int(l.contents.size());
-            for (int s = cap - l.borrowed; s < cap; ++s) {
-                const int e = l.contents[s];
-                if (e < 0) continue;
+            for (int s = cap - l.borrowed; s < cap;) {
+                const int e0 = l.contents[s];
+                if (e0 < 0) { ++s; continue; }
+                int cnt = 1;
+                while (s + cnt < cap && l.contents[s + cnt] == e0 + cnt) ++cnt;
                 for (Matrix *mat : {&l.gate, &l.up, &l.down}) {
                     const size_t stride = mat->t->nb[2];
                     char *dst = mat->gpu.ptr + size_t(s) * stride;
-                    if (cudaMemcpyAsync(dst, mat->host_expert(e), stride, cudaMemcpyHostToDevice,
+                    if (cudaMemcpyAsync(dst, mat->host_expert(e0), size_t(cnt) * stride, cudaMemcpyHostToDevice,
                                         prefill_dma_stream) != cudaSuccess) {
                         cudaGetLastError();
                         const auto bank = mat->bank();
                         stream_dma_span_h2d<<<16, 256, 0, prefill_dma_stream>>>(
-                            bank.host + size_t(e) * bank.stride, reinterpret_cast<uint4 *>(dst), bank.stride);
+                            bank.host + size_t(e0) * bank.stride, reinterpret_cast<uint4 *>(dst), size_t(cnt) * bank.stride);
                         require_cuda(cudaPeekAtLastError());
                     }
                 }
+                s += cnt;
             }
             l.borrowed = 0;
         }
@@ -1472,7 +1729,7 @@ struct Split final : Experts {
         for (const auto &lp : layers) {
             if (!lp->dynamic()) continue;
             const int uncached_n = total - lp->dual_cap();
-            if (uncached_n > 0 && lp->ring_cap < uncached_n) return false;
+            if (uncached_n > 0 && lp->ring_cap[0] < uncached_n) return false;
         }
         return true;
     }
@@ -1511,8 +1768,16 @@ struct Split final : Experts {
         // The first slice is independent of routing. Start it before graph
         // setup and attention; ring_free still protects the previous chunk.
         if (!mapped_zero_ring) {
-            const auto first = make_ring_slice(next_dynamic_layer(-1), 0);
-            for (int m = 0; m < 3; ++m) issue_ring_dma_slice(first, m);
+            const int l0 = next_dynamic_layer(-1);
+            const auto first = make_ring_slice(l0, 0, 0);
+            for (int m = 0; m < 3; ++m) issue_ring_dma_slice(first, m, 0);
+            if (ring_banks == 2 && l0 >= 0) {
+                const int l1 = next_dynamic_layer(l0);
+                if (l1 >= 0) {
+                    const auto second = make_ring_slice(l1, 0, 1);
+                    for (int m = 0; m < 3; ++m) issue_ring_dma_slice(second, m, 1);
+                }
+            }
         }
     }
     void end_prefill() override {
@@ -1524,19 +1789,26 @@ struct Split final : Experts {
         if (prefill_dma_stream && !mapped_zero_ring) {
             cudaStreamSynchronize(prefill_dma_stream);
         }
-        return_borrowed_slots();
-        if (dual_seeded_any) {
-            sync_host_cache_from_gpu();
-            dual_seeded_any = false;
+        if (prefill_total_rows_ >= 2048 && !dual_seeded_any && seed_hot_slots_from_prefill_votes()) {
+            // Borrowed slots were filled directly with the hottest Prefill experts.
+        } else {
+            return_borrowed_slots();
+            if (dual_seeded_any) {
+                sync_host_cache_from_gpu();
+                dual_seeded_any = false;
+            }
         }
-        for (int m = 0; m < 3; ++m) {
-            ring_buf[m].replace(0);
-            ring_has_consumer[m] = false;
-        }
-        seg_count = 0;
+        prefill_total_rows_ = 0;
+        for (int m = 0; m < 3; ++m) ring_buf[m].replace(0);
+        for (int b = 0; b < kRingBanks; ++b)
+            for (int m = 0; m < 3; ++m)
+                ring_has_consumer[b][m] = false;
+        ring_banks = 1;
+        seg_count[0] = seg_count[1] = 0;
         for (auto &lp : layers) {
-            lp->ring_cap = 0;
-            for (auto &s : lp->ring_segs) s = {};
+            lp->ring_cap[0] = lp->ring_cap[1] = 0;
+            for (int b = 0; b < kRingBanks; ++b)
+                for (auto &s : lp->ring_segs[b]) s = {};
         }
         mapped_zero_ring = false;
         ring_expert_cap = 0;
@@ -1639,6 +1911,9 @@ struct Split final : Experts {
         const int cap_l = l.dual_cap();
         const bool is_dyn = l.dynamic();
         const bool seed_now = is_dyn && dual_seed_chunk;
+        if (is_dyn && l.seed_votes.ptr && prefill_total_rows_ >= 2048) {
+            accumulate_prefill_votes<<<1, 256, 0, stream>>>(ids_dev, count, l.seed_votes.ptr, total);
+        }
 
         if (!ext_q8) {
             pack_rows<<<dim3((width + 127) / 128, rows), 128, 0, stream>>>(
@@ -1698,8 +1973,12 @@ struct Split final : Experts {
         }
 
         const int uncached_n = total - cap_l;
-        if (uncached_n > 0 && l.ring_cap <= 0) throw std::runtime_error("Expert ring has no room for this layer");
-        const int num_subs = uncached_n > 0 ? (uncached_n + l.ring_cap - 1) / l.ring_cap : 1;
+        const bool ping_pong = (ring_banks == 2 && l.dyn_ord >= 0 &&
+                                l.ring_cap[0] >= uncached_n && l.ring_cap[1] >= uncached_n);
+        const int bank = ping_pong ? (l.dyn_ord & 1) : 0;
+        const int bcap = l.ring_cap[bank];
+        if (uncached_n > 0 && bcap <= 0) throw std::runtime_error("Expert ring has no room for this layer");
+        const int num_subs = uncached_n > 0 ? (uncached_n + bcap - 1) / bcap : 1;
         const bool grouped = (num_subs == 1 && prefill_group_chunks > 1);
         const int g_idx = grouped ? prefill_group_chunk_idx : 0;
         const bool first_in_layer = !grouped || (g_idx == 0);
@@ -1707,18 +1986,25 @@ struct Split final : Experts {
         if (grouped) prefill_group_chunk_idx = last_in_layer ? 0 : (g_idx + 1);
 
         for (int sub = 0; sub < num_subs; ++sub) {
-            const auto cur_sl = make_ring_slice(w.index, sub);
-            const auto nxt_sl = next_ring_slice(w.index, sub);
+            const auto cur_sl = make_ring_slice(w.index, sub, bank);
+            RingSlice nxt_sl{-1, -1, 0, 0};
+            if (ping_pong) {
+                const int nd1 = next_dynamic_layer(w.index);
+                const int nd2 = nd1 >= 0 ? next_dynamic_layer(nd1) : -1;
+                if (nd2 >= 0) nxt_sl = make_ring_slice(nd2, 0, bank);
+            } else {
+                nxt_sl = next_ring_slice(w.index, sub, 0);
+            }
             const int loc_lo = (sub == 0) ? 0 : (cap_l + cur_sl.rank_lo);
             const int loc_hi = cap_l + cur_sl.rank_hi;
             const int ring_loc_base = cap_l + cur_sl.rank_lo;
 
             if (first_in_layer) {
-                require_cuda(cudaStreamWaitEvent(stream, ring_ready[0], 0));
-                require_cuda(cudaStreamWaitEvent(stream, ring_ready[1], 0));
+                require_cuda(cudaStreamWaitEvent(stream, ring_ready[bank][0], 0));
+                require_cuda(cudaStreamWaitEvent(stream, ring_ready[bank][1], 0));
             }
 
-            launch_dual_gate_up(l, l.ring_segs[0], l.ring_segs[1],
+            launch_dual_gate_up(l, l.ring_segs[bank][0], l.ring_segs[bank][1],
                                 loc_lo, loc_hi, ring_loc_base,
                                 x_q8, ids_dev, rows, max_tiles, stream);
 
@@ -1732,21 +2018,21 @@ struct Split final : Experts {
             }
 
             if (last_in_layer) {
-                require_cuda(cudaEventRecord(ring_free[0], stream));
-                require_cuda(cudaEventRecord(ring_free[1], stream));
-                ring_has_consumer[0] = true;
-                ring_has_consumer[1] = true;
+                require_cuda(cudaEventRecord(ring_free[bank][0], stream));
+                require_cuda(cudaEventRecord(ring_free[bank][1], stream));
+                ring_has_consumer[bank][0] = true;
+                ring_has_consumer[bank][1] = true;
                 if (nxt_sl.layer >= 0) {
-                    issue_ring_dma_slice(nxt_sl, 0);
-                    issue_ring_dma_slice(nxt_sl, 1);
+                    issue_ring_dma_slice(nxt_sl, 0, bank);
+                    issue_ring_dma_slice(nxt_sl, 1, bank);
                 }
             }
 
             if (first_in_layer) {
-                require_cuda(cudaStreamWaitEvent(stream, ring_ready[2], 0));
+                require_cuda(cudaStreamWaitEvent(stream, ring_ready[bank][2], 0));
             }
 
-            launch_dual_down(l, l.ring_segs[2],
+            launch_dual_down(l, l.ring_segs[bank][2],
                              loc_lo, loc_hi, ring_loc_base, sub == 0,
                              ids_dev, weights_dev, rows, max_tiles, output, stream);
 
@@ -1763,10 +2049,10 @@ struct Split final : Experts {
             }
 
             if (last_in_layer) {
-                require_cuda(cudaEventRecord(ring_free[2], stream));
-                ring_has_consumer[2] = true;
+                require_cuda(cudaEventRecord(ring_free[bank][2], stream));
+                ring_has_consumer[bank][2] = true;
                 if (nxt_sl.layer >= 0) {
-                    issue_ring_dma_slice(nxt_sl, 2);
+                    issue_ring_dma_slice(nxt_sl, 2, bank);
                 }
             }
         }
@@ -2128,7 +2414,7 @@ struct Split final : Experts {
             require_cuda(cudaStreamIsCapturing(stream, &status));
             s.captures += status == cudaStreamCaptureStatusActive;
         }
-        if (s.dual_chunk_active && rows >= kDualMinPrefillRows) {
+        if (s.dual_chunk_active && (rows >= kDualMinPrefillRows || s.prefill_group_chunks > 1)) {
             w.used_dual = true;
             const auto *ext_q8 = t->src[5] ? static_cast<const block_q8_1 *>(t->src[5]->data) : nullptr;
             s.run_dual_prefill_layer(w, x, ids, weights, output, ext_q8, stream);

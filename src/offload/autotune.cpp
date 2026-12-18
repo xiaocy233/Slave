@@ -304,7 +304,10 @@ HardwareOffloadPlan plan_hardware_offload(
             if (local_phys.size() >= 2) phys_cap = int(local_phys.size());
         }
 #endif
-        plan.expert_threads = std::clamp(phys_cap >= 8 ? phys_cap : phys_cap - 1, 2, phys_cap);
+        // Leave 2 physical cores free on high-core NUMA sockets (host/CUDA thread + OS/driver)
+        // to eliminate spin-wait preemption convoys under host load.
+        const int target_workers = phys_cap >= 16 ? (phys_cap - 2) : (phys_cap >= 8 ? phys_cap : phys_cap - 1);
+        plan.expert_threads = std::clamp(target_workers, 2, phys_cap);
         plan.threads = 1;
     }
 

@@ -163,7 +163,7 @@ Tensor *Plan::mm(Tensor *w, Tensor *x) {
         ggml_backend_sched_set_tensor_backend(sched, out, devices.fast());
         return out;
     }
-    if ((!split || split->resident_slots() >= s.experts) && pass == Pass::Prefill && devices.gpu && !mem.host_buffer &&
+    if (pass == Pass::Prefill && devices.gpu && !mem.host_buffer &&
         w->type == GGML_TYPE_Q6_K &&
         w->buffer && !ggml_backend_buffer_is_host(w->buffer) &&
         ggml_is_matrix(w) && ggml_is_contiguous(w) && (w->ne[0] % 256) == 0 && (w->ne[1] % 4) == 0 &&

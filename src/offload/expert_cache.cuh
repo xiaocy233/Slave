@@ -195,8 +195,12 @@ __global__ void plan_expert_copies(CacheState cache, const int *ids, int rows, i
     const bool entry_budget = has_ctrl && s_ctrl.cpu_workers > 0 && cpu_cap > s_ctrl.cpu_workers;
     const int ctrl_cold_rows = (has_ctrl && s_ctrl.max_cpu_cold_rows >= 2 && cpu_cap > 0) ? 2 : 1;
     const int max_uses = entry_budget ? max(1, min(rows, cpu_cap)) : ctrl_cold_rows;
-    const bool candidate = cpu_cap && slot < 0 && used > 0 && used <= max_uses &&
-                           (entry_budget || !recent);
+    // Speculative Tail Quarantine: cold experts routed ONLY by speculative tail rows (row >= 2)
+    // are steered to CPU first and never allowed to evict hot resident slots or pollute frequency.
+    const bool used_core = first[e] < min(rows, 2) * top;
+    const bool tail_only_cold = (!predict && rows >= 3 && slot < 0 && used > 0 && !used_core);
+    const bool candidate = cpu_cap && slot < 0 && used > 0 &&
+                           ((used <= max_uses && (entry_budget || !recent)) || tail_only_cold);
     const int lane = e % 32, warp = e / 32;
     const unsigned mask = __ballot_sync(__activemask(), candidate);
     if (!lane) eligible[warp] = mask;
@@ -267,7 +271,7 @@ __global__ void plan_expert_copies(CacheState cache, const int *ids, int rows, i
     if (loads && (experts == 256 || experts == 512)) {
         uint64_t key = UINT64_MAX;
         if (miss)
-            key = (uint64_t(rows - used) << 32) | unsigned(first[e]);
+            key = (uint64_t(tail_only_cold ? 1 : 0) << 40) | (uint64_t(rows - used) << 32) | unsigned(first[e]);
         if (victim)
             key = (uint64_t(1) << 63) | (uint64_t(cache.frequency[e]) << 42) |
                   (uint64_t(unsigned(cache.last_use[e])) << 10) | unsigned(slot);
@@ -300,11 +304,13 @@ __global__ void plan_expert_copies(CacheState cache, const int *ids, int rows, i
         __syncthreads();
     }
     if (!predict && used) {
-        if (cache.slots[e] >= 0) {
+        if (cache.slots[e] >= 0 && (used_core || rows <= 2)) {
             cache.frequency[e] += used;
             cache.last_use[e] = *cache.epoch;
         }
-        cache.last_routed[e] = *cache.epoch;
+        if (used_core || rows <= 2) {
+            cache.last_routed[e] = *cache.epoch;
+        }
     }
 }
 

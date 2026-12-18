@@ -100,6 +100,12 @@ int Session::State::prefill(int prompt, int limit, const RoundModes &modes) {
 #endif
 #endif
     const int suffix = draft ? draft->shape.window - 1 : 0;
+    const bool cuda_head_rem =
+#ifdef QWENEDGE_HAS_CUDA
+        group_rows > 0;
+#else
+        false;
+#endif
     const PrefillSchedule schedule{
         .prompt = prompt,
         .chunk_rows = o.prefill_rows,
@@ -107,7 +113,8 @@ int Session::State::prefill(int prompt, int limit, const RoundModes &modes) {
         .minimum_tail = grouped_q8 ? kDualPrefillThreshold : std::max(kDualPrefillThreshold, suffix),
         .dense_prefix = bool(kv_ssd) || (group_rows != 0 && !grouped_q8),
         .short_prefix = short_prefix,
-        .draft_suffix = grouped_q8 ? suffix : 0};
+        .draft_suffix = grouped_q8 ? suffix : 0,
+        .head_remainder = cuda_head_rem};
     if (position < prompt) {
         const int first_len = schedule.at(position).rows;
         target->prefetch_inputs(position, std::span<const int>(history).subspan(position, first_len));
@@ -158,7 +165,8 @@ int Session::State::prefill(int prompt, int limit, const RoundModes &modes) {
         if (discard_stage || (will_seed_dflash && devices.gpu))
             target->release_prefill_plans();
         if (draft) {
-            const int last_len = grouped_q8 ? chunk_len : group.last_chunk();
+            const int last_len = grouped_q8 ? chunk_len
+                               : (cuda_head_rem && chunk_len > step ? step : group.last_chunk());
             seed_draft(prompt, next_pos - last_len, chunk.last(last_len), discard_stage);
         }
         report_memory("prefill");
