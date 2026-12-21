@@ -8,6 +8,7 @@ static __thread struct {
     uint64_t value;
     id<MTLBuffer> counter;
     size_t offset;
+    int wait_count;
 } sm_expert_scope;
 void sm_expert_scope_begin(id<MTLCommandQueue> queue, NSMutableArray *submitted, id<MTLCommandBuffer> cb) {
     sm_expert_scope.queue=queue;
@@ -15,6 +16,7 @@ void sm_expert_scope_begin(id<MTLCommandQueue> queue, NSMutableArray *submitted,
     sm_expert_scope.last=cb;
     sm_expert_scope.dependency=nil;
     sm_expert_scope.counter=nil;
+    sm_expert_scope.wait_count=0;
 }
 void sm_expert_scope_submit(id<MTLCommandBuffer> cb) {
     sm_hoststep_submit(cb,sm_expert_scope.dependency,sm_expert_scope.value,
@@ -36,19 +38,27 @@ void sm_expert_event_wait(ggml_metal_encoder_t e, id<MTLSharedEvent> event, uint
     if (!sm_expert_scope.queue) { qwenedge_metal_event(e,event,value,false); return; }
     [e->obj endEncoding];
     [e->obj release];
+    ++sm_expert_scope.wait_count;
+    const bool keep_same_cb = (sm_expert_scope.wait_count % 10) != 0;
     if (host_wait && counter) {
         // An independent keepalive can run ahead of the producer and
         // consume its entire bound before the CPU even sees the request.
         // Only gate the spin. QKV and resident experts can still overlap I/O.
         if (publication) [e->qwenedge_cb encodeWaitForEvent:publication value:value];
         id<MTLComputeCommandEncoder> spin=[e->qwenedge_cb computeCommandEncoder];
-        const uint32_t args[]={ (uint32_t)value, 1u<<16 };
+        const uint32_t args[]={ (uint32_t)value, keep_same_cb ? (1u<<17) : (1u<<16) };
         [spin setComputePipelineState:host_wait];
         [spin setBuffer:counter offset:offset atIndex:0];
         [spin setBytes:args length:sizeof(args) atIndex:1];
         [spin setBuffer:counter offset:offset+256 atIndex:2];
         [spin dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(1,1,1)];
         [spin endEncoding];
+    }
+    if (keep_same_cb) {
+        [e->qwenedge_cb encodeWaitForEvent:event value:value];
+        e->obj=[[e->qwenedge_cb computeCommandEncoderWithDispatchType:
+            e->qwenedge_concurrent ? MTLDispatchTypeConcurrent : MTLDispatchTypeSerial] retain];
+        return;
     }
     // Host submission waits for publication even if the bounded spin expires.
     sm_expert_scope_submit(e->qwenedge_cb);

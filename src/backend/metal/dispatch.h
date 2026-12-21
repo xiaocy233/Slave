@@ -76,7 +76,9 @@ enum qwenedge_metal_op {
     SM_KV_READY,
     SM_SSD_QSA_SCORES,
     SM_SSD_QSA_TILED,
-    SM_SSD_UNPACK_PLANES
+    SM_SSD_UNPACK_PLANES,
+    SM_EXPERT_PREATTN,
+    SM_KV_PREF_PUBLISH
 };
 #define QWENEDGE_METAL_TAG 0x534d544c
 #define QWENEDGE_EXPERT_PLANE_TAG 0x53504c31
@@ -94,6 +96,8 @@ struct sm_kv_events *sm_kv_create(void);
 void sm_kv_free(struct sm_kv_events *);
 void sm_kv_begin(struct sm_kv_events *, uint32_t layers, bool sparse_verify);
 bool sm_kv_published(struct sm_kv_events *, uint32_t layer);
+bool sm_kv_published_now(struct sm_kv_events *, uint32_t layer);
+bool sm_kv_pref_published(struct sm_kv_events *, uint32_t layer);
 void sm_kv_ready(struct sm_kv_events *, uint32_t layer);
 void qwenedge_metal_encode(struct ggml_metal_encoder *, const struct ggml_tensor *,
                         const struct ggml_metal_buffer_id *);

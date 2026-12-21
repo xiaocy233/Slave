@@ -154,6 +154,7 @@ int Session::State::prefill(int prompt, int limit, const RoundModes &modes) {
         if (sampling_buffer)
             sampler.prepare_target(device_sampler.input, std::span<const int>(history).first(next_pos), {}, 0);
 #endif
+        if (split) split->set_prefill_tokens(chunk);
         next = target->run(Pass::Prefill, position, rollback, chunk).at(0);
         if (last_chunk && o.sampling.needs_logits()) next = sample_row(0, next);
         report_memory("prefill-target");

@@ -36,6 +36,8 @@ class KvWriteback {
     bool fits(size_t n) const { return n <= limit_; }
 
     const uint8_t *lookup(uint32_t layer, uint32_t page) const {
+        if (latest_.empty())
+            return nullptr;
         const auto it = latest_.find(make_key(layer, page));
         if (it == latest_.end())
             return nullptr;

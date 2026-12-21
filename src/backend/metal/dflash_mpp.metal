@@ -202,9 +202,10 @@ kernel void sm_dflash_project_bf16(device bfloat *input [[buffer(0)]],
     }
 }
 
-template<bool Q6, uint Splits=1>
+template<bool Q6, uint Splits=1, bool Tiled=false>
 kernel void sm_project_planes(device bfloat *input [[buffer(0)]],device const uchar *weight [[buffer(1)]],
                                device float *output [[buffer(2)]],constant uint *a [[buffer(3)]],
+                               device const int *tiles [[buffer(4)]],
                                uint3 group [[threadgroup_position_in_grid]],ushort tid [[thread_index_in_threadgroup]],
                                ushort sg [[simdgroup_index_in_threadgroup]]){
     const uint K=a[0],N=a[1],rows=a[2],fullN=a[3],offset=a[4],row0=group.y*16,col0=group.x*32;
@@ -217,7 +218,9 @@ kernel void sm_project_planes(device bfloat *input [[buffer(0)]],device const uc
     auto sums=mm.template get_destination_cooperative_tensor<decltype(x),decltype(first),float>();
     for(ushort e=0;e<sums.get_capacity();++e)sums[e]=0;
     const auto coord=first.get_multidimensional_index(ushort(0));
-    const uint groups=K/32,source0=offset+col0,plane_row=source0%64+uint(coord[1]),chunk=uint(coord[0])/4;
+    const uint groups=K/32;
+    const uint source0=Tiled?(uint(tiles[group.x>>3])*256u+(group.x&7u)*32u):(offset+col0);
+    const uint plane_row=source0%64+uint(coord[1]),chunk=uint(coord[0])/4;
     const ulong padN=ulong((fullN+63)/64*64);
     device const uchar *c0=weight+(ulong(source0/64)*groups*64+plane_row)*(Q6?16:32);
     device const uchar *c1=weight+padN*K/2+(ulong(source0/64)*groups*64+plane_row)*8;
@@ -301,6 +304,8 @@ kernel void sm_project_q8_column(device const bfloat *input [[buffer(0)]],
 
 template [[host_name("sm_project_q6_planes")]] kernel decltype(sm_project_planes<true>) sm_project_planes<true>;
 template [[host_name("sm_project_q8_planes")]] kernel decltype(sm_project_planes<false>) sm_project_planes<false>;
+template [[host_name("sm_project_q6_planes_tiles")]] kernel decltype(sm_project_planes<true,1,true>) sm_project_planes<true,1,true>;
+template [[host_name("sm_project_q8_planes_tiles")]] kernel decltype(sm_project_planes<false,1,true>) sm_project_planes<false,1,true>;
 
 template [[host_name("sm_project_q8_planes_k4")]] kernel decltype(sm_project_planes<false,4>) sm_project_planes<false,4>;
 kernel void sm_project_planes_reduce4(device const float *partials [[buffer(0)]],

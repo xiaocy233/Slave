@@ -91,7 +91,7 @@ MetalSlotLayout slot_layout(const std::vector<ExpertMatrices> &weights, int cap,
             const int max_by_slots = std::max(1, max_pool_slots / std::max(1, s));
             // Keep 4-layer pools when initial slots > 80 so expand_for_decode retains full 256-slot headroom
             // (1024 / 4 = 256); use 8-layer strided pools on tighter budgets where decode cap <= 128.
-            const int target_group = s <= 80 ? 8 : 4;
+            const int target_group = s <= 112 ? 8 : 4;
             const int gsz = std::min(target_group, max_by_slots);
             const int npools = std::max(1, (int(b.size()) + gsz - 1) / gsz);
             const size_t base = layout.pools.size();

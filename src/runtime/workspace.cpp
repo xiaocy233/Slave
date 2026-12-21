@@ -87,6 +87,14 @@ ExpertWorkspace Session::State::measure_expert_graphs(Experts *ex,
 #else
         false;
 #endif
+    const bool metal_shared_decode =
+#ifdef QWENEDGE_HAS_METAL
+        devices.gpu && !tree_dflash && !modes.split_proposal && !modes.joined_round && (ex || kv_ssd) &&
+        !target->memory.host_buffer;
+#else
+        false;
+#endif
+    size_t verify_shared_max = 0, seed_shared_max = 0;
     for (int n = 1; n <= verify_rows; ++n) {
         if (spec_io_bkt && verify_rows == 8 && n != 1 && n != 2 && n != 4 && n != 8)
             continue;
@@ -105,10 +113,18 @@ ExpertWorkspace Session::State::measure_expert_graphs(Experts *ex,
             bytes.decode += target->measure_graph(Pass::VerifyKnown, n, ex, draft.get());
         } else {
             auto *joined = modes.joined_round && n > 1 ? draft.get() : nullptr;
-            bytes.decode += target->measure_graph(Pass::Verify, n, ex, joined);
+            const size_t v_bytes = target->measure_graph(Pass::Verify, n, ex, joined);
+            if (metal_shared_decode && n <= 8) verify_shared_max = std::max(verify_shared_max, v_bytes);
+            else bytes.decode += v_bytes;
         }
-        if (draft) cached_seed += draft_bytes(mtp ? Pass::MtpSeed : Pass::Inject, n);
+        if (draft) {
+            const size_t s_bytes = draft_bytes(mtp ? Pass::MtpSeed : Pass::Inject, n);
+            if (metal_shared_decode && !mtp && n <= 8) seed_shared_max = std::max(seed_shared_max, s_bytes);
+            else cached_seed += s_bytes;
+        }
     }
+    if (verify_shared_max) bytes.decode += verify_shared_max + (size_t{1} << 20);
+    if (seed_shared_max) cached_seed += seed_shared_max + (size_t{1} << 20);
     bytes.decode += cached_seed;
     if (mtp && !modes.joined_round) {
         bytes.decode += draft_bytes(Pass::MtpFirst, 1);
@@ -150,8 +166,10 @@ ExpertWorkspace Session::State::measure_expert_graphs(Experts *ex,
     }
     auto count_state = [&](const Memory &m) {
         bytes.unallocated_state += m.planned_fast_bytes;
-        bytes.state += m.planned_fast_bytes ? m.planned_fast_bytes
-                                            : (m.fast_buffer ? ggml_backend_buffer_get_size(m.fast_buffer.get()) : 0);
+        const size_t feat = m.feature_buffer ? ggml_backend_buffer_get_size(m.feature_buffer.get()) : 0;
+        bytes.state += m.planned_fast_bytes
+                           ? m.planned_fast_bytes
+                           : ((m.fast_buffer ? ggml_backend_buffer_get_size(m.fast_buffer.get()) : 0) + feat);
     };
     count_state(target->memory);
     if (draft) count_state(draft->memory);
@@ -254,10 +272,18 @@ int Session::State::prepare_prefill(int prompt, int limit) {
 #ifdef QWENEDGE_HAS_METAL
     // A reset need not repack the expert pool until the next prompt needs
     // more than the small-row workspace reserved by the decoder.
-    if (split && reuse_small_expert_pool() && total_new_rows > 64) {
+    const bool need_feat_grow =
+        target->memory.cur_feature_rows > 0 &&
+        target->memory.cur_feature_rows < target->memory.prefill_feature_rows &&
+        total_new_rows > target->memory.cur_feature_rows;
+    if (split && reuse_small_expert_pool() && (total_new_rows > 64 || need_feat_grow)) {
         release_plans();
         split->shrink_for_prefill();
         if (kv_ssd && kv_ssd->metal()) kv_ssd->shrink_metal_hot_for_prefill(devices);
+    }
+    if (need_feat_grow) {
+        release_plans();
+        target->memory.resize_features(devices, target->memory.prefill_feature_rows);
     }
 #endif
 #endif
@@ -293,6 +319,11 @@ void Session::State::prepare_decode(int end, const RoundModes &modes, int resume
     }
 #ifdef QWENEDGE_HAS_METAL
     if (split && devices.gpu) {
+        const int dec_feat_rows = std::max(width + 1, 16);
+        if (deferred_rows == 0 && target->memory.cur_feature_rows > dec_feat_rows) {
+            release_plans();
+            target->memory.resize_features(devices, dec_feat_rows);
+        }
         size_t extra_state_bytes = 0;
         if (grow_q4_context && target->memory.capacity > 0 && target->memory.capacity < o.context) {
             const int needed_ctx = int(std::min<int64_t>(o.context, int64_t(end) + width));
@@ -336,7 +367,8 @@ void Session::State::prepare_decode(int end, const RoundModes &modes, int resume
                     d_in.ssd_rand_gbps = loaded_profile.hardware.ssd_rand_gbps;
                 }
                 const auto d_plan = solve_metal_decode_kv(d_in);
-                // Hysteresis: only reallocate v.hot when gaining >= 128 MiB of hot KV cache.
+                // Hysteresis: only reallocate v.hot when growing by >= 128 MiB so warm prefill
+                // hot KV is preserved without post-prefill shrink churn.
                 if (d_plan.kv_host_mb >= int(cur_host_mb) + 128) {
                     release_plans();
                     kv_resized = kv_ssd->resize_metal_hot(devices, size_t(d_plan.kv_host_mb) << 20);

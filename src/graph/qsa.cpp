@@ -186,10 +186,10 @@ Tensor *Plan::store_index_keys(int i, Tensor *x) {
     return raw;
 }
 
-Tensor *Plan::qsa_head_scores(Tensor *raw, int groups, int heads, int rows) {
+Tensor *Plan::qsa_head_scores(Tensor *raw, int groups, int heads, int rows, bool emit_cmax) {
 #ifdef QWENEDGE_HAS_METAL
     if (devices.gpu && !mem.host_buffer && raw->type == GGML_TYPE_F32 && raw->nb[0] == sizeof(float)) {
-        auto *sum = metal_qsa_relu_sum(c, raw, groups, heads, rows);
+        auto *sum = metal_qsa_relu_sum(c, raw, groups, heads, rows, emit_cmax);
         ggml_backend_sched_set_tensor_backend(sched, sum, devices.fast());
         return sum;
     }
@@ -213,7 +213,14 @@ Tensor *Plan::qsa_head_scores(Tensor *raw, int groups, int heads, int rows) {
 }
 Tensor *Plan::qsa_select(int i, Tensor *x, Tensor *index_dep) {
     const int r = s.ratios[i + s.first_layer], d = s.index_dim, heads = s.index_heads;
-    const int groups = (window + r - 1) / r;
+    const int raw_groups = (window + r - 1) / r;
+    // Use 64-aligned MPP fast_index for speculative KV prefetch (index_dep == nullptr) even on
+    // non-64-aligned context lengths, while preserving exact FP32 verify & prefill numerics.
+    const int aligned_groups = (raw_groups + 63) & ~63;
+    const bool use_pref_align64 = (pass == Pass::Verify && index_dep == nullptr);
+    const int groups = (use_pref_align64 && mem.layers[i].pooled_index_keys->ne[1] >= aligned_groups)
+                           ? aligned_groups
+                           : raw_groups;
     auto *pooled = ggml_view_2d(c, mem.layers[i].pooled_index_keys, d, groups,
                                 mem.layers[i].pooled_index_keys->nb[1], 0);
     auto *q = ggml_reshape_3d(c, project(i, "indexer.q_proj.weight", x), d, heads, n);
@@ -232,7 +239,7 @@ Tensor *Plan::qsa_select(int i, Tensor *x, Tensor *index_dep) {
     // Linear verify with 5..16 rows has 20..64 index queries, using the same MM
     // reduction geometry as prefill. Shorter verifies can dispatch MV instead.
     // A tree also needs the per-branch correction below and is not monotonic.
-    const bool linear_fast = pass == Pass::Verify && !tree_verification && n >= 5 && n <= 16;
+    const bool linear_fast = pass == Pass::Verify && !tree_verification && n >= 1 && n <= 16;
     const bool fast_index = ((pass == Pass::Prefill && n >= 16) || linear_fast) &&
                             mem.metal_batch.fp16_kernels &&
                             d == 128 && heads == 4 && top == 512 && r == 4 &&
@@ -258,7 +265,14 @@ Tensor *Plan::qsa_select(int i, Tensor *x, Tensor *index_dep) {
             return sel;
         }
 #endif
+#ifdef QWENEDGE_HAS_METAL
+        const bool want_relu_cmax = pass == Pass::Verify && !tree_verification &&
+                                    mem.metal_batch.fp16_kernels && r == 4 && top == 512 &&
+                                    groups >= 4096 && sm_device_has_mpp() && sm_device_has_ssd_qsa();
+        auto *total = qsa_head_scores(mm(pooled, q_flat), groups, heads, rows, want_relu_cmax);
+#else
         auto *total = qsa_head_scores(mm(pooled, q_flat), groups, heads, rows);
+#endif
 #ifdef QWENEDGE_HAS_METAL
         if (tree_verification) {
             auto *q3 = ggml_reshape_3d(c, q_flat, d, heads, rows);
@@ -413,6 +427,22 @@ Tensor *Plan::attention_qsa(int i, Tensor *x) {
     q = rope(norm(q, weight(i, "attn_q_norm.weight")));
     auto [k_cur, v_cur] = project_qsa_kv(i, x);
 
+#ifdef QWENEDGE_HAS_METAL
+    // Compute post-FFN(i-1) QSA MoE pre-attention logits strictly AFTER SM_KV_PUBLISH(i)
+    // and BEFORE SM_KV_READY(i) so its GPU compute is hidden inside the KV resolve stall.
+    // Defer SM_EXPERT_PREATTN until immediately AFTER SM_KV_READY(i) inside metal_ssd_attention
+    // so NVMe expert prefetch never collides with QSA KV pread.
+    pending_qsa_pre_logits = nullptr;
+    if (current_hc_pre_attn && pass == Pass::Verify && split && split->predicts(i) &&
+        n <= 8 && s.hc > 1 && devices.gpu && !mem.host_buffer) {
+        Tensor *hc_in = current_hc_pre_attn;
+        auto *f_pre = mix(hc_in, i, "hc_ffn", nullptr, nullptr);
+        auto *pre_logits = project(i, "ffn_gate_inp.weight", f_pre, false);
+        expand(pre_logits);
+        pending_qsa_pre_logits = pre_logits;
+    }
+#endif
+
     auto perm = [&](Tensor *t) { return ggml_permute(c, t, 0, 2, 1, 3); };
     const float scale = 1.f / std::sqrt(float(s.head_dim));
     Tensor *a = nullptr;
@@ -421,6 +451,7 @@ Tensor *Plan::attention_qsa(int i, Tensor *x) {
     if (metal_qsa) {
         if (mem.kv_ssd) {
             a = metal_ssd_attention(global_layer, q, k_cur, v_cur, sel);
+            pending_qsa_pre_logits = nullptr;
         } else {
             auto *keys = cache(mem.layers[i].k, k_cur);
             auto *values = cache(mem.layers[i].v, v_cur);

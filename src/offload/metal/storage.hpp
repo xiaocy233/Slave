@@ -26,6 +26,7 @@
 #include <numeric>
 #include <pthread/qos.h>
 #include <sys/mman.h>
+#include <sys/uio.h>
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
 #include <thread>
@@ -84,6 +85,45 @@ class ShardFiles {
         }
         return true;
     }
+
+    bool read_aligned_v3(int shard, size_t offset, void *d0, size_t l0, void *d1, size_t l1, void *d2, size_t l2) {
+        if (shard < 0 || size_t(shard) >= shards.size()) return false;
+        const auto &fds = shards[shard].fds;
+        const int slot = int(rr.fetch_add(1, std::memory_order_relaxed) % fds_per_shard);
+        const int fd = fds[slot] >= 0 ? fds[slot] : fds[0];
+        struct iovec iov[3] = {{d0, l0}, {d1, l1}, {d2, l2}};
+        size_t total = l0 + l1 + l2;
+        size_t done = 0;
+        while (done < total) {
+            int start = 0;
+            size_t rem = done;
+            while (start < 3 && rem >= iov[start].iov_len) {
+                rem -= iov[start].iov_len;
+                ++start;
+            }
+            struct iovec cur[3];
+            int cnt = 0;
+            for (int k = start; k < 3; ++k) {
+                cur[cnt].iov_base = static_cast<char *>(iov[k].iov_base) + (k == start ? rem : 0);
+                cur[cnt].iov_len  = iov[k].iov_len - (k == start ? rem : 0);
+                ++cnt;
+            }
+            ssize_t n = preadv(fd, cur, cnt, off_t(offset + done));
+            if (n > 0) done += size_t(n);
+            else if (n == 0 || errno != EINTR) return false;
+        }
+        return true;
+    }
+
+    bool read_aligned(int shard, size_t offset, void *dst, size_t bytes) {
+        if (bytes == 0) return true;
+        if (shard < 0 || size_t(shard) >= shards.size()) return false;
+        const auto &fds = shards[shard].fds;
+        const int slot = int(rr.fetch_add(1, std::memory_order_relaxed) % fds_per_shard);
+        const int fd = fds[slot] >= 0 ? fds[slot] : fds[0];
+        return pread_full(fd, static_cast<char *>(dst), bytes, offset);
+    }
+    const std::string &path_of(int shard) const { return shards.at(size_t(shard)).path; }
 
     bool read(int shard, size_t offset, void *dst, size_t bytes) {
         if (bytes == 0) return true;
@@ -316,6 +356,9 @@ struct Layer {
     Arena arena_ctx;
     Buffer resident_buf;
     Matrix gate, up, down;
+    int v2_shard = -1;
+    uint64_t v2_offset = 0, v2_stride = 0;
+    uint32_t v2_gate_bytes = 0, v2_up_bytes = 0, v2_down_bytes = 0;
     Tensor *staging_gate = nullptr, *staging_up = nullptr, *staging_down = nullptr;
     std::vector<int> cold_rank;
     std::vector<ColdSpan> cold_spans;
@@ -323,13 +366,55 @@ struct Layer {
     std::vector<int> slots, lookup;
     std::vector<uint32_t> prefill_hits;
     std::vector<int> frequency, last_use, last_routed;
+    std::vector<float> lrfu_score, lrfu_slow, lrfu_prior;
+    bool lrfu_seeded = false;
     std::vector<int> scratch_victims;
     std::vector<Transfer> demand_transfers, prefetch_transfers;
     int epoch = 0;
+    int pa_last_exps[4]{};
+    int pa_last_cnt = 0;
+    int pa_suppressed = 0;
+    float pa_ema_hits = 0.0f;
+    float pa_ema_sent = 0.0f;
     std::mutex prefetch_mtx;
     std::condition_variable prefetch_cv;
     bool prefetch_busy = false;
+    std::atomic<bool> prefetch_busy_fast{false};
     sm_expert_job job{};
+
+    void load_expert_v2(ShardFiles &files, int expert, int slot) const {
+        char *g_dst = static_cast<char *>(gate.resident->data) + size_t(slot) * v2_gate_bytes;
+        char *u_dst = static_cast<char *>(up.resident->data)   + size_t(slot) * v2_up_bytes;
+        char *d_dst = static_cast<char *>(down.resident->data) + size_t(slot) * v2_down_bytes;
+        const size_t off = v2_offset + size_t(expert) * v2_stride;
+        if (((v2_gate_bytes | v2_up_bytes | v2_down_bytes) & 4095u) == 0 &&
+            ((reinterpret_cast<uintptr_t>(g_dst) | reinterpret_cast<uintptr_t>(u_dst) | reinterpret_cast<uintptr_t>(d_dst)) & 4095u) == 0) {
+            if (files.read_aligned_v3(v2_shard, off, g_dst, v2_gate_bytes, u_dst, v2_up_bytes, d_dst, v2_down_bytes))
+                return;
+        }
+        struct AlignedV2Buf {
+            char *ptr = nullptr;
+            size_t cap = 0;
+            ~AlignedV2Buf() { std::free(ptr); }
+            char *ensure(size_t need) {
+                if (need <= cap) return ptr;
+                void *p = nullptr;
+                const size_t ncap = (need + 16383) & ~size_t(16383);
+                if (posix_memalign(&p, 16384, ncap) != 0) throw std::bad_alloc();
+                std::free(ptr);
+                ptr = static_cast<char *>(p);
+                cap = ncap;
+                return ptr;
+            }
+        };
+        thread_local AlignedV2Buf tls;
+        char *buf = tls.ensure(v2_stride);
+        if (!files.read_aligned(v2_shard, off, buf, v2_stride))
+            throw std::runtime_error("Failed reading expert plane v2 cache");
+        std::memcpy(g_dst, buf, v2_gate_bytes);
+        std::memcpy(u_dst, buf + v2_gate_bytes, v2_up_bytes);
+        std::memcpy(d_dst, buf + v2_gate_bytes + v2_up_bytes, v2_down_bytes);
+    }
 
     bool is_prefetch_busy() {
         std::lock_guard lock(prefetch_mtx);
@@ -491,8 +576,33 @@ class PrefetchWorker {
     std::mutex mtx;
     std::condition_variable cv;
     Layer *pending_layer = nullptr;
+    std::vector<Layer *> pending_batch;
     std::atomic<bool> active{false};
     bool stopping = false;
+
+    struct BatchTask {
+        Layer *layer;
+        Transfer tr;
+    };
+    struct BatchCtx {
+        ShardFiles &files;
+        const BatchTask *items;
+    };
+    static void copy_batch_item(void *opaque, size_t task) {
+        auto &ctx = *static_cast<BatchCtx *>(opaque);
+        const auto &it = ctx.items[task];
+        Layer &l = *it.layer;
+        if (l.v2_shard >= 0) {
+            l.load_expert_v2(ctx.files, it.tr.expert, it.tr.slot);
+        } else {
+            l.gate.load_slot(ctx.files, it.tr.expert, it.tr.slot);
+            l.up.load_slot(ctx.files, it.tr.expert, it.tr.slot);
+            l.down.load_slot(ctx.files, it.tr.expert, it.tr.slot);
+        }
+        if (l.gpu_lookup) {
+            __atomic_store_n(&l.gpu_lookup[it.tr.expert], it.tr.slot, __ATOMIC_RELEASE);
+        }
+    }
 
     struct CopyCtx {
         ShardFiles &files;
@@ -506,30 +616,60 @@ class PrefetchWorker {
         Matrix *m = (part == 0) ? &l.gate : (part == 1) ? &l.up : &l.down;
         m->load_slot(ctx.files, tr.expert, tr.slot);
     }
+    static void copy_expert_v2(void *opaque, size_t task) {
+        auto &ctx = *static_cast<CopyCtx *>(opaque);
+        const auto &tr = ctx.layer.prefetch_transfers[task];
+        ctx.layer.load_expert_v2(ctx.files, tr.expert, tr.slot);
+        if (ctx.layer.gpu_lookup) {
+            __atomic_store_n(&ctx.layer.gpu_lookup[tr.expert], tr.slot, __ATOMIC_RELEASE);
+        }
+    }
+    static void complete_layer_prefetch(Layer &l) {
+        {
+            std::lock_guard plock(l.prefetch_mtx);
+            if (l.gpu_lookup) {
+                std::atomic_thread_fence(std::memory_order_release);
+                for (const auto &tr : l.prefetch_transfers)
+                    l.gpu_lookup[tr.expert] = tr.slot;
+                std::atomic_thread_fence(std::memory_order_release);
+            }
+            l.prefetch_busy = false;
+            l.prefetch_busy_fast.store(false, std::memory_order_release);
+        }
+        l.prefetch_cv.notify_all();
+    }
     void loop() {
         pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
         std::unique_lock lock(mtx);
         for (;;) {
-            cv.wait(lock, [this] { return pending_layer != nullptr || stopping; });
-            if (stopping && !pending_layer) return;
+            cv.wait(lock, [this] { return pending_layer != nullptr || !pending_batch.empty() || stopping; });
+            if (stopping && !pending_layer && pending_batch.empty()) return;
             Layer *l = pending_layer;
             pending_layer = nullptr;
+            std::vector<Layer *> batch;
+            if (!l && !pending_batch.empty()) batch.swap(pending_batch);
             active.store(true, std::memory_order_relaxed);
             lock.unlock();
 
-            CopyCtx ctx{files, *l};
-            io_pool.run(l->prefetch_transfers.size() * 3, copy_matrix, &ctx);
-            {
-                std::lock_guard plock(l->prefetch_mtx);
-                if (l->gpu_lookup) {
-                    std::atomic_thread_fence(std::memory_order_release);
-                    for (const auto &tr : l->prefetch_transfers)
-                        l->gpu_lookup[tr.expert] = tr.slot;
-                    std::atomic_thread_fence(std::memory_order_release);
+            if (l) {
+                CopyCtx ctx{files, *l};
+                if (l->v2_shard >= 0)
+                    io_pool.run(l->prefetch_transfers.size(), copy_expert_v2, &ctx);
+                else
+                    io_pool.run(l->prefetch_transfers.size() * 3, copy_matrix, &ctx);
+                complete_layer_prefetch(*l);
+            } else if (!batch.empty()) {
+                std::vector<BatchTask> tasks;
+                for (Layer *bl : batch)
+                    for (const auto &tr : bl->prefetch_transfers)
+                        tasks.push_back({bl, tr});
+                if (!tasks.empty()) {
+                    BatchCtx bctx{files, tasks.data()};
+                    io_pool.run(tasks.size(), copy_batch_item, &bctx);
                 }
-                l->prefetch_busy = false;
+                for (Layer *bl : batch)
+                    complete_layer_prefetch(*bl);
             }
-            l->prefetch_cv.notify_all();
             lock.lock();
             active.store(false, std::memory_order_relaxed);
         }
@@ -537,8 +677,6 @@ class PrefetchWorker {
 
   public:
     explicit PrefetchWorker(ShardFiles &f) : files(f), io_pool(6, 0) {
-        // The loop locks mtx and reads the queue flags. Start it only after
-        // every member has been initialized (worker is declared before mtx).
         worker = std::thread([this] { loop(); });
     }
     ~PrefetchWorker() {
@@ -552,14 +690,33 @@ class PrefetchWorker {
     bool is_idle() {
         if (active.load(std::memory_order_relaxed)) return false;
         std::lock_guard lock(mtx);
-        return pending_layer == nullptr && !active.load(std::memory_order_relaxed);
+        return pending_layer == nullptr && pending_batch.empty() && !active.load(std::memory_order_relaxed);
+    }
+    bool can_submit() {
+        std::lock_guard lock(mtx);
+        return pending_layer == nullptr && pending_batch.empty();
+    }
+    bool submit_batch(std::vector<Layer *> batch) {
+        if (batch.empty()) return false;
+        {
+            std::lock_guard lock(mtx);
+            if (pending_layer != nullptr || !pending_batch.empty() || active.load(std::memory_order_relaxed))
+                return false;
+            for (Layer *l : batch) {
+                std::lock_guard plock(l->prefetch_mtx);
+                l->prefetch_busy = true;
+                l->prefetch_busy_fast.store(true, std::memory_order_release);
+            }
+            pending_batch = std::move(batch);
+        }
+        cv.notify_one();
+        return true;
     }
     void submit(Layer &l) {
         if (l.prefetch_transfers.empty()) return;
         {
             std::unique_lock lock(mtx);
             if (pending_layer) {
-                // Wait if an earlier prefetch has not yet been picked up.
                 Layer *prev = pending_layer;
                 lock.unlock();
                 prev->wait_prefetch();
@@ -568,6 +725,7 @@ class PrefetchWorker {
             {
                 std::lock_guard plock(l.prefetch_mtx);
                 l.prefetch_busy = true;
+                l.prefetch_busy_fast.store(true, std::memory_order_release);
             }
             pending_layer = &l;
         }

@@ -43,6 +43,18 @@ Tensor *MetalExperts::begin(ggml_context *c, int i, Tensor *x, Tensor *ids, Tens
     return begin_predicted(c, i, x, ids, weights, nullptr, nullptr, nullptr);
 }
 
+Tensor *MetalExperts::preattn_predict(ggml_context *c, int i, Tensor *logits, bool immediate, Tensor *dep) {
+    if (i < 0 || i >= int(layers.size()) || !logits || !layers[i]->dynamic_cache) return nullptr;
+    auto &l = *layers.at(i);
+    if (!(logits->type == GGML_TYPE_F32 && logits->nb[0] == sizeof(float) && logits->nb[1] % sizeof(float) == 0) &&
+        !ggml_is_contiguous(logits)) {
+        logits = ggml_cont(c, logits);
+    }
+    Tensor *inputs[]{logits, dep};
+    return dispatch(c, l, SM_EXPERT_PREATTN, GGML_TYPE_I32, 1, 1, inputs, dep ? 2 : 1, hidden, top,
+                    1024 | (immediate ? 2048 : 0));
+}
+
 Tensor *MetalExperts::begin_predicted(ggml_context *c, int i, Tensor *x, Tensor *ids, Tensor *weights,
                         Tensor *prediction, Tensor *, Tensor *) {
     auto &l = *layers.at(i);

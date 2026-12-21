@@ -217,6 +217,14 @@ void Plan::kv_fence(int layer, bool publish, Tensor *storage, Tensor *dep) {
     expand(kv_event);
 }
 
+Tensor *Plan::kv_pref_fence(int layer, Tensor *storage, Tensor *dep, bool do_expand) {
+    auto &ssd = *mem.kv_ssd;
+    auto *ev = metal_kv_pref_publish(c, ssd.events(), ssd.metal_layer(layer).ordinal, storage, dep, kv_event);
+    ggml_backend_sched_set_tensor_backend(sched, ev, devices.fast());
+    if (do_expand) expand(ev);
+    return ev;
+}
+
 Tensor *Plan::dense_ssd_attention(Tensor *q, Tensor *keys, Tensor *values, float scale) {
     auto perm = [&](Tensor *t) { return ggml_permute(c, t, 0, 2, 1, 3); };
     const int span = int(keys->ne[2]);
@@ -247,57 +255,111 @@ Tensor *Plan::metal_ssd_attention(int layer, Tensor *q, Tensor *k, Tensor *v, Te
     const auto &view = mem.kv_ssd->metal_layer(layer);
     const int size = s.head_dim * s.kv_heads;
     const bool hybrid = model.architecture.graph == BlockGraph::Hybrid;
+    const bool q8 = mem.kv_ssd->is_q8();
     const bool rotate = pass == Pass::Prefill || hybrid;
     auto *bank = view.hot;
+    auto *scale_bank = view.hot_scales;
     // Siblings share a RoPE position but need distinct physical KV cells.
     auto *dest = tree_verification ? physical_positions : positions;
     if (rotate) {
         auto *&slot = kv_banks[view.ordinal % 2];
         if (!slot) {
-            slot = input(GGML_TYPE_F16, 2 * size, std::max(window, prefill_shape.bank_rows));
+            const int bank_rows = std::max(window, prefill_shape.bank_rows);
+            slot = input(q8 ? GGML_TYPE_I8 : GGML_TYPE_F16, 2 * size, bank_rows);
             // Host I/O can touch both banks until the end of this graph.
             ggml_set_output(slot);
             ggml_backend_sched_set_tensor_backend(sched, slot, devices.fast());
+            if (q8) {
+                auto *&sslot = kv_scale_banks[view.ordinal % 2];
+                sslot = input(GGML_TYPE_F32, 2 * s.kv_heads, bank_rows);
+                ggml_set_output(sslot);
+                ggml_backend_sched_set_tensor_backend(sched, sslot, devices.fast());
+            }
         }
         bank = slot;
+        scale_bank = kv_scale_banks[view.ordinal % 2];
     } else if (!kv_direct) {
         dest = ggml_view_1d(c, view.rows, n, 0);
     }
     if (q) expand(q);
-    auto *packed = ggml_concat(c, ggml_reshape_2d(c, k, size, n), ggml_reshape_2d(c, v, size, n), 0);
-    ggml_backend_sched_set_tensor_backend(sched, packed, devices.fast());
-    expand(packed);
-    if (!kv_direct && chunk_index == 0) kv_fence(layer, false, bank, sel ? sel : packed);
-    auto *updated = ggml_set_rows(c, bank, packed, dest);
-    ggml_backend_sched_set_tensor_backend(sched, updated, devices.fast());
-    expand(updated);
+    Tensor *packed = nullptr;
+    if (q8) {
+        expand(k);
+        expand(v);
+    } else {
+        packed = ggml_concat(c, ggml_reshape_2d(c, k, size, n), ggml_reshape_2d(c, v, size, n), 0);
+        ggml_backend_sched_set_tensor_backend(sched, packed, devices.fast());
+        expand(packed);
+    }
+    if (!kv_direct && chunk_index == 0) kv_fence(layer, false, bank, sel ? sel : (q8 ? k : packed));
+    if (pending_qsa_pre_logits && split && pass == Pass::Verify && chunk_index == 0) {
+        // Trigger QSA pre-attention expert prefetch after SM_KV_READY so it does not contend with KV SSD reads.
+        // Depend explicitly on kv_event so ggml never reorders SM_EXPERT_PREATTN before SM_KV_READY.
+        if (auto *pa = split->preattn_predict(c, layer - s.first_layer, pending_qsa_pre_logits,
+                                              /*immediate=*/true, kv_event)) {
+            ggml_backend_sched_set_tensor_backend(sched, pa, devices.fast());
+            expand(pa);
+        }
+        pending_qsa_pre_logits = nullptr;
+    }
+    Tensor *updated = nullptr;
+    Tensor *cache_dep = nullptr;
+    if (q8) {
+        auto *qk = ggml_view_2d(c, bank, size, bank->ne[1], bank->nb[1], 0);
+        auto *qv = ggml_view_2d(c, bank, size, bank->ne[1], bank->nb[1], size_t(size));
+        updated = metal_qsa_cache_q8(c, k, v, dest, qk, qv, scale_bank);
+        ggml_backend_sched_set_tensor_backend(sched, updated, devices.fast());
+        expand(updated);
+        cache_dep = updated;
+    } else {
+        updated = ggml_set_rows(c, bank, packed, dest);
+        ggml_backend_sched_set_tensor_backend(sched, updated, devices.fast());
+        expand(updated);
+    }
     if (!q) {
         // The final chunk executes attention and publishes the bank.
         GGML_ASSERT(pass == Pass::Prefill && !sel && chunk_index + 1 < chunk_count);
         return updated;
     }
-    const size_t head = s.head_dim * sizeof(ggml_fp16_t);
     const int64_t span = kv_direct || hybrid ? window
                          : sel               ? bank->ne[1]
                                              : std::min<int64_t>(bank->ne[1], s.index_budget);
-    auto plane = [&](size_t offset) {
-        return ggml_view_3d(c, updated, s.head_dim, s.kv_heads, span, head, bank->nb[1], offset);
-    };
-    auto *keys = plane(0), *values = plane(size * sizeof(ggml_fp16_t));
-    auto *a = metal_qsa_attention(q, keys, values, sel);
+    Tensor *keys = nullptr, *values = nullptr;
+    if (q8) {
+        const size_t head = size_t(s.head_dim);
+        keys = ggml_view_3d(c, bank, s.head_dim, s.kv_heads, span, head, bank->nb[1], 0);
+        values = ggml_view_3d(c, bank, s.head_dim, s.kv_heads, span, head, bank->nb[1], size_t(size));
+    } else {
+        const size_t head = s.head_dim * sizeof(ggml_fp16_t);
+        auto plane = [&](size_t offset) {
+            return ggml_view_3d(c, updated, s.head_dim, s.kv_heads, span, head, bank->nb[1], offset);
+        };
+        keys = plane(0);
+        values = plane(size * sizeof(ggml_fp16_t));
+    }
+    auto *a = metal_qsa_attention(q, keys, values, sel, q8 ? scale_bank : nullptr, cache_dep);
     if (rotate && chunk_index + 1 == chunk_count) kv_fence(layer, true, bank, a);
     return a;
 }
 
 // Resident planes and interleaved banks use the same kernels. The view
 // strides specify the layout, and only an archive remaps physical cell IDs.
-Tensor *Plan::metal_qsa_attention(Tensor *q, Tensor *keys, Tensor *values, Tensor *sel) {
+Tensor *Plan::metal_qsa_attention(Tensor *q, Tensor *keys, Tensor *values, Tensor *sel,
+                                  Tensor *scales, Tensor *cache_dep) {
     const float scale = 1.f / std::sqrt(float(s.head_dim));
     Tensor *a;
-    if (sel) {
-        const int logical = prefill_shape.long_prompt ? mem.capacity : window;
-        a = metal_qsa_sparse_attn(c, q, keys, values, sel, scale, prefill_scratch, nullptr, nullptr, logical);
-        if (pass == Pass::Prefill && a->op_params[6] == SM_QSA_SPARSE_ATTN && !a->op_params[8] &&
+    if (sel || scales) {
+        Tensor *active_sel = sel;
+        int logical = prefill_shape.long_prompt ? mem.capacity : window;
+        if (!active_sel) {
+            const int span = std::min(int(keys->ne[2]), s.index_budget);
+            active_sel = metal_qsa_dense_cells(c, positions, tree_rows, span);
+            ggml_backend_sched_set_tensor_backend(sched, active_sel, devices.fast());
+            logical = span;
+        }
+        a = metal_qsa_sparse_attn(c, q, keys, values, active_sel, scale, prefill_scratch,
+                                  scales, cache_dep, logical);
+        if (!scales && pass == Pass::Prefill && a->op_params[6] == SM_QSA_SPARSE_ATTN && !a->op_params[8] &&
             n >= 128 && s.head_dim == 256 && s.heads == 8 * s.kv_heads && sm_device_has_ssd_flash())
             a->op_params[11] = 1;
     } else if (model.architecture.graph == BlockGraph::Hybrid) {
@@ -322,7 +384,7 @@ Tensor *Plan::metal_qsa_attention(Tensor *q, Tensor *keys, Tensor *values, Tenso
         if (mem.kv_ssd && pass == Pass::Verify && !kv_direct && a->src[0]->op_params[9]) {
             kv_grouped = true;
             a->src[0]->op_params[12] = 1;
-        } else if (pass == Pass::Verify && window > 24576) {
+        } else if (pass == Pass::Verify && window > 24576 && !a->src[0]->op_params[13]) {
             metal_ssd_stage_verify(c, a->src[0], prefill_scratch);
         }
         ggml_backend_sched_set_tensor_backend(sched, a->src[0], devices.fast());

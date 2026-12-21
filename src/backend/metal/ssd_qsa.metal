@@ -182,7 +182,7 @@ kernel void sm_ssd_qsa_select_impl(device int *out [[buffer(0)]],
     }
     if (tid < 32) ids[4 * top + tid] = tid < visible % 4 ? int(4 * n + tid) : -1;
     device const ScoreT *p = score + ulong(row) * stride;
-    device const ScoreT *cmax = has_cmax ? (chunk_max + ulong(row) * (stride / 64)) : nullptr;
+    device const ScoreT *cmax = has_cmax ? (chunk_max + ulong(row) * ((stride + 63) / 64)) : nullptr;
     threadgroup atomic_uint hist[2048];
     threadgroup uint2 cutoff, warp[warps];
     threadgroup uint selected_count;

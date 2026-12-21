@@ -1,5 +1,6 @@
 #include "runner.hpp"
 #include "plan.hpp"
+#include "measure_backend.hpp"
 #include <algorithm>
 #include <optional>
 #ifdef QWENEDGE_HAS_METAL
@@ -19,7 +20,7 @@ void Runner::warmup(Devices &devices, Weights &model, const Shape &shape, int ro
 }
 
 Runner::~Runner() {
-    wait_ple_prefetch();
+    release_plans();
 }
 size_t Runner::measure_graph(Pass pass, int rows, Experts *ex, Runner *proposal) {
     std::optional<DraftContext> ctx;
@@ -36,7 +37,12 @@ void Runner::release_plans() {
     memory.pending_embeddings = {};
     memory.embedding_tokens.clear();
 #endif
+    if (shared_decode_buft && devices.gpu) ggml_backend_synchronize(devices.fast());
     plans.clear();
+    if (shared_decode_buft) {
+        qwenedge_shared_buft_free(shared_decode_buft);
+        shared_decode_buft = nullptr;
+    }
     recycled_prefill_sched.reset();
     recycled_prefill_nodes = 0;
     bucket = 0;
@@ -140,6 +146,10 @@ Plan &Runner::acquire_plan(Pass p, int pos, int rows, Runner *draft) {
 #endif
         if (devices.gpu) ggml_backend_synchronize(devices.fast());
         plans.clear();
+        if (shared_decode_buft) {
+            qwenedge_shared_buft_free(shared_decode_buft);
+            shared_decode_buft = nullptr;
+        }
         bucket = win;
     }
     if ((target.minimum_graph_window
@@ -216,9 +226,30 @@ Plan &Runner::acquire_plan(Pass p, int pos, int rows, Runner *draft) {
             reused = std::move(recycled_prefill_sched);
             recycled_prefill_nodes = 0;
         }
+        ggml_backend_buffer_type_t share_buft = nullptr;
+#ifdef QWENEDGE_HAS_METAL
+        const bool share_verify =
+            devices.gpu && !source && !memory.host_buffer && (split || memory.kv_ssd) &&
+            p == Pass::Verify && !draft && rows <= memory.slots && rows <= 8;
+        const bool share_inject =
+            devices.gpu && source && !memory.host_buffer &&
+            p == Pass::Inject && !draft && rows <= source->slots && rows <= 8;
+        if (share_verify || share_inject) {
+            if (!shared_decode_buft) {
+                const int max_r = std::min(8, share_verify ? memory.slots : source->slots);
+                const size_t max_bytes = std::max(measure_graph(p, max_r, split), measure_graph(p, rows, split));
+                if (max_bytes > 0) {
+                    shared_decode_buft = qwenedge_shared_buft_create(
+                        ggml_backend_get_default_buffer_type(devices.fast()),
+                        max_bytes + (size_t{1} << 20));
+                }
+            }
+            share_buft = shared_decode_buft;
+        }
+#endif
         plan = std::make_unique<Plan>(devices, model, target, shape, memory, source, split, p,
                                       rows, win, ctx ? &*ctx : nullptr, nullptr, std::move(reused),
-                                      capture_decode, layout);
+                                      capture_decode, layout, share_buft);
         ++builds;
     }
     return *plan;

@@ -87,4 +87,34 @@ inline std::filesystem::path cache_path(const std::string &source) {
 }
 // Prepare once per shard; readers only see atomically published complete files.
 void prepare_cache(const std::string &source);
+
+struct V2LayerSpec {
+    std::string gate_path, up_path, down_path;
+    uint64_t gate_offset = 0, up_offset = 0, down_offset = 0;
+    uint32_t gate_bytes = 0, up_bytes = 0, down_bytes = 0;
+    uint32_t n_experts = 0;
+};
+struct V2LayerEntry {
+    uint64_t file_offset = 0;
+    uint64_t expert_stride = 0;
+    uint32_t gate_bytes = 0;
+    uint32_t up_bytes = 0;
+    uint32_t down_bytes = 0;
+    uint32_t n_experts = 0;
+};
+struct V2Header {
+    char magic[16];
+    uint64_t source_bytes, mtime_sec, mtime_nsec;
+    uint32_t n_layers, page_align;
+    uint64_t total_file_bytes;
+    V2LayerEntry layers[128];
+};
+inline std::filesystem::path v2_cache_path(const std::string &source) {
+    const auto p = std::filesystem::path(source);
+    return p.parent_path() / ".qwenedge-expert-planes-v2" / (p.filename().string() + ".v2");
+}
+// Build/validate contiguous [gate||up||down] 16 KiB-aligned per-expert v2 cache from v1 planes.
+std::filesystem::path prepare_v2_cache(const std::string &primary_source,
+                                       const std::vector<V2LayerSpec> &specs,
+                                       V2Header &out_header);
 }

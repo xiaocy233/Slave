@@ -9,8 +9,9 @@ namespace qwenedge::native::kv {
 std::atomic<uint64_t> Archive::next_instance{0};
 
 Archive::Archive(Devices &devices, const std::string &dir, int cells, int archived_layers,
-     int total_layers, int gpu_mb, int host_mb, int batch_rows)
-    : max_cells(cells),
+     int total_layers, int gpu_mb, int host_mb, int batch_rows, QsaKvFormat format)
+    : kv_format(format),
+      max_cells(cells),
       max_batch_rows(std::max(1, batch_rows)),
       qsa_layers(std::max(1, archived_layers)),
       has_gpu(bool(devices.gpu)),
@@ -186,6 +187,10 @@ void Archive::clear() {
         std::fill(l->location.begin(), l->location.end(), -1);
         std::fill(l->referenced.begin(), l->referenced.end(), 0);
         l->clock_hand = 0;
+        if (!l->logical_scales.empty())
+            std::fill(l->logical_scales.begin(), l->logical_scales.end(), 0.0f);
+        if (!l->tail_scales.empty())
+            std::fill(l->tail_scales.begin(), l->tail_scales.end(), 0.0f);
 #ifdef QWENEDGE_HAS_CUDA
         std::fill(l->gpu_loc.begin(), l->gpu_loc.end(), -1);
         std::fill(l->gpu_tag.begin(), l->gpu_tag.end(), -1);

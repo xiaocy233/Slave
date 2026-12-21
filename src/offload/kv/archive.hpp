@@ -50,6 +50,7 @@ struct Archive {
         int il = 0;
         int head_dim = 0, kv_heads = 0, index_budget = 0;
         size_t kb = 0, vb = 0, cell_bytes = 0, stride = 0;
+        size_t scale_cell_bytes = 0, scale_stride = 0;
         size_t host_slots = 0;
         size_t persisted_pages = 0;
         uint32_t max_written_cell = 0;
@@ -57,6 +58,8 @@ struct Archive {
         SsdFile file;
         AlignedBytes hot, tail;
         uint8_t *hot_data = nullptr;
+        uint8_t *hot_scales_data = nullptr;
+        std::vector<float> logical_scales, tail_scales;
         int64_t tail_id = -1;
         bool tail_dirty = false;
 
@@ -128,6 +131,10 @@ struct Archive {
             if (demand)
                 referenced[slot] = 1;
             std::memcpy(hot_data + size_t(slot) * stride, ptr, stride);
+            if (scale_stride && hot_scales_data)
+                std::memcpy(hot_scales_data + size_t(slot) * scale_stride,
+                            reinterpret_cast<const uint8_t *>(logical_scales.data()) + size_t(page) * scale_stride,
+                            scale_stride);
         }
 
         void write_pages(uint32_t first, size_t count, uint8_t *ptr);
@@ -166,6 +173,7 @@ struct Archive {
     static std::atomic<uint64_t> next_instance;
     uint64_t instance_id = ++next_instance;
     std::filesystem::path dir_path;
+    QsaKvFormat kv_format = QsaKvFormat::F16;
     int max_cells = 0;
     int max_batch_rows = 128;
     int prefill_tile_cap = 16;
@@ -213,7 +221,8 @@ struct Archive {
 #endif
 
     Archive(Devices &devices, const std::string &dir, int cells, int archived_layers,
-         int total_layers, int gpu_mb, int host_mb, int batch_rows);
+         int total_layers, int gpu_mb, int host_mb, int batch_rows,
+         QsaKvFormat format = QsaKvFormat::F16);
 
     ~Archive();
 

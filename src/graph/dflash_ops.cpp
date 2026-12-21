@@ -76,9 +76,11 @@ void evaluate(ggml_tensor *out, int ith, int nth, void *) {
             const auto *logits = reinterpret_cast<const float *>(static_cast<const char *>(a->data) + row * a->nb[1]);
             std::vector<Pair> values;
             const auto *token_ids = b ? static_cast<const int32_t *>(b->data) : nullptr;
+            const bool tiled_ids = token_ids && out->op_params[13] == 256;
             for (int id = shard * width; id < std::min((shard + 1) * width, vocab); ++id)
                 if (std::isfinite(logits[id])) {
-                    int token = token_ids ? token_ids[id] : id;
+                    int token = tiled_ids ? (token_ids[id >> 8] * 256 + (id & 255))
+                                          : (token_ids ? token_ids[id] : id);
                     if (out->op_params[15] && id >= DFlashVocabulary::leading)
                         token += DFlashVocabulary::trailing - DFlashVocabulary::leading;
                     values.emplace_back(logits[id], token);
@@ -151,7 +153,7 @@ ggml_tensor *operation(ggml_context *c, qwenedge_metal_op kind, ggml_type type, 
 } // namespace
 
 ggml_tensor *dflash_tree(ggml_context *c, ggml_tensor *logits, ggml_tensor *hidden,
-                        ggml_tensor *pred, ggml_tensor *succ, ggml_tensor *request) {
+                        ggml_tensor *pred, ggml_tensor *succ, ggml_tensor *request, ggml_tensor *tiles) {
 #ifndef QWENEDGE_HAS_METAL
     throw std::runtime_error("DFlash tree selection currently requires Metal");
 #endif
@@ -161,10 +163,14 @@ ggml_tensor *dflash_tree(ggml_context *c, ggml_tensor *logits, ggml_tensor *hidd
     GGML_ASSERT(pred->type == GGML_TYPE_BF16 && succ->type == GGML_TYPE_BF16);
     GGML_ASSERT(ggml_is_contiguous(hidden) && ggml_is_contiguous(pred) && ggml_is_contiguous(succ));
     GGML_ASSERT(ggml_nbytes(request) == sizeof(DFlashTreeRequest));
-    auto *out = operation(c, SM_DFLASH_TREE, GGML_TYPE_I32, DFlashTreeWorkspace{}.bytes / 4, 1,
-                          {logits, hidden, pred, succ, request});
+    auto *out = tiles
+        ? operation(c, SM_DFLASH_TREE, GGML_TYPE_I32, DFlashTreeWorkspace{}.bytes / 4, 1,
+                    {logits, hidden, pred, succ, request, tiles})
+        : operation(c, SM_DFLASH_TREE, GGML_TYPE_I32, DFlashTreeWorkspace{}.bytes / 4, 1,
+                    {logits, hidden, pred, succ, request});
 #ifdef QWENEDGE_HAS_METAL
     out->op_params[7] = int(sm_dflash_selector_shards());
+    if (tiles) out->op_params[13] = 256;
 #endif
     return out;
 }
@@ -201,10 +207,13 @@ ggml_tensor *dflash_candidates(ggml_context *c, ggml_tensor *logits, int vocabul
                               ggml_tensor *token_ids, bool subset) {
     GGML_ASSERT(shards > 0 && (!subset || (!token_ids && vocabulary == DFlashVocabulary::columns)));
     GGML_ASSERT(vocabulary >= candidates && vocabulary <= logits->ne[0] && logits->type == GGML_TYPE_F32);
-    GGML_ASSERT(!token_ids || (token_ids->type == GGML_TYPE_I32 && token_ids->ne[0] >= vocabulary));
+    const bool tiled_ids = token_ids && token_ids->type == GGML_TYPE_I32 &&
+                           token_ids->ne[0] * 256 == vocabulary;
+    GGML_ASSERT(!token_ids || tiled_ids || (token_ids->type == GGML_TYPE_I32 && token_ids->ne[0] >= vocabulary));
     auto *t = operation(c, SM_DFLASH_CANDIDATES, GGML_TYPE_F32, shards * 2 * candidates, logits->ne[1],
                         token_ids ? std::initializer_list<ggml_tensor *>{logits, token_ids} : std::initializer_list<ggml_tensor *>{logits});
     t->op_params[7] = vocabulary;
+    t->op_params[13] = tiled_ids ? 256 : 0;
     t->op_params[15] = subset;
 #ifdef QWENEDGE_HAS_METAL
     t->op_params[8] = shards;

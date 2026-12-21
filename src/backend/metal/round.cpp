@@ -60,6 +60,15 @@ ggml_tensor *metal_kv_event(ggml_context *c, void *events, int ordinal, bool pub
     ggml_set_name(t, publish ? "kv_publish" : "kv_ready");
     return t;
 }
+ggml_tensor *metal_kv_pref_publish(ggml_context *c, void *events, int ordinal,
+                                   ggml_tensor *storage, ggml_tensor *dep, ggml_tensor *previous) {
+    auto *t = op(c, SM_KV_PREF_PUBLISH, GGML_TYPE_I32, 1, 1, 1,
+                 {storage, dep, previous});
+    t->op_params[7] = ordinal;
+    std::memcpy(t->op_params + 10, &events, sizeof(events));
+    ggml_set_name(t, "kv_pref_publish");
+    return t;
+}
 static constexpr int hc_packed_tag=0x48435031;
 static bool hc_pack_rows(int rows){return rows>=1 && rows<=8;}
 static void hc_pack_mark(ggml_tensor*t,int packed_words,int source_words){
@@ -256,14 +265,23 @@ ggml_tensor *metal_ssd_qsa_scores(ggml_context *c, ggml_tensor *pool, ggml_tenso
     }
     if (queries->type != GGML_TYPE_F16)
         queries = ggml_cast(c, queries, GGML_TYPE_F16);
-    return op(c, SM_SSD_QSA_SCORES, GGML_TYPE_F16, pool->ne[1], positions->ne[0], 1,
-              {pool, queries, positions, dependency});
+    const int64_t blocks = pool->ne[1];
+    const bool use_cmax = (blocks % 64 == 0);
+    auto *t = op(c, SM_SSD_QSA_SCORES, GGML_TYPE_F16,
+                 use_cmax ? (blocks + blocks / 64) : blocks,
+                 positions->ne[0], 1, {pool, queries, positions, dependency});
+    t->op_params[7] = int(blocks);
+    t->op_params[8] = use_cmax ? 1 : 0;
+    return t;
 }
-ggml_tensor *metal_qsa_relu_sum(ggml_context *c, ggml_tensor *scores, int groups, int heads, int rows) {
-    auto *t = op(c, SM_QSA_RELU_SUM, GGML_TYPE_F32, groups, rows, 1, {scores});
+ggml_tensor *metal_qsa_relu_sum(ggml_context *c, ggml_tensor *scores, int groups, int heads, int rows,
+                                bool emit_cmax) {
+    const int n_chunks = (emit_cmax && groups >= 4096) ? ((groups + 63) / 64) : 0;
+    auto *t = op(c, SM_QSA_RELU_SUM, GGML_TYPE_F32, groups + n_chunks, rows, 1, {scores});
     t->op_params[7] = groups;
     t->op_params[8] = heads;
     t->op_params[9] = rows;
+    t->op_params[10] = n_chunks;
     return t;
 }
 ggml_tensor *metal_qsa_select_cells(ggml_context *c, ggml_tensor *scores, ggml_tensor *positions,
@@ -353,8 +371,33 @@ ggml_tensor *metal_qsa_sparse_attn(ggml_context *c, ggml_tensor *q, ggml_tensor 
     }
     if (kv_scales) {
         GGML_ASSERT(k_cache->type == GGML_TYPE_I8 && v_cache->type == GGML_TYPE_I8);
-        const bool grouped = sm_device_has_qsa_group() && k_cache->ne[2] <= 24576;
-        auto *t = op(c, grouped ? SM_QSA_SPARSE_ATTN : SM_QSA_ATTN_Q8,
+        if (rows <= 8) {
+            const int tiles = (int(sel_ids->ne[0]) + 31) / 32;
+            const int target = rows == 1 ? 16 : (rows <= 4 ? 8 : 4);
+            const int splits = std::clamp(tiles, 1, target);
+            if (splits > 1 && sm_device_has_mpp() && sm_device_has_ssd_verify() &&
+                q->type == GGML_TYPE_F32 && q->ne[0] == 256 && q->ne[1] == 16 &&
+                k_cache->ne[0] == 256 && k_cache->ne[1] == 2 &&
+                ggml_are_same_shape(k_cache, v_cache) && ggml_are_same_stride(k_cache, v_cache) &&
+                k_cache->nb[1] == 256 && (k_cache->nb[2] == 512 || k_cache->nb[2] == 1024) &&
+                k_cache->ne[2] <= INT32_MAX / 1024 && sel_ids->type == GGML_TYPE_I32 &&
+                sel_ids->ne[0] > 0 && (sel_ids->ne[0] % 32) == 0 && sel_ids->ne[1] == rows &&
+                ggml_is_contiguous(sel_ids)) {
+                auto *partial = op(c, SM_QSA_SPARSE_ATTN_SPLITK, GGML_TYPE_F32, 258 * q->ne[1], splits, rows,
+                                   {q, k_cache, v_cache, sel_ids, nullptr, kv_scales, cache_dependency});
+                std::memcpy(partial->op_params + 7, &scale, sizeof(scale));
+                partial->op_params[8] = splits;
+                partial->op_params[10] = 1;
+                GGML_ASSERT(metal_ssd_stage_verify(c, partial, scratch_slot));
+                auto *reduced = op(c, SM_QSA_SPARSE_ATTN_REDUCE, GGML_TYPE_F32, q->ne[0], q->ne[1], rows, {partial});
+                reduced->op_params[7] = splits;
+                return reduced;
+            }
+        }
+        const bool grouped = sm_device_has_qsa_group() && k_cache->ne[2] <= 24576 && logical_window <= 24576;
+        const bool ssd_flash_q8 = !grouped && rows > 8 && q->ne[0] == 256 && q->ne[1] == k_cache->ne[1] * 8 &&
+                                  sm_device_has_ssd_flash();
+        auto *t = op(c, (grouped || ssd_flash_q8) ? SM_QSA_SPARSE_ATTN : SM_QSA_ATTN_Q8,
                      GGML_TYPE_F32, q->ne[0], q->ne[1], rows,
                      {q, k_cache, v_cache, sel_ids, nullptr, kv_scales, cache_dependency});
         std::memcpy(t->op_params + 7, &scale, sizeof(scale));
@@ -364,6 +407,9 @@ ggml_tensor *metal_qsa_sparse_attn(ggml_context *c, ggml_tensor *q, ggml_tensor 
             t->src[4] = ensure_prefill_scratch(c, scratch_slot, lay.scratch_bytes);
             t->op_params[8] = 1;
             t->op_params[9] = 1;
+        } else if (ssd_flash_q8) {
+            t->op_params[10] = 1;
+            t->op_params[11] = 1;
         }
         return t;
     }
@@ -401,11 +447,16 @@ bool metal_ssd_stage_verify(ggml_context *c, ggml_tensor *partial, ggml_tensor *
         partial->op_params[6] != SM_QSA_SPARSE_ATTN_SPLITK || partial->op_params[9] || partial->src[4])
         return false;
     const auto *q = partial->src[0], *k = partial->src[1], *v = partial->src[2], *ids = partial->src[3];
-    if (q->type != GGML_TYPE_F32 || q->ne[0] != 256 || q->ne[1] != 16 || q->ne[2] != 5 ||
-        k->type != GGML_TYPE_F16 || v->type != GGML_TYPE_F16 || k->ne[0] != 256 ||
-        k->ne[1] != 2 || !ggml_are_same_shape(k, v) || !ggml_are_same_stride(k, v) ||
-        (k->nb[2] != 1024 && k->nb[2] != 2048) || k->nb[1] != 512 || k->ne[2] > INT32_MAX / 1024 ||
-        ids->type != GGML_TYPE_I32 || ids->ne[0] != 2080 || ids->ne[1] != 5 ||
+    const bool quantized = partial->op_params[10] != 0;
+    const bool rows_ok = q->ne[2] >= 1 && q->ne[2] <= 8 && ids->ne[0] > 0 && (ids->ne[0] % 32) == 0 && ids->ne[1] == q->ne[2];
+    const bool kv_ok = quantized
+        ? (k->type == GGML_TYPE_I8 && v->type == GGML_TYPE_I8 && partial->src[5] != nullptr &&
+           (k->nb[2] == 512 || k->nb[2] == 1024) && k->nb[1] == 256)
+        : (k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16 &&
+           (k->nb[2] == 1024 || k->nb[2] == 2048) && k->nb[1] == 512);
+    if (q->type != GGML_TYPE_F32 || q->ne[0] != 256 || q->ne[1] != 16 || !rows_ok ||
+        !kv_ok || k->ne[0] != 256 || k->ne[1] != 2 || !ggml_are_same_shape(k, v) || !ggml_are_same_stride(k, v) ||
+        k->ne[2] > INT32_MAX / 1024 || ids->type != GGML_TYPE_I32 ||
         !ggml_is_contiguous(ids) || !sm_device_has_mpp() || !sm_device_has_ssd_verify()) return false;
     partial->src[4] = ensure_prefill_scratch(c, scratch, SmSsdVerifyOffsets(partial).bytes);
     partial->op_params[13] = 1;
@@ -822,6 +873,25 @@ ggml_tensor *metal_dense_project_planes(ggml_context *c, ggml_tensor *w, ggml_te
     auto *out=op(c,SM_DENSE_PROJECT_PLANES,GGML_TYPE_F32,columns,M,1,{w,packed,partials});
     out->op_params[7]=int(type);out->op_params[8]=full_columns;out->op_params[9]=column_offset;
     out->op_params[10]=split?4:1;
+    return out;
+}
+
+ggml_tensor *metal_dense_project_planes_tiles(ggml_context *c, ggml_tensor *w, ggml_tensor *x,
+    ggml_type type, int full_columns, ggml_tensor *tiles, int tile_width) {
+    if (!w || !x || !tiles || w->type != GGML_TYPE_I8 || !ggml_is_matrix(x) || x->ne[0] % 256 ||
+        x->ne[1] < 1 || x->type != GGML_TYPE_F32 || x->nb[0] != 4 || x->nb[1] % 4 ||
+        (type != GGML_TYPE_Q8_0 && type != GGML_TYPE_Q6_K) || tile_width != 256 ||
+        tiles->type != GGML_TYPE_I32 || tiles->ne[0] < 1 || full_columns % 256 ||
+        !sm_device_has_dflash_mpp()) return nullptr;
+    const int K = int(x->ne[0]), M = int(x->ne[1]);
+    const int columns = int(tiles->ne[0]) * tile_width;
+    auto *packed = op(c, SM_DFLASH_PACK_BF16, GGML_TYPE_BF16, K, (M + 15) / 16 * 16, 1, {x});
+    ggml_set_name(packed, "dense_planes.pack_bf16");
+    auto *out = op(c, SM_DENSE_PROJECT_PLANES, GGML_TYPE_F32, columns, M, 1, {w, packed, tiles});
+    out->op_params[7] = int(type);
+    out->op_params[8] = full_columns;
+    out->op_params[9] = 0;
+    out->op_params[10] = 2;
     return out;
 }
 

@@ -1,5 +1,6 @@
 #pragma once
 #include "model/model.hpp"
+#include "model/kv_format.hpp"
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -25,19 +26,22 @@ namespace kv { struct Archive; }
 class QsaSsdStore {
   public:
     QsaSsdStore(Devices &devices, const std::string &dir, int max_cells, int qsa_layers,
-                int total_layers, int gpu_mb, int host_mb, int max_batch_rows);
+                int total_layers, int gpu_mb, int host_mb, int max_batch_rows,
+                QsaKvFormat format = QsaKvFormat::F16);
     ~QsaSsdStore();
 
     QsaSsdStore(const QsaSsdStore &) = delete;
     QsaSsdStore &operator=(const QsaSsdStore &) = delete;
 
+    QsaKvFormat kv_format() const;
+    bool is_q8() const { return kv_format() == QsaKvFormat::Q8; }
     void init_layer(int global_layer, int head_dim, int kv_heads, int index_budget);
     void drain();
     void clear();
 #ifdef QWENEDGE_HAS_METAL
     struct MetalLayer {
         int ordinal, direct_rows;
-        Tensor *hot, *selected, *mapped, *rows;
+        Tensor *hot, *hot_scales, *selected, *mapped, *rows, *pref_selected;
     };
     void enable_metal(Devices &, int verify_rows);
     bool metal() const { return bool(metal_); }
@@ -48,8 +52,10 @@ class QsaSsdStore {
     size_t decode_io_headroom() const;
     void *events() const;
     const MetalLayer &metal_layer(int layer) const;
+    bool metal_kv_overflows(int layer) const;
     void start_metal(int pos, int rows, Tensor *bank0, Tensor *bank1, int selection_width,
-                     bool verify = false, bool grouped = false);
+                     bool verify = false, bool grouped = false,
+                     Tensor *scale_bank0 = nullptr, Tensor *scale_bank1 = nullptr);
     void finish_metal(bool cancel);
     void commit_verified(int pos, int count, std::span<const int> path = {});
 #endif
@@ -101,7 +107,8 @@ class QsaSsdStore {
 
 std::shared_ptr<QsaSsdStore> make_qsa_ssd_store(Devices &devices, const std::string &dir, int max_cells,
                                                 int qsa_layers, int total_layers, int gpu_mb,
-                                                int host_mb, int max_batch_rows);
+                                                int host_mb, int max_batch_rows,
+                                                QsaKvFormat format = QsaKvFormat::F16);
 
 #ifdef QWENEDGE_HAS_CUDA
 enum QsaMailboxOp : int32_t {

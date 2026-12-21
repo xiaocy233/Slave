@@ -125,10 +125,13 @@ class PromptSuffixIndex {
 // rejected-row MoE and KV SSD I/O across both tight (16 GiB) and roomy (24+ GiB) unified-memory Macs.
 class SpecIoController {
     static constexpr int kBins = 10;
+    static constexpr int kFineBins = 12;
     static constexpr double kGamma = 1.40;
 
     std::array<double, kBins> bin_acc_{};
     std::array<double, kBins> bin_tot_{};
+    std::array<double, kFineBins> fbin_acc_{};
+    std::array<double, kFineBins> fbin_tot_{};
     double ema_tok_ = 3.0;
     double ema_ms_ = 55.0;
     double c_row_ms_ = 4.0;
@@ -140,9 +143,21 @@ class SpecIoController {
         return std::clamp(int(p * float(kBins)), 0, kBins - 1);
     }
 
+    static int fine_bin_of(float p) noexcept {
+        if (p < 0.90f) return std::clamp(int(p * 10.0f), 0, 8);
+        if (p < 0.96f) return 9;
+        if (p < 0.985f) return 10;
+        return 11;
+    }
+
     double calibrated_prob(float raw_p) const noexcept {
         const int b = bin_of(raw_p);
         return std::clamp(bin_acc_[b] / std::max(1.0, bin_tot_[b]), 0.02, 0.98);
+    }
+
+    double fine_calibrated_prob(float raw_p) const noexcept {
+        const int b = fine_bin_of(raw_p);
+        return std::clamp(fbin_acc_[b] / std::max(1.0, fbin_tot_[b]), 0.02, 0.985);
     }
 
     double current_threshold() const noexcept {
@@ -158,11 +173,43 @@ class SpecIoController {
             bin_tot_[b] = 4.0;
             bin_acc_[b] = 4.0 * prior_p;
         }
+        static constexpr double kFinePriors[kFineBins] = {
+            0.05, 0.08, 0.12, 0.18, 0.30, 0.45, 0.55, 0.58, 0.65, 0.80, 0.84, 0.96
+        };
+        for (int b = 0; b < kFineBins; ++b) {
+            fbin_tot_[b] = 4.0;
+            fbin_acc_[b] = 4.0 * kFinePriors[b];
+        }
     }
 
-    size_t choose_prefix(std::span<const float> conf, int max_k) const noexcept {
-        const int n_conf = std::min<int>(int(conf.size()), max_k);
+    size_t choose_prefix(std::span<const float> conf, int max_k, bool streaming_moe = false) const noexcept {
+        const int cap_k = std::min(max_k, 7);
+        const int n_conf = std::min<int>(int(conf.size()), cap_k);
         if (n_conf <= 0) return 0;
+
+        if (streaming_moe) {
+            // Deterministic renewal-reward ratio maximization for streaming MoE:
+            //   argmax_{k in {0,1,2,3,4,5,7}} (1 + sum_{d=1..k} surv[d]) / (1 + k * alpha)
+            // Uses fine-grained calibration isolating DFlash2's 0.985 confidence cliff.
+            constexpr double streaming_alpha = 0.16;
+            double surv[8]{1.0};
+            for (int d = 0; d < n_conf; ++d) {
+                surv[d + 1] = surv[d] * fine_calibrated_prob(conf[d]);
+            }
+            double best_rate = 1.0; // k = 0 -> 1.0 / 1.0
+            int best_k = 0;
+            for (int ck = 1; ck <= n_conf; ++ck) {
+                if (ck == 6) continue;
+                double exp_tok = 1.0;
+                for (int d = 1; d <= ck; ++d) exp_tok += surv[d];
+                const double rate = exp_tok / (1.0 + double(ck) * streaming_alpha);
+                if (rate > best_rate) {
+                    best_rate = rate;
+                    best_k = ck;
+                }
+            }
+            return size_t(best_k);
+        }
 
         // Warmup first 4 rounds across k=3 and k=7 (only probing k=7 when step-1 confidence is reasonable)
         // so both bucket plans build and c_row_ms_ calibrates cleanly.
@@ -223,9 +270,12 @@ class SpecIoController {
             const int lim = std::min<int>(int(conf.size()), physical_rows - 1);
             for (int d = 0; d < lim; ++d) {
                 const int b = bin_of(conf[d]);
+                const int fb = fine_bin_of(conf[d]);
                 const bool accepted = (d + 1 < keep);
                 bin_tot_[b] = 0.98 * bin_tot_[b] + 1.0;
                 bin_acc_[b] = 0.98 * bin_acc_[b] + (accepted ? 1.0 : 0.0);
+                fbin_tot_[fb] = 0.98 * fbin_tot_[fb] + 1.0;
+                fbin_acc_[fb] = 0.98 * fbin_acc_[fb] + (accepted ? 1.0 : 0.0);
                 if (!accepted) break;
             }
         }

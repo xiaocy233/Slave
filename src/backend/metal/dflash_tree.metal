@@ -155,6 +155,124 @@ kernel void draft_select_top16_sharded(
   }
 }
 
+kernel void draft_select_top16_sharded_tiles(
+    device const float *logits [[buffer(0)]],
+    device uint *partial_ids [[buffer(1)]],
+    device float *partial_values [[buffer(2)]],
+    constant DFlashSelectorParams &params [[buffer(3)]],
+    device const int *tiles [[buffer(4)]],
+    uint group [[threadgroup_position_in_grid]],
+    uint thread_index [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint simd_group [[simdgroup_index_in_threadgroup]]) {
+  constexpr uint K = QWENEDGE_DFLASH_CANDIDATES;
+  constexpr uint VectorTokens = 4, ChunkVectors = 16;
+  const uint vocabulary = params.columns;
+  const uint shards = params.shards;
+  uint position = group / shards;
+  uint shard = group % shards;
+  ulong row_start = ulong(position) * params.stride;
+  uint shard_tokens = (vocabulary + shards - 1) / shards;
+  uint begin = min(shard * shard_tokens, vocabulary);
+  uint end = min(begin + shard_tokens, vocabulary);
+  uint head = uint((VectorTokens - (row_start + begin) % VectorTokens) %
+                   VectorTokens);
+  head = min(head, end - begin);
+  uint vectors = (end - begin - head) / VectorTokens;
+  uint vector_begin = begin + head;
+  uint tail_begin = vector_begin + vectors * VectorTokens;
+  device const float *row = logits + row_start;
+  device const float4 *vector_row =
+      reinterpret_cast<device const float4 *>(row + vector_begin);
+
+  float values[K];
+  uint ids[K];
+  for (uint i = 0; i < K; ++i) {
+    values[i] = -INFINITY;
+    ids[i] = 0xffffffffu;
+  }
+  if (thread_index < head) {
+    uint token = begin + thread_index;
+    float value = row[token];
+    if (top_beats(value, token, values[K - 1], ids[K - 1]))
+      top16_insert(values, ids, value, token);
+  }
+  if (thread_index < end - tail_begin) {
+    uint token = tail_begin + thread_index;
+    float value = row[token];
+    if (top_beats(value, token, values[K - 1], ids[K - 1]))
+      top16_insert(values, ids, value, token);
+  }
+
+  float threshold = -INFINITY;
+  for (uint chunk = 0; chunk < vectors; chunk += 256 * ChunkVectors) {
+    float4 loaded[ChunkVectors];
+    float best = -INFINITY;
+    for (uint i = 0; i < ChunkVectors; ++i) {
+      uint index = chunk + thread_index + i * 256;
+      loaded[i] = index < vectors ? vector_row[index] : float4(0.0f);
+      if (index < vectors) {
+        for (uint j = 0; j < VectorTokens; ++j)
+          if (loaded[i][j] > best)
+            best = loaded[i][j];
+      }
+    }
+    uint above = 0;
+    for (ushort other = 0; other < 32; ++other)
+      above += simd_shuffle(best, other) > best ? 1u : 0u;
+    threshold = max(threshold, simd_min(above < K ? best : INFINITY));
+
+    for (uint i = 0; i < ChunkVectors; ++i) {
+      uint index = chunk + thread_index + i * 256;
+      if (index >= vectors)
+        continue;
+      uint token = vector_begin + index * VectorTokens;
+      for (uint j = 0; j < VectorTokens; ++j) {
+        float value = loaded[i][j];
+        if (value >= threshold &&
+            top_beats(value, token + j, values[K - 1], ids[K - 1]))
+          top16_insert(values, ids, value, token + j);
+      }
+    }
+  }
+
+  threadgroup float round_values[2][8];
+  threadgroup uint round_ids[2][8];
+  for (uint rank = 0; rank < K; ++rank) {
+    float head_value = values[0];
+    uint head_id = ids[0];
+    float simd_value;
+    uint simd_id;
+    simd_best_head(head_value, head_id, simd_value, simd_id);
+    uint slot = rank & 1;
+    if (lane == 0) {
+      round_values[slot][simd_group] = simd_value;
+      round_ids[slot][simd_group] = simd_id;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float best = round_values[slot][0];
+    uint best_id = round_ids[slot][0];
+    for (uint other = 1; other < 8; ++other) {
+      float value = round_values[slot][other];
+      uint token = round_ids[slot][other];
+      if (top_beats(value, token, best, best_id)) {
+        best = value;
+        best_id = token;
+      }
+    }
+    if (thread_index == rank) {
+      uint mapped = best_id;
+      if (best_id != 0xffffffffu) {
+        mapped = uint(tiles[best_id >> 8]) * 256u + (best_id & 255u);
+      }
+      partial_ids[group * K + rank] = mapped;
+      partial_values[group * K + rank] = best;
+    }
+    if (head_value == best && head_id == best_id)
+      top_pop<K>(values, ids);
+  }
+}
+
 inline void top16_merge_shards(device const uint *partial_ids,
                                device const float *partial_values,
                                uint row, uint shards, uint lane,

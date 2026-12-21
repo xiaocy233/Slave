@@ -80,6 +80,21 @@ kernel void sm_dflash_candidates(device float *out [[buffer(0)]], device const f
         if(ids[0]==id) { for(uint j=0;j<15;++j) {v[j]=v[j+1]; ids[j]=ids[j+1];} v[15]=-INFINITY; ids[15]=0x7fffffff; }
     }
 }
+kernel void sm_dflash_candidates_tiles(device float *out [[buffer(0)]], device const float *logits [[buffer(1)]],
+    device const int *tiles [[buffer(2)]], constant uint *a [[buffer(3)]],
+    uint2 job [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    uint width=(a[0]+a[2]-1)/a[2], end=min((job.x+1)*width,a[0]);
+    float v[16]; int ids[16];
+    for(uint k=0;k<16;++k) { v[k]=-INFINITY; ids[k]=0x7fffffff; }
+    for(uint id=job.x*width+lane;id<end;id+=32)
+        sm_df_insert(v,ids,logits[job.y*a[3]+id],tiles[id>>8]*256+int(id&255u));
+    uint offset=(job.y*a[2]+job.x)*32;
+    for(uint k=0;k<16;++k) {
+        float best=simd_max(v[0]); int id=simd_min(v[0]==best?ids[0]:0x7fffffff);
+        if(lane==0) {out[offset+k]=best; ((device int *)out)[offset+16+k]=id;}
+        if(ids[0]==id) { for(uint j=0;j<15;++j) {v[j]=v[j+1]; ids[j]=ids[j+1];} v[15]=-INFINITY; ids[15]=0x7fffffff; }
+    }
+}
 inline float sm_df_bf16(ushort x) { return as_type<float>(uint(x)<<16); }
 kernel void sm_dflash_select(device int *out [[buffer(0)]], device const float *parts [[buffer(1)]],
     device const float *hidden [[buffer(2)]], device const ushort *pred [[buffer(3)]],

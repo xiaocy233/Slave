@@ -22,7 +22,7 @@ struct PrefillSchedule {
         const int step = pos == 0 && dense_prefix ? std::min(chunk_rows, 2048) : chunk_rows;
         const int remaining = prompt - pos;
         if (!group_rows || remaining <= step) return {std::min(step, remaining), step};
-        int chunks = pos == 0 && short_prefix ? 2 : std::max(4, group_rows / step);
+        int chunks = pos == 0 && short_prefix ? 2 : std::max(4, group_rows / chunk_rows);
         // With a small physical chunk the feature buffer holds only one
         // chunk. End the group before its required suffix exceeds that space.
         if (draft_suffix > step)

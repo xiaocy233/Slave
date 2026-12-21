@@ -74,8 +74,10 @@ struct RunnerConfig {
 };
 
 struct Memory {
-    Arena fast_arena, host_arena;
-    Buffer fast_buffer, host_buffer;
+    Arena fast_arena, host_arena, feature_arena;
+    Buffer fast_buffer, host_buffer, feature_buffer;
+    std::vector<int> feature_taps;
+    int feature_hidden = 0, prefill_feature_rows = 0, cur_feature_rows = 0;
     size_t planned_fast_bytes = 0;
     std::shared_ptr<QsaSsdStore> kv_ssd;
     std::vector<LayerState> layers;
@@ -124,6 +126,7 @@ struct Memory {
     Memory(const Memory &) = delete;
     Memory &operator=(const Memory &) = delete;
     void copy_to(Memory &, int live_positions) const;
+    bool resize_features(Devices &, int new_rows);
     void reset();
 };
 

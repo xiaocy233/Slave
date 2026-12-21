@@ -209,7 +209,7 @@ MetalExperts::MetalExperts(const Weights &m, ggml_backend_t gpu, int slots, int 
             std::iota(l.lookup.begin(), l.lookup.begin() + l.slots_count, 0);
         }
 
-        if (l.dynamic_cache) {
+        if (l.dynamic_cache || (pin_layers == 1 && i == 0)) {
             l.prefill_hits.assign(total, 0);
             l.frequency.assign(total, 0);
             l.last_use.assign(total, 0);
@@ -221,6 +221,44 @@ MetalExperts::MetalExperts(const Weights &m, ggml_backend_t gpu, int slots, int 
         down_expert_bytes = std::max(down_expert_bytes, d->nb[2]);
         x_stride = std::max(x_stride, ggml_row_size(l.gate.traits->vec_dot_type, hidden));
         mid_stride = std::max(mid_stride, ggml_row_size(l.down.traits->vec_dot_type, inner));
+    }
+
+    if (plane_layout && !layers.empty() && layers.size() <= 128) {
+        std::vector<expert_planes::V2LayerSpec> specs;
+        specs.reserve(layers.size());
+        for (const auto &lp : layers) {
+            expert_planes::V2LayerSpec sp;
+            sp.gate_path = shard_files.path_of(lp->gate.shard);
+            sp.up_path = shard_files.path_of(lp->up.shard);
+            sp.down_path = shard_files.path_of(lp->down.shard);
+            sp.gate_offset = lp->gate.file_offset;
+            sp.up_offset = lp->up.file_offset;
+            sp.down_offset = lp->down.file_offset;
+            sp.gate_bytes = uint32_t(lp->gate.weight->nb[2]);
+            sp.up_bytes = uint32_t(lp->up.weight->nb[2]);
+            sp.down_bytes = uint32_t(lp->down.weight->nb[2]);
+            sp.n_experts = uint32_t(total);
+            specs.push_back(std::move(sp));
+        }
+        try {
+            const std::string primary = m.tensor_source(*layers.front()->gate.weight).path;
+            expert_planes::V2Header v2_hdr{};
+            const auto v2_path = expert_planes::prepare_v2_cache(primary, specs, v2_hdr);
+            const int v2_shard = shard_files.register_path(v2_path.string());
+            if (v2_shard >= 0) {
+                for (size_t i = 0; i < layers.size(); ++i) {
+                    auto &l = *layers[i];
+                    l.v2_shard = v2_shard;
+                    l.v2_offset = v2_hdr.layers[i].file_offset;
+                    l.v2_stride = v2_hdr.layers[i].expert_stride;
+                    l.v2_gate_bytes = v2_hdr.layers[i].gate_bytes;
+                    l.v2_up_bytes = v2_hdr.layers[i].up_bytes;
+                    l.v2_down_bytes = v2_hdr.layers[i].down_bytes;
+                }
+            }
+        } catch (const std::exception &) {
+            // Fall back cleanly to v1 per-matrix plane files if v2 cache cannot be built (e.g. tight disk).
+        }
     }
 
     if (use_pools) {

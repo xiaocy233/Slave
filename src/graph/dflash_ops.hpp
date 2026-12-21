@@ -4,7 +4,8 @@
 namespace qwenedge::native {
 class MappedDflashCodebooks;
 ggml_tensor *dflash_tree(ggml_context *, ggml_tensor *logits, ggml_tensor *hidden,
-                        ggml_tensor *predecessor, ggml_tensor *successor, ggml_tensor *request);
+                        ggml_tensor *predecessor, ggml_tensor *successor, ggml_tensor *request,
+                        ggml_tensor *tiles = nullptr);
 ggml_tensor *dflash_conv(ggml_context *, ggml_tensor *input, ggml_tensor *dynamic,
                          ggml_tensor *base, ggml_tensor *residual, bool finish);
 ggml_tensor *dflash_positions(ggml_context *, ggml_tensor *positions, int capacity);

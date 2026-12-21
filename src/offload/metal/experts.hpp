@@ -52,6 +52,8 @@ class MetalExperts final : public Experts {
     std::unique_ptr<PrefetchWorker> prefetcher;
     std::vector<std::unique_ptr<Layer>> layers;
     std::vector<std::unique_ptr<SlotPool>> slot_pools;
+    std::unique_ptr<SlotPool> l0_decode_pool;
+    bool l0_reclaimed = false;
     uint64_t cpu_jobs = 0, gpu_jobs = 0;
     std::exception_ptr failure;
 
@@ -163,6 +165,7 @@ class MetalExperts final : public Experts {
         Layer &layer;
     };
     static void load_demand_matrix(void *opaque, size_t task);
+    static void load_demand_expert_v2(void *opaque, size_t task);
 
     struct ScratchLoadCtx {
         MetalExperts &self;
@@ -201,7 +204,11 @@ class MetalExperts final : public Experts {
     void plan_layer_cache(Layer &l, const int *ids, int map_rows, int credit_rows, bool predict,
                           int prefetch_limit, std::vector<Transfer> &transfers,
                           const int *pinned_list = nullptr, int n_pinned = 0, int forbid_layer = -1,
-                          DeferredStats *deferred = nullptr);
+                          DeferredStats *deferred = nullptr, const float *margins = nullptr,
+                          float min_margin = 0.0f);
+
+    bool plan_preattn_prefetch(Layer &l, const int *pred_ids, const float *margins, int live,
+                               int max_loads, float min_margin, int forbid_layer = -1);
 
     Layer *plan_next_prefetch(Layer &l, const int *pred_ids, int live, int max_loads = 2);
 
@@ -211,6 +218,43 @@ class MetalExperts final : public Experts {
                                int slot, int r, int k, int rows);
     static void flush_dedup_jobs(int *jobs_out, int cap_jobs, int num_unique, const int *unique_slots,
                                  const uint32_t *unique_masks);
+
+    struct PendingPreAttn {
+        Layer *layer = nullptr;
+        int ids[64]{};
+        float margins[64]{};
+        int live = 0;
+    } pending_preattn;
+    int last_demand_layer = -1;
+    bool last_demand_zero = true;
+
+    void launch_pending_preattn(int forbid_layer = -1, bool zero_demand = false);
+
+    // Zero-GPU Token-ID -> L0..L7 cold-expert predictor (bounded 4-occurrence ring per unique token).
+    static constexpr int kTokPrefMinLayer = 0;
+    static constexpr int kTokPrefMaxLayer = 7;
+    static constexpr int kTokPrefLayers = kTokPrefMaxLayer - kTokPrefMinLayer + 1;
+    static constexpr size_t kTokPrefMaxTracked = 65536;
+    struct TokRing {
+        uint8_t ring[4][8]{};
+        uint8_t len = 0;
+        uint8_t pos = 0;
+        void push(const int *ids8) noexcept {
+            for (int k = 0; k < 8; ++k) ring[pos][k] = uint8_t(ids8[k]);
+            pos = uint8_t((pos + 1) & 3);
+            if (len < 4) ++len;
+        }
+    };
+    struct TokPrefState {
+        std::vector<int32_t> tok_to_idx;
+        std::array<std::vector<TokRing>, kTokPrefLayers> rings;
+        std::vector<int> cur_prefill_chunk;
+        std::array<int, kTokPrefLayers> cur_chunk_off{};
+        std::array<std::array<int, 64>, kTokPrefLayers> last_dec_ids{};
+        std::array<int, kTokPrefLayers> last_dec_live{};
+    } tok_pref;
+    void tok_observe_prefill(int layer, const int *ids, int live);
+    void tok_observe_decode(int layer, const int *ids, int live);
 
     void handle_job(const sm_dispatched_job &dj);
 
@@ -272,6 +316,8 @@ class MetalExperts final : public Experts {
 
     Tensor *begin_predicted(ggml_context *c, int i, Tensor *x, Tensor *ids, Tensor *weights,
                             Tensor *prediction, Tensor *, Tensor *) override;
+    Tensor *preattn_predict(ggml_context *c, int i, Tensor *logits, bool immediate = false,
+                            Tensor *dep = nullptr) override;
 
     Tensor *direct_routed(ggml_context *c, ggml_backend_sched_t sched, ggml_backend_t gpu,
                           ggml_cgraph *graph, Tensor *routed, Tensor *weights,
@@ -286,6 +332,9 @@ class MetalExperts final : public Experts {
     int pinned_layers() const override { return std::max(0, pin_layers); }
     void decode_io(bool enabled) override;
     void live_rows(int n) override;
+    void set_prefill_tokens(std::span<const int> tokens) override;
+    void prefetch_for_tokens(std::span<const int> tokens, int max_loads) override;
+    void commit_verified_tokens(std::span<const int> accepted_tokens) override;
 
     void check() const override;
 

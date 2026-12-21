@@ -424,15 +424,69 @@ Tensor *Plan::qwen4_layer(int i, Tensor *x, Tensor *ple_emb, Tensor *ple_pending
         record_feature(i - 1, a);
     }
     next_norm = nullptr;
+#ifdef QWENEDGE_HAS_METAL
+    auto emit_kv_pref = [&](int target_ql, Tensor *x_src, bool defer_hide) {
+        if (pass != Pass::Verify || tree_verification ||
+            !mem.metal_batch.fp16_kernels || !mem.kv_ssd || !devices.gpu || mem.host_buffer ||
+            window <= s.index_budget || n > 8 || s.hc <= 1 ||
+            target_ql < 0 || target_ql >= s.layers || s.recurrent[target_ql])
+            return;
+        const int global_ql = target_ql + s.first_layer;
+        const auto &view = mem.kv_ssd->metal_layer(global_ql);
+        if (window <= view.direct_rows || !view.pref_selected) return;
+        if (!mem.kv_ssd->metal_kv_overflows(global_ql)) return;
+        auto *a_proxy = mix(x_src, target_ql, "hc_attn", nullptr, nullptr);
+        auto *sel_p = qsa_select(target_ql, a_proxy, nullptr);
+        auto *ptable = ggml_view_2d(c, view.pref_selected, sel_p->ne[0], n, sel_p->nb[1], 0);
+        auto *ppub = metal_ssd_publish_selection(c, sel_p, ptable);
+        ggml_backend_sched_set_tensor_backend(sched, ppub, devices.fast());
+        auto *ev = kv_pref_fence(global_ql, view.pref_selected, ppub, /*do_expand=*/!defer_hide);
+        if (defer_hide) pending_hide_kv = ev;
+    };
+    // When QSA KV overflows to SSD, run QSA MoE pre-attention inside the KV stall and trigger
+    // expert prefetch strictly after SM_KV_READY so GDN-window KV prefetch runs uncontested.
+    const bool qsa_overflows_here =
+        !s.recurrent[i] && mem.kv_ssd && mem.kv_ssd->metal_kv_overflows(i + s.first_layer);
+    current_hc_pre_attn = (qsa_overflows_here && pass == Pass::Verify &&
+                           split && split->predicts(i) && n <= 8 && s.hc > 1 && devices.gpu && !mem.host_buffer)
+                              ? x
+                              : nullptr;
+#endif
     auto *attention_result = s.recurrent[i] ? linear(i, a) : attention(i, a);
+#ifdef QWENEDGE_HAS_METAL
+    current_hc_pre_attn = nullptr;
+#endif
     x = combine(x, attention_result, inj);
     auto *f = mix(x, i, "hc_ffn", &inj);
 #ifdef QWENEDGE_HAS_METAL
+    const bool has_next = (i + 1 < s.layers);
+    const bool next_qsa_overflows =
+        has_next && !s.recurrent[i + 1] && mem.kv_ssd && mem.kv_ssd->metal_kv_overflows(i + 1 + s.first_layer);
+    const bool emit_deferred_next = has_next && (s.recurrent[i + 1] || !next_qsa_overflows);
+    pending_hide_pa = nullptr;
+    pending_hide_kv = nullptr;
+    const bool can_hide_in_ffn =
+        split && split->supports_direct_routed(i, n) && devices.gpu && !mem.host_buffer && n <= 8 && !active_rows;
+    // Skip layer 0 -> layer 1 pre-attention (layer 0 is resident with zero FFN stall).
+    if (pass == Pass::Verify && i > 0 && emit_deferred_next &&
+        split && split->predicts(i + 1) && n <= 8 && s.hc > 1 && devices.gpu && !mem.host_buffer) {
+        auto *f_next = mix(x, i + 1, "hc_ffn", nullptr, nullptr);
+        auto *next_logits = project(i + 1, "ffn_gate_inp.weight", f_next, false);
+        if (auto *pa = split->preattn_predict(c, i + 1, next_logits, /*immediate=*/can_hide_in_ffn)) {
+            if (can_hide_in_ffn) pa->op_params[9] |= 4096;
+            ggml_backend_sched_set_tensor_backend(sched, pa, devices.fast());
+            if (can_hide_in_ffn) pending_hide_pa = pa;
+            else expand(pa);
+        }
+    }
+    emit_kv_pref(i + 1, x, can_hide_in_ffn);
     if (devices.gpu && !mem.host_buffer && n <= 8 &&
         (target.resident_backbone || (split && split->supports_direct_routed(i, n))) &&
         !active_rows && s.hidden == 2048 && s.hc == 4 && s.used == 8 && ggml_is_contiguous(x)) {
         Tensor *s_down = nullptr, *s_gate = nullptr;
         auto *routed = ffn(i, f, &s_down, &s_gate);
+        if (pending_hide_kv) { expand(pending_hide_kv); pending_hide_kv = nullptr; }
+        if (pending_hide_pa) { expand(pending_hide_pa); pending_hide_pa = nullptr; }
         if (routed && s_down && s_gate && ggml_is_contiguous(s_down) &&
             routed->op == GGML_OP_CUSTOM && routed->op_params[6] == SM_EXPERT_SUM) {
             Tensor *next_gamma = nullptr;
@@ -447,7 +501,12 @@ Tensor *Plan::qwen4_layer(int i, Tensor *x, Tensor *ple_emb, Tensor *ple_pending
         }
     }
 #endif
-    return combine(x, ffn(i, f), inj);
+    auto *ffn_out = ffn(i, f);
+#ifdef QWENEDGE_HAS_METAL
+    if (pending_hide_kv) { expand(pending_hide_kv); pending_hide_kv = nullptr; }
+    if (pending_hide_pa) { expand(pending_hide_pa); pending_hide_pa = nullptr; }
+#endif
+    return combine(x, ffn_out, inj);
 }
 
 #ifdef QWENEDGE_HAS_CUDA

@@ -241,6 +241,171 @@ kernel void sm_qsa_flash_mpp(device float *out [[buffer(0)]],
     }
 }
 
+#ifdef SM_SSD_ROW_V
+kernel void sm_qsa_flash_mpp_q8(device float *out [[buffer(0)]],
+                                device const float *q [[buffer(1)]],
+                                device const char *k_cache [[buffer(2)]],
+                                device const char *v_cache [[buffer(3)]],
+                                device const int *sel_ids [[buffer(4)]],
+                                constant uint *a [[buffer(5)]],
+                                device const float2 *scales [[buffer(6)]],
+                                uint2 tg [[threadgroup_position_in_grid]],
+                                ushort tid [[thread_index_in_threadgroup]],
+                                ushort sg [[simdgroup_index_in_threadgroup]],
+                                ushort lane [[thread_index_in_simdgroup]]) {
+    constexpr int QCH = 64;
+    constexpr int ActiveHeads = 8;
+    uint g = tg.x, row = tg.y;
+    uint n_rows = a[0], n_sel = a[1], q_s1 = a[2], q_s2 = a[3];
+    uint k_s1 = a[4], k_s2 = a[5], v_s1 = a[6], v_s2 = a[7];
+    float scale = as_type<float>(a[8]);
+    uint kv_heads = a[9], gqa = a[10];
+    if (g >= kv_heads || row >= n_rows) return;
+
+    threadgroup half  sq[ActiveHeads * 256];
+    threadgroup float sp[4][ActiveHeads * QCH];
+    threadgroup half  p[ActiveHeads * QCH];
+    threadgroup int   cid[QCH];
+    threadgroup float fac[16], lsum[16], mrun[16];
+
+    for (uint idx4 = tid; idx4 < ActiveHeads * 64; idx4 += 128) {
+        uint h = idx4 >> 6;
+        uint c4 = idx4 & 63u;
+        float4 q4 = 0.0f;
+        if (h < gqa) {
+            device const float *qh = q + size_t(row) * q_s2 + size_t(g * gqa + h) * q_s1;
+            q4 = ((device const float4 *)qh)[c4] * scale;
+        }
+        ((threadgroup half4 *)sq)[idx4] = sm_hsat4(q4);
+    }
+    if (tid < 16) {
+        mrun[tid] = -INFINITY;
+        lsum[tid] = 0.0f;
+        fac[tid] = 0.0f;
+    }
+
+    constexpr auto dS = matmul2d_descriptor(16, QCH, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    constexpr auto dO = matmul2d_descriptor(16, 64, 32, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<dS, execution_simdgroup> opS;
+    matmul2d<dO, execution_simdgroup> opO;
+
+    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tQ(sq, dextents<int32_t, 2>(256, ActiveHeads));
+    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tP(p, dextents<int32_t, 2>(QCH, ActiveHeads));
+    auto rv = opO.template get_right_input_cooperative_tensor<half, half, float>();
+    auto tPh = tP.template slice<32, ActiveHeads>(0, 0);
+    auto acc = opO.template get_destination_cooperative_tensor<
+        __tensor_ops_detail::__remove_addrspace_t<decltype(tPh)>,
+        __tensor_ops_detail::__remove_addrspace_t<decltype(rv)>, float>();
+    auto tot = opO.template get_destination_cooperative_tensor<
+        __tensor_ops_detail::__remove_addrspace_t<decltype(tPh)>,
+        __tensor_ops_detail::__remove_addrspace_t<decltype(rv)>, float>();
+    for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+        if (acc.is_valid_element(i)) tot[i] = 0.0f;
+    }
+
+    const int d0 = int(sg) * 64;
+    for (uint c0 = 0; c0 < n_sel; c0 += QCH) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < QCH) {
+            uint idx = c0 + tid;
+            cid[tid] = idx < n_sel ? sel_ids[size_t(row) * n_sel + idx] : -1;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (cid[0] < 0) break;
+
+        {
+            auto rk = opS.template get_right_input_cooperative_tensor<half, half, float>();
+            auto tA = tQ.template slice<32, ActiveHeads>(d0, 0);
+            auto s = opS.template get_destination_cooperative_tensor<
+                __tensor_ops_detail::__remove_addrspace_t<decltype(tA)>,
+                __tensor_ops_detail::__remove_addrspace_t<decltype(rk)>, float>();
+            for (uint16_t i = 0; i < s.get_capacity(); ++i) {
+                if (s.is_valid_element(i)) s[i] = 0.0f;
+            }
+            for (int k0 = d0; k0 < d0 + 64; k0 += 32) {
+#pragma clang loop unroll(full)
+                for (uint16_t i = 0; i < rk.get_capacity(); i += 4) {
+                    const auto ix = rk.get_multidimensional_index(i);
+                    const int k = k0 + ix[0], kv_pos = cid[ix[1]];
+                    device const char *kp = k_cache + size_t(max(kv_pos, 0)) * k_s2 + size_t(g) * k_s1 + uint(k);
+                    char4 w = *(device const char4 *)kp;
+                    rk[i] = half(w.x); rk[i + 1] = half(w.y); rk[i + 2] = half(w.z); rk[i + 3] = half(w.w);
+                }
+                tA = tQ.template slice<32, ActiveHeads>(k0, 0);
+                opS.run(tA, rk, s);
+            }
+            tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline> tS(sp[sg], dextents<int32_t, 2>(QCH, ActiveHeads));
+            s.store(tS);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        int id0 = cid[lane], id1 = cid[lane + 32];
+        float2 sc0 = id0 >= 0 ? scales[size_t(id0) * kv_heads + g] : float2(0.0f);
+        float2 sc1 = id1 >= 0 ? scales[size_t(id1) * kv_heads + g] : float2(0.0f);
+        for (uint h = sg; h < ActiveHeads; h += 4) {
+            uint q0 = h * QCH + lane, q1 = q0 + 32;
+            if (h < gqa) {
+                float s0 = id0 >= 0 ? (((sp[0][q0] + sp[1][q0]) + (sp[2][q0] + sp[3][q0])) * sc0.x) : -INFINITY;
+                float s1 = id1 >= 0 ? (((sp[0][q1] + sp[1][q1]) + (sp[2][q1] + sp[3][q1])) * sc1.x) : -INFINITY;
+                float m_prev = mrun[h];
+                float m_cur = simd_max(max(s0, s1));
+                float m_new = max(m_prev, m_cur);
+                float f = m_new > -INFINITY ? exp(m_prev - m_new) : 0.0f;
+                float e0 = (id0 >= 0 && m_new > -INFINITY) ? exp(s0 - m_new) : 0.0f;
+                float e1 = (id1 >= 0 && m_new > -INFINITY) ? exp(s1 - m_new) : 0.0f;
+                float l_add = simd_sum(e0 + e1);
+                p[q0] = half(e0 * sc0.y);
+                p[q1] = half(e1 * sc1.y);
+                if (lane == 0) {
+                    mrun[h] = m_new;
+                    lsum[h] = lsum[h] * f + l_add;
+                    fac[h] = f;
+                }
+            } else {
+                p[q0] = half(0.0h);
+                p[q1] = half(0.0h);
+                if (lane == 0) fac[h] = 0.0f;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+            if (acc.is_valid_element(i)) acc[i] = 0.0f;
+        }
+        for (int cs = 0; cs < QCH; cs += 32) {
+#pragma clang loop unroll(full)
+            for (uint16_t i = 0; i < rv.get_capacity(); i += 4) {
+                const auto ix = rv.get_multidimensional_index(i);
+                const int kv_pos = cid[cs + ix[1]];
+                device const char *vp = v_cache + size_t(max(kv_pos, 0)) * v_s2 + size_t(g) * v_s1;
+                char4 w = select(char4(0), *(device const char4 *)(vp + d0 + ix[0]), bool4(kv_pos >= 0));
+                rv[i] = half(w.x); rv[i + 1] = half(w.y); rv[i + 2] = half(w.z); rv[i + 3] = half(w.w);
+            }
+            tPh = tP.template slice<32, ActiveHeads>(cs, 0);
+            opO.run(tPh, rv, acc);
+        }
+        for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+            if (acc.is_valid_element(i)) {
+                tot[i] = fma(tot[i], fac[acc.get_multidimensional_index(i)[1]], acc[i]);
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+        if (acc.is_valid_element(i)) {
+            const auto ix = acc.get_multidimensional_index(i);
+            const uint h = uint(ix[1]), d = uint(d0 + ix[0]);
+            if (h < gqa) {
+                const float ls = lsum[h];
+                out[(size_t(row) * (kv_heads * gqa) + size_t(g * gqa + h)) * 256 + d] =
+                    ls > 0.0f ? (tot[i] / ls) : 0.0f;
+            }
+        }
+    }
+}
+#endif
+
 // Gather sparse KV tiles cooperatively before QK/PV instead of fetching their
 // elements through each matrix accumulator's register layout.
 #ifndef SM_SSD_ROW_V

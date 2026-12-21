@@ -112,7 +112,7 @@ size_t MetalExperts::decode_expand_budget(size_t extra_state_bytes) const {
                                         ? proven_rem
                                         : add_bytes(metal_available(saved_gpu, page), cur_pool_bytes));
     }
-    const size_t reserve_decode = add_bytes(add_bytes(decode_graph_bytes, extra_state_bytes), size_t{64} << 20);
+    const size_t reserve_decode = add_bytes(add_bytes(decode_graph_bytes, extra_state_bytes), size_t{18} << 20);
     return avail > reserve_decode ? (avail - reserve_decode) : 0;
 }
 
@@ -124,23 +124,198 @@ bool MetalExperts::expand_for_decode(size_t extra_state_bytes) {
     for (auto &l : layers)
         l->finish_prefetch_gpu_map();
 
+    constexpr int l0_dec_slots_cfg = 176;
+
     size_t per_slot_all_pools = 0;
     size_t max_cap = size_t(total);
     for (const auto &sp_ptr : slot_pools) {
         const auto &sp = *sp_ptr;
-        const auto &l0 = *layers[sp.member_layers.front()];
-        const size_t sb = l0.gate.weight->nb[2] + l0.up.weight->nb[2] + l0.down.weight->nb[2];
+        const auto &l0_p = *layers[sp.member_layers.front()];
+        const size_t sb = l0_p.gate.weight->nb[2] + l0_p.up.weight->nb[2] + l0_p.down.weight->nb[2];
         per_slot_all_pools += sp.member_layers.size() * sb;
         max_cap = std::min(max_cap, size_t{1024} / sp.member_layers.size());
     }
-    if (!per_slot_all_pools) return false;
+    const size_t pre_pool_budget = decode_expand_budget(extra_state_bytes);
+    const bool need_l0_reclaim = per_slot_all_pools > 0 && pre_pool_budget < max_cap * per_slot_all_pools;
 
-    const size_t pool_budget = decode_expand_budget(extra_state_bytes);
-    if (!pool_budget) return false;
+    bool l0_changed = false;
+    if (need_l0_reclaim && !l0_reclaimed && l0_dec_slots_cfg >= 64 && l0_dec_slots_cfg < total &&
+        pin_layers == 1 && !layers.empty() && !layers[0]->dynamic_cache &&
+        layers[0]->slots_count == total && layers[0]->resident_buf &&
+        !layers[0]->prefill_hits.empty()) {
+        auto &l0 = *layers[0];
+        uint64_t pf_sum = 0;
+        for (uint32_t h : l0.prefill_hits) pf_sum += h;
+        if (pf_sum > 0) {
+            ggml_backend_synchronize(saved_gpu);
+            const int S = l0_dec_slots_cfg;
+            std::vector<int> ranked(static_cast<size_t>(total));
+            std::iota(ranked.begin(), ranked.end(), 0);
+            std::stable_sort(ranked.begin(), ranked.end(), [&](int a, int b) {
+                return l0.prefill_hits[a] > l0.prefill_hits[b];
+            });
+            auto sp = std::make_unique<SlotPool>();
+            sp->member_layers = {0};
+            sp->slots_count = S;
+            sp->max_slots = S;
+            sp->owners.assign(size_t(S), {-1, -1});
+            auto alloc_l0_mat = [&](Arena &ar, Buffer &buf, Tensor *&res, const Tensor *w) {
+                ar = arena(4 * ggml_tensor_overhead());
+                res = expert_planes::mark(ggml_new_tensor_3d(ar.get(), w->type, w->ne[0], w->ne[1], S), plane_layout);
+                buf.reset(ggml_backend_alloc_ctx_tensors(ar.get(), saved_gpu));
+                if (!buf) throw std::runtime_error("Cannot allocate Metal L0 decode pool");
+                ggml_backend_buffer_set_usage(buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+            };
+            alloc_l0_mat(sp->gate_arena, sp->gate_buf, sp->gate_res, l0.gate.weight);
+            alloc_l0_mat(sp->up_arena,   sp->up_buf,   sp->up_res,   l0.up.weight);
+            alloc_l0_mat(sp->down_arena, sp->down_buf, sp->down_res, l0.down.weight);
 
-    const int target_cap = int(std::min(max_cap, pool_budget / per_slot_all_pools));
-    // Hysteresis: only reallocate when gaining at least +6 slots/layer.
-    if (target_cap < cap + 6) return false;
+            struct L0CopyCtx {
+                const int *ranked;
+                const int *old_lookup;
+                const char *src_g, *src_u, *src_d;
+                char *dst_g, *dst_u, *dst_d;
+                size_t sg, su, sd;
+            } cctx{
+                ranked.data(), l0.lookup.data(),
+                static_cast<const char *>(l0.gate.resident->data),
+                static_cast<const char *>(l0.up.resident->data),
+                static_cast<const char *>(l0.down.resident->data),
+                static_cast<char *>(sp->gate_res->data),
+                static_cast<char *>(sp->up_res->data),
+                static_cast<char *>(sp->down_res->data),
+                l0.gate.weight->nb[2], l0.up.weight->nb[2], l0.down.weight->nb[2]
+            };
+            pool.run(size_t(S), [](void *opaque, size_t s) {
+                const auto &c = *static_cast<const L0CopyCtx *>(opaque);
+                const int e = c.ranked[s];
+                const int old_s = c.old_lookup[e];
+                std::memcpy(c.dst_g + s * c.sg, c.src_g + size_t(old_s) * c.sg, c.sg);
+                std::memcpy(c.dst_u + s * c.su, c.src_u + size_t(old_s) * c.su, c.su);
+                std::memcpy(c.dst_d + s * c.sd, c.src_d + size_t(old_s) * c.sd, c.sd);
+            }, &cctx);
+
+            l0.resident_buf.reset();
+            l0.arena_ctx.reset();
+            l0_decode_pool = std::move(sp);
+            l0.pool_ref = l0_decode_pool.get();
+            l0.gate.resident = l0_decode_pool->gate_res;
+            l0.up.resident   = l0_decode_pool->up_res;
+            l0.down.resident = l0_decode_pool->down_res;
+            l0.lookup.assign(size_t(total), -1);
+            l0.slots.clear();
+            for (int s = 0; s < S; ++s) {
+                const int e = ranked[s];
+                l0_decode_pool->owners[s] = {0, int16_t(e)};
+                l0.lookup[e] = s;
+            }
+            l0.dynamic_cache = true;
+            l0.slots_count = S;
+            l0.owned_slots = S;
+            l0.lrfu_seeded = false;
+            l0.frequency.assign(size_t(total), 0);
+            l0.last_use.assign(size_t(total), 0);
+            l0.last_routed.assign(size_t(total), 0);
+            l0.epoch = 0;
+            l0.scratch_victims.reserve(size_t(S) + 64);
+            l0.sync_gpu_lookup();
+            l0_reclaimed = true;
+            l0_changed = true;
+        }
+    }
+
+    if (!per_slot_all_pools) return l0_changed;
+
+    const size_t pool_budget = l0_changed ? decode_expand_budget(extra_state_bytes) : pre_pool_budget;
+    if (!pool_budget) return l0_changed;
+
+    std::vector<int> pool_new_s(slot_pools.size(), 0);
+    std::vector<size_t> pool_sb(slot_pools.size(), 0);
+    size_t used_bytes = 0;
+    size_t sb_min = SIZE_MAX;
+    size_t total_dyn_layers = 0;
+    for (size_t pi = 0; pi < slot_pools.size(); ++pi) {
+        const auto &sp = *slot_pools[pi];
+        const auto &l0_p = *layers[sp.member_layers.front()];
+        const size_t sb = l0_p.gate.weight->nb[2] + l0_p.up.weight->nb[2] + l0_p.down.weight->nb[2];
+        pool_sb[pi] = sb;
+        sb_min = std::min(sb_min, sb);
+        pool_new_s[pi] = sp.slots_count;
+        used_bytes += size_t(sp.slots_count) * sb;
+        total_dyn_layers += sp.member_layers.size();
+    }
+
+    // Build normalized sorted prefill-hit curves per layer for data-driven water-filling.
+    std::vector<std::vector<double>> pf_norm(layers.size());
+    std::vector<int> layer_r(layers.size(), 0);
+    for (size_t pi = 0; pi < slot_pools.size(); ++pi) {
+        const auto &sp = *slot_pools[pi];
+        const int n_mem = int(sp.member_layers.size());
+        const int init_r = sp.slots_count / std::max(1, n_mem);
+        for (int li : sp.member_layers) {
+            layer_r[li] = std::min(total, init_r);
+            auto &curve = pf_norm[li];
+            curve.assign(size_t(total), 1.0 / double(std::max(1, total)));
+            const auto &hits = layers[li]->prefill_hits;
+            if (int(hits.size()) == total) {
+                double sum = 0.0;
+                for (uint32_t h : hits) sum += double(h);
+                if (sum > 0.0) {
+                    for (int e = 0; e < total; ++e) curve[e] = double(hits[e]) / sum;
+                    std::sort(curve.begin(), curve.end(), std::greater<double>());
+                }
+            }
+        }
+    }
+
+    // Latency-bandwidth-weighted prefill-tail water-filling across slot pools:
+    // balances fixed NVMe IOPS latency (0.80) and expert byte size (0.20) per RAM byte.
+    constexpr size_t rem_guard = size_t{6} << 20;
+    constexpr double kFixedIopsFrac = 0.80;
+    int added_slots = 0;
+    if (pool_budget > used_bytes + rem_guard && sb_min < SIZE_MAX) {
+        size_t rem = pool_budget - used_bytes - rem_guard;
+        for (;;) {
+            int best_pi = -1;
+            int best_li = -1;
+            double best_val = -1.0;
+            for (size_t pi = 0; pi < slot_pools.size(); ++pi) {
+                const auto &sp = *slot_pools[pi];
+                const int n_mem = int(sp.member_layers.size());
+                const int lim = std::min(1024, n_mem * total);
+                if (pool_new_s[pi] >= lim || pool_sb[pi] > rem) continue;
+                const double mult = kFixedIopsFrac * (double(sb_min) / double(pool_sb[pi])) + (1.0 - kFixedIopsFrac);
+                for (int li : sp.member_layers) {
+                    const int r = layer_r[li];
+                    if (r >= total) continue;
+                    const int win = std::min(4, total - r);
+                    double w = 0.0;
+                    for (int k = 0; k < win; ++k) w += pf_norm[li][r + k];
+                    const double val = (w / double(win)) * mult;
+                    if (val > best_val) {
+                        best_val = val;
+                        best_pi = int(pi);
+                        best_li = li;
+                    }
+                }
+            }
+            if (best_pi < 0) break;
+            ++pool_new_s[best_pi];
+            ++layer_r[best_li];
+            rem -= pool_sb[best_pi];
+            ++added_slots;
+        }
+    }
+    int total_pool_slots = 0;
+    for (int ns : pool_new_s) total_pool_slots += ns;
+    const int eff_cap = total_dyn_layers ? std::max(cap, total_pool_slots / int(total_dyn_layers)) : cap;
+    const int rem_extra_slots = added_slots;
+
+    bool any_grow = false;
+    for (size_t pi = 0; pi < slot_pools.size(); ++pi) {
+        if (pool_new_s[pi] > slot_pools[pi]->slots_count) { any_grow = true; break; }
+    }
+    if (!any_grow) return l0_changed;
 
     // A failed partial resize invalidates tensor bindings. Only a fully rebound pool may serve another round.
     pool_resize_failed = true;
@@ -155,11 +330,10 @@ bool MetalExperts::expand_for_decode(size_t extra_state_bytes) {
     };
     std::vector<PoolResizeJob> jobs;
     jobs.reserve(slot_pools.size() * 3);
-    for (auto &sp_ptr : slot_pools) {
-        auto &sp = *sp_ptr;
-        const int n_mem = int(sp.member_layers.size());
+    for (size_t pi = 0; pi < slot_pools.size(); ++pi) {
+        auto &sp = *slot_pools[pi];
         const int old_s = sp.slots_count;
-        const int new_s = std::min(1024, n_mem * target_cap);
+        const int new_s = pool_new_s[pi];
         if (new_s <= old_s) continue;
         const auto &l0 = *layers[sp.member_layers.front()];
         jobs.push_back({&sp, 0, l0.gate.weight, new_s, old_s, false});
@@ -265,11 +439,11 @@ bool MetalExperts::expand_for_decode(size_t extra_state_bytes) {
         jb.done = true;
     }
 
-    for (auto &sp_ptr : slot_pools) {
-        auto &sp = *sp_ptr;
+    for (size_t pi = 0; pi < slot_pools.size(); ++pi) {
+        auto &sp = *slot_pools[pi];
         const int n_mem = int(sp.member_layers.size());
         const int old_s = sp.slots_count;
-        const int new_s = std::min(1024, n_mem * target_cap); // 1024 is shader/pool slot index ceiling
+        const int new_s = pool_new_s[pi];
         if (new_s <= old_s) continue;
 
         sp.slots_count = new_s;
@@ -296,20 +470,66 @@ bool MetalExperts::expand_for_decode(size_t extra_state_bytes) {
     void *user;
     ggml_log_get(&logger, &user);
     if (logger) {
-        char line[96];
-        std::snprintf(line, sizeof(line), "Metal decode slots=%d (prefill=%d)\n", target_cap, base_cap);
+        char line[128];
+        std::snprintf(line, sizeof(line), "Metal decode slots=%d (prefill=%d, l0=%d, extra=%d)\n",
+                      eff_cap, base_cap, layers.empty() ? 0 : layers[0]->slots_count, rem_extra_slots);
         logger(GGML_LOG_LEVEL_INFO, line, user);
     }
-    cap = target_cap;
+    cap = eff_cap;
     return true;
 }
 
 bool MetalExperts::shrink_for_prefill() {
 
     if (pool_resize_failed) throw std::runtime_error("Metal expert pool resize failed; recreate the session");
-    if (manual_slots || base_cap <= 0 || cap <= base_cap || slot_pools.empty()) return false;
+    const bool has_extra_pool = std::any_of(slot_pools.begin(), slot_pools.end(), [&](const auto &sp) {
+        return sp->slots_count > int(sp->member_layers.size()) * base_cap;
+    });
+    if (manual_slots || base_cap <= 0 || (!has_extra_pool && cap <= base_cap && !l0_reclaimed) || slot_pools.empty())
+        return false;
     pool_resize_failed = true;
-    const bool resized = pause_for_prefill(cap - base_cap) > base_cap;
+    bool resized = pause_for_prefill(total) > base_cap;
+    if (l0_reclaimed && !layers.empty()) {
+        auto &l0 = *layers[0];
+        l0.finish_prefetch_gpu_map();
+        ggml_backend_synchronize(saved_gpu);
+        l0_decode_pool.reset();
+        l0.pool_ref = nullptr;
+        l0.arena_ctx = arena(8 * ggml_tensor_overhead());
+        l0.gate.resident = expert_planes::mark(ggml_new_tensor_3d(l0.arena_ctx.get(), l0.gate.weight->type,
+                                                                  l0.gate.weight->ne[0], l0.gate.weight->ne[1], total), plane_layout);
+        l0.up.resident   = expert_planes::mark(ggml_new_tensor_3d(l0.arena_ctx.get(), l0.up.weight->type,
+                                                                  l0.up.weight->ne[0], l0.up.weight->ne[1], total), plane_layout);
+        l0.down.resident = expert_planes::mark(ggml_new_tensor_3d(l0.arena_ctx.get(), l0.down.weight->type,
+                                                                  l0.down.weight->ne[0], l0.down.weight->ne[1], total), plane_layout);
+        l0.resident_buf.reset(ggml_backend_alloc_ctx_tensors(l0.arena_ctx.get(), saved_gpu));
+        if (!l0.resident_buf) throw std::runtime_error("Cannot restore Metal L0 pinned experts for prefill");
+        ggml_backend_buffer_set_usage(l0.resident_buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        struct L0RestoreCtx {
+            ShardFiles &files;
+            Layer &layer;
+        } rctx{shard_files, l0};
+        pool.run(size_t(total), [](void *opaque, size_t e) {
+            auto &rc = *static_cast<L0RestoreCtx *>(opaque);
+            if (rc.layer.v2_shard >= 0) {
+                rc.layer.load_expert_v2(rc.files, int(e), int(e));
+            } else {
+                rc.layer.gate.load_slot(rc.files, int(e), int(e));
+                rc.layer.up.load_slot(rc.files, int(e), int(e));
+                rc.layer.down.load_slot(rc.files, int(e), int(e));
+            }
+        }, &rctx);
+        l0.dynamic_cache = false;
+        l0.slots_count = total;
+        l0.owned_slots = total;
+        l0.slots.resize(size_t(total));
+        std::iota(l0.slots.begin(), l0.slots.end(), 0);
+        l0.lookup.resize(size_t(total));
+        std::iota(l0.lookup.begin(), l0.lookup.end(), 0);
+        l0.sync_gpu_lookup();
+        l0_reclaimed = false;
+        resized = true;
+    }
     pool_resize_failed = false;
     return resized;
 }
@@ -317,19 +537,26 @@ bool MetalExperts::shrink_for_prefill() {
 int MetalExperts::pause_for_prefill(int trim_slots) {
     for(auto&sp:slot_pools)sp->recycling.reset();
     const int floor = manual_slots ? 32 : base_cap;
-    if (cap <= floor || trim_slots <= 0) return 0;
-    const int next_cap = std::max(floor, cap - trim_slots);
-    if (next_cap >= cap) return 0;
-    const int saved = cap;
+    int max_pool_cap = cap;
+    for (const auto &sp : slot_pools) {
+        const int n_mem = int(sp->member_layers.size());
+        max_pool_cap = std::max(max_pool_cap, (sp->slots_count + n_mem - 1) / n_mem);
+    }
+    if (max_pool_cap <= floor || trim_slots <= 0) return 0;
+    const int next_cap = std::max(floor, max_pool_cap - trim_slots);
+    if (next_cap >= max_pool_cap) return 0;
+    const int saved = std::max(cap, max_pool_cap);
     if (!slot_pools.empty()) {
         ggml_backend_synchronize(saved_gpu);
-        const int delta_per_layer = cap - next_cap;
+        const int delta_per_layer = std::max(0, cap - next_cap);
         for (auto &sp_ptr : slot_pools) {
             auto &sp = *sp_ptr;
             for (int li : sp.member_layers)
                 layers[li]->finish_prefetch_gpu_map();
             const int min_pool = int(sp.member_layers.size()) * floor;
-            const int new_slots = std::max(min_pool, sp.slots_count - int(sp.member_layers.size()) * delta_per_layer);
+            const int new_slots = (next_cap <= floor)
+                                      ? min_pool
+                                      : std::max(min_pool, sp.slots_count - int(sp.member_layers.size()) * delta_per_layer);
             if (new_slots >= sp.slots_count) continue;
             // Preserve each layer's share before keeping additional hot
             // experts. Cutting the physical tail can discard most of one

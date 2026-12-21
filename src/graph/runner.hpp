@@ -21,6 +21,8 @@ class Runner {
     Memory memory;
 
   private:
+    // Shared backing buffer must outlive all plans that alias into it.
+    ggml_backend_buffer_type_t shared_decode_buft = nullptr;
     // Graphs reference state buffers. Release the graphs first.
     std::map<std::pair<Pass, int>, std::unique_ptr<Plan>> plans;
     Schedule recycled_prefill_sched;

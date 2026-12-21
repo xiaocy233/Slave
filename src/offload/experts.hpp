@@ -33,6 +33,8 @@ class Experts {
     virtual void link_prefetches(ggml_cgraph *) {}
     virtual void prepare_kernels(ggml_cgraph *) {}
     virtual Tensor *stage(ggml_context *, int, Tensor *, Tensor *, Tensor *) { return nullptr; }
+    virtual Tensor *preattn_predict(ggml_context *, int, Tensor *, bool /*immediate*/ = false,
+                                    Tensor * /*dep*/ = nullptr) { return nullptr; }
     virtual Tensor *begin_predicted(ggml_context *c, int i, Tensor *x, Tensor *ids, Tensor *weights,
                                     Tensor *, Tensor * = nullptr, Tensor * = nullptr) {
         return begin(c, i, x, ids, weights);
@@ -72,6 +74,9 @@ class Experts {
     virtual void stats(qwenedge_result &) const = 0;
     virtual void place(const qwenedge_callbacks &, int round) = 0;
     virtual void live_rows(int count) = 0;
+    virtual void set_prefill_tokens(std::span<const int>) {}
+    virtual void prefetch_for_tokens(std::span<const int>, int /*max_loads*/) {}
+    virtual void commit_verified_tokens(std::span<const int>) {}
     virtual void decode_io(bool) {}
     virtual bool supports_autotune() const { return false; }
     virtual void set_tuning_policy(int prefetch, int cpu_cap, bool fixed_policy, bool tunable_graph) {

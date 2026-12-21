@@ -107,8 +107,15 @@ native::Vocab load_target(native::Devices &devices, native::Weights &model, cons
         throw std::invalid_argument("--kv-q8 1 requires CUDA or Metal");
 #else
         Shape shape(model);
-        if (!devices.gpu || o.cpu_kv || cb.host_kv || cb.place || !o.kv_ssd_dir.empty())
-            throw std::invalid_argument("--kv-q8 1 requires CUDA or Metal GPU KV without CPU placement or QSA KV SSD");
+        const bool metal_qsa_ssd =
+#ifdef QWENEDGE_HAS_METAL
+            devices.backend() == Backend::Metal && !o.kv_ssd_dir.empty() &&
+            model.architecture.graph == BlockGraph::HyperConnection;
+#else
+            false;
+#endif
+        if (!devices.gpu || o.cpu_kv || cb.host_kv || cb.place || (!o.kv_ssd_dir.empty() && !metal_qsa_ssd))
+            throw std::invalid_argument("--kv-q8 1 requires CUDA or Metal GPU KV without CPU placement (SSD supported on Metal QSA)");
         if (shape.head_dim != 256 || shape.heads != 8 * shape.kv_heads ||
             std::none_of(shape.ratios.begin(), shape.ratios.end(), [](int r) { return r > 0; }))
             throw std::invalid_argument("--kv-q8 1 requires QSA with head dimension 256 and GQA 8");
@@ -328,7 +335,7 @@ MetalAutoPlan Session::State::resolve_metal_auto_plan(const Weights *draft_weigh
 
             const int draft_window = is_df2 ? Shape(*draft_weights).window : 0;
             const bool supports_wide =
-                !mtp && width < 8 && (!draft_weights || is_df2) && o.kv_format == QsaKvFormat::F16 &&
+                !mtp && width < 8 && (!draft_weights || is_df2) &&
                 supports_metal_qsa_batch(s);
 
             MetalAutoPlanInput in{};
@@ -568,9 +575,10 @@ void Session::State::configure_vocabulary(const Weights *draft_weights) {
     };
 #endif
     model.mtp_full_vocab = (o.mtp_vocab_tiles == 0);
+    const bool is_dflash2 = draft_weights && draft_weights->architecture.dflash2();
     bool tiled_draft = mtp;
-#ifdef QWENEDGE_HAS_CUDA
-    tiled_draft = tiled_draft || (draft_weights && draft_weights->architecture.dflash2());
+#if defined(QWENEDGE_HAS_CUDA) || defined(QWENEDGE_HAS_METAL)
+    tiled_draft = tiled_draft || is_dflash2;
 #endif
     if (o.mtp_vocab_tiles > 0) {
 #if defined(QWENEDGE_HAS_CUDA) || defined(QWENEDGE_HAS_METAL)
@@ -578,7 +586,7 @@ void Session::State::configure_vocabulary(const Weights *draft_weights) {
 #ifdef QWENEDGE_HAS_CUDA
         const bool head_ok = valid_mtp_head(v);
 #else
-        const bool head_ok = v->type == GGML_TYPE_Q6_K && valid_mtp_head_dim(v->ne[0]);
+        const bool head_ok = (v->type == GGML_TYPE_Q6_K || v->type == GGML_TYPE_Q8_0) && valid_mtp_head_dim(v->ne[0]);
 #endif
         if (!devices.gpu || !tiled_draft || width < 1 || model.architecture.graph == BlockGraph::FeatureDraft ||
             !head_ok || v->ne[1] % model.mtp_tile_width ||
@@ -594,13 +602,16 @@ void Session::State::configure_vocabulary(const Weights *draft_weights) {
         auto *v = model.output_weight();
 #ifdef QWENEDGE_HAS_CUDA
         const bool head_ok = valid_mtp_head(v);
+        const bool head_gpu = v->buffer && !ggml_backend_buffer_is_host(v->buffer);
 #else
-        const bool head_ok = v->type == GGML_TYPE_Q6_K && valid_mtp_head_dim(v->ne[0]);
+        const bool head_ok = (v->type == GGML_TYPE_Q6_K || v->type == GGML_TYPE_Q8_0) && valid_mtp_head_dim(v->ne[0]);
+        const bool head_gpu = model.dense_plane_weights.contains(v) ||
+                              (v->buffer && !ggml_backend_buffer_is_host(v->buffer));
 #endif
         if (head_ok && v->ne[1] >= 49152 &&
-            v->ne[1] % model.mtp_tile_width == 0 && v->buffer && !ggml_backend_buffer_is_host(v->buffer)) {
+            v->ne[1] % model.mtp_tile_width == 0 && head_gpu) {
 #ifdef QWENEDGE_HAS_METAL
-            constexpr int default_tiles = 288;
+            const int default_tiles = is_dflash2 ? 128 : 288;
 #else
             constexpr int default_tiles = 256;
 #endif
@@ -628,7 +639,7 @@ void Session::State::open_archive(const KvBudget &kv_budget) {
         if (target_shape.archives_kv(i, model.architecture.graph)) ++qsa_count;
     if (mtp) ++qsa_count;
     kv_ssd = make_qsa_ssd_store(devices, o.kv_ssd_dir, o.context, qsa_count, model.dimensions.blocks, ssd_gpu_mb,
-                                ssd_host_mb, std::max(o.prefill_rows, width + 1));
+                                ssd_host_mb, std::max(o.prefill_rows, width + 1), o.kv_format);
 }
 
 #ifdef QWENEDGE_HAS_CUDA
@@ -658,7 +669,7 @@ void Session::State::allocate_sampler(const Weights *draft_weights) {
 #ifdef QWENEDGE_HAS_METAL
 void Session::State::configure_metal_batch(bool measure_growth, bool auto_slots) {
     const bool wide_ssd = o.prefill_rows > 2048 && bool(kv_ssd);
-    const bool resident_q8 = o.kv_format == QsaKvFormat::Q8 && mixed && o.resident < target->shape.experts;
+    const bool resident_q8 = !kv_ssd && o.kv_format == QsaKvFormat::Q8 && mixed && o.resident < target->shape.experts;
     const bool resident_qsa =
         !kv_ssd && model.architecture.graph == BlockGraph::HyperConnection &&
         (o.kv_format == QsaKvFormat::F16 || resident_q8) &&
@@ -721,6 +732,8 @@ void Session::State::configure_metal_batch(bool measure_growth, bool auto_slots)
     }
     if (tree_dflash && kv_ssd && !kv_ssd->metal())
         throw std::invalid_argument("DFlash tree requires the Metal QSA SSD graph");
+    if (kv_ssd && kv_ssd->is_q8() && !kv_ssd->metal())
+        throw std::invalid_argument("--kv-q8 1 with --kv-ssd-dir requires the Metal QSA SSD graph");
     if ((wide_ssd || o.require_metal_batch) && !target->memory.metal_batch.active())
         throw std::invalid_argument("Wide prefill requires Metal QSA with DFlash2 or no draft. "
                                     "Resident Q8 also requires expert offload and room for two chunks.");

@@ -187,9 +187,14 @@ void Session::State::decode(Output &output, int output_end, const RoundModes &mo
 
         const auto round_start = Clock::now();
 
-        inject_committed();
-
+        // Run anchor-token expert prefetch before place() so it takes priority over generic background warming.
+        if (split && !history.empty()) {
+            const int anc = history.back();
+            split->prefetch_for_tokens(std::span<const int>(&anc, 1), 6);
+        }
         if (split) split->place(cb, result.rounds + 1);
+
+        inject_committed();
         // Verification already returns a next token for its last live row.
         // The final output position never needs a draft or another expert row.
         const int remaining = output_end - int(history.size()) - 1;
@@ -210,7 +215,7 @@ void Session::State::decode(Output &output, int output_end, const RoundModes &mo
         const int ceiling = std::min(width, o.context - position - 1);
         if (spec_io_on) prompt_sidx.extend(history);
         std::vector<int> continuation;
-        if (spec_io_on && remaining > 0) {
+        if (spec_io_on && suffix_policy.use(result.rounds) && remaining > 0) {
             continuation = prompt_sidx.lookup_skip(history, ceiling);
         } else if (dflash_suffix && suffix_policy.use(result.rounds) && remaining > 0) {
             continuation = consensus_suffix(history, ceiling);
@@ -243,7 +248,8 @@ void Session::State::decode(Output &output, int output_end, const RoundModes &mo
             block.resize(kept + 1);
         } else if (spec_io_on && !reuse && !confidence.empty()) {
             const int max_k = int(block.size()) - 1;
-            const size_t kept = spec_ctrl.choose_prefix(std::span<const float>(confidence).first(max_k), max_k);
+            const bool streaming_moe = split && split->resident_slots() < model.dimensions.experts;
+            const size_t kept = spec_ctrl.choose_prefix(std::span<const float>(confidence).first(max_k), max_k, streaming_moe);
             block.resize(1 + kept);
         } else if (!confidence.empty() && min_confidence > 0.0f) {
             if (confidence.size() < block.size() - 1) throw std::runtime_error("Incomplete draft confidence vector");
@@ -256,6 +262,9 @@ void Session::State::decode(Output &output, int output_end, const RoundModes &mo
         // causal tail skipped by resident kernels and padded CPU expert work.
         if (fixed) block.resize(std::min(width + 1, o.context - position), anchor);
         if (split) split->live_rows(live);
+        // Prefetch one cold expert for the verified batch in the window before layer 0 runs.
+        if (split && live > 0)
+            split->prefetch_for_tokens(std::span<const int>(block).first(size_t(live)), 1);
         const int physical = int(block.size());
         if (picks.empty()) {
             autotune.prepare_round(result.rounds, physical);
@@ -297,6 +306,7 @@ void Session::State::decode(Output &output, int output_end, const RoundModes &mo
         if (adaptive_width.active() && !reuse && ceiling > 0 && k == ceiling)
             adaptive_width.observe(ceiling, keep - 1, std::max(1, live - 1), round_us);
 #endif
+        if (split && keep > 0) split->commit_verified_tokens(std::span<const int>(block).first(size_t(keep)));
         position += keep;
         if (seeded_mtp) target->commit_mtp(*draft, keep);
         deferred_rows = draft && !injected && !seeded_mtp ? keep : 0;

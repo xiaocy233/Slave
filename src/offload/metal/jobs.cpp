@@ -37,6 +37,12 @@ void MetalExperts::load_demand_matrix(void *opaque, size_t task) {
     m->load_slot(ctx.files, tr.expert, tr.slot);
 }
 
+void MetalExperts::load_demand_expert_v2(void *opaque, size_t task) {
+    auto &ctx = *static_cast<DemandLoadCtx *>(opaque);
+    const auto &tr = ctx.layer.demand_transfers[task];
+    ctx.layer.load_expert_v2(ctx.files, tr.expert, tr.slot);
+}
+
 void MetalExperts::load_scratch_matrix(void *opaque, size_t task) {
     auto &ctx = *static_cast<ScratchLoadCtx *>(opaque);
     auto &self = ctx.self;
@@ -141,11 +147,58 @@ void MetalExperts::flush_dedup_jobs(int *jobs_out, int cap_jobs, int num_unique,
     }
 }
 
+void MetalExperts::launch_pending_preattn(int forbid_layer, bool zero_demand) {
+    if (!pending_preattn.layer) return;
+    Layer &l = *pending_preattn.layer;
+    const int live = pending_preattn.live;
+    pending_preattn.layer = nullptr;
+
+    // Single-expert pre-attention prefetch keeps NVMe contention low and avoids prefetch-wait stalls:
+    // zero-demand layers accept any top-1 cold expert (m1=0.00), non-zero layers use m1=0.03,
+    // and QSA targets keep a stricter m1=0.12 margin to protect synchronous KV SSD reads.
+    const bool target_is_qsa = (layers.size() % 4 == 0) && ((l.index % 4) == 3);
+    constexpr int eff_max = 1;
+    float eff_m1 = target_is_qsa ? 0.12f : (zero_demand ? 0.00f : 0.03f);
+    if (l.pa_ema_sent >= 10.0f) {
+        const float prec = l.pa_ema_hits / l.pa_ema_sent;
+        if (prec < 0.25f) {
+            if ((++l.pa_suppressed & 15) != 0) return;
+            eff_m1 = std::max(eff_m1, 0.25f);
+        } else if (prec < 0.35f) {
+            eff_m1 = std::max(eff_m1, 0.20f);
+        }
+    }
+    if (!prefetcher || !prefetcher->can_submit() || l.is_prefetch_busy()) return;
+    if (plan_preattn_prefetch(l, pending_preattn.ids, pending_preattn.margins, live,
+                              eff_max, eff_m1, forbid_layer)) {
+        l.pa_last_cnt = 0;
+        for (const auto &tr : l.prefetch_transfers) {
+            if (l.pa_last_cnt < 4) l.pa_last_exps[l.pa_last_cnt++] = tr.expert;
+        }
+        prefetcher->submit(l);
+    }
+}
+
 void MetalExperts::handle_job(const sm_dispatched_job &dj) {
 
     auto &l = *static_cast<Layer *>(dj.layer);
     const int rows = dj.rows;
     const int live = std::clamp(dj.live, 0, rows);
+    if ((dj.flags & 1024) != 0) {
+        pending_preattn.layer = &l;
+        pending_preattn.live = live;
+        const int n_copy = std::min(live * top, 64);
+        std::memcpy(pending_preattn.ids, dj.work_buf, size_t(n_copy) * sizeof(int));
+        std::memcpy(pending_preattn.margins, dj.work_buf + 64, size_t(n_copy) * sizeof(float));
+        if ((dj.flags & 4096) != 0) {
+            // Post-SM_EXPERT_BEGIN hidden pre-attention launch: demand(l-1) just completed.
+            launch_pending_preattn(last_demand_layer, last_demand_zero);
+        } else if ((dj.flags & 2048) != 0) {
+            // Immediate post-KV-ready / post-FFN pre-attention launch.
+            launch_pending_preattn(l.index > 0 ? l.index - 1 : -1, /*zero_demand=*/true);
+        }
+        return;
+    }
     const bool direct_mode = (dj.flags & 1) != 0;
     const bool two_stage = (dj.flags & 4) != 0;
     const bool gpu_stage1 = (dj.flags & 8) != 0;
@@ -175,6 +228,20 @@ void MetalExperts::handle_job(const sm_dispatched_job &dj) {
                 ++raw_stage1_misses;
         }
 
+        if (l.pa_last_cnt > 0) {
+            int pa_hits = 0;
+            for (int p = 0; p < l.pa_last_cnt; ++p) {
+                const int pe = l.pa_last_exps[p];
+                for (int j = 0; j < n_assign; ++j) {
+                    if (ids[j] == pe) { ++pa_hits; break; }
+                }
+            }
+            constexpr float pa_ema_decay = 0.96f;
+            l.pa_ema_hits = l.pa_ema_hits * pa_ema_decay + float(pa_hits);
+            l.pa_ema_sent = l.pa_ema_sent * pa_ema_decay + float(l.pa_last_cnt);
+            l.pa_last_cnt = 0;
+        }
+        tok_observe_decode(l.index, ids, active_map_rows);
         bool pref_in_flight = false;
         {
             std::lock_guard plock(l.prefetch_mtx);
@@ -198,16 +265,28 @@ void MetalExperts::handle_job(const sm_dispatched_job &dj) {
         uint32_t miss_masks[64];
         int num_miss = 0;
         bool need_prefetch_wait = false;
+        int wait_exps[32], wait_slots[32];
+        int n_wait_exps = 0;
         if (raw_stage1_misses > 0) {
             for (int r = 0; r < active_map_rows; ++r) {
                 for (int k = 0; k < 8; ++k) {
                     const int j = r * 8 + k;
                     if (stage1_hit[j]) continue;
-                    const int slot = l.lookup[ids[j]];
+                    const int eid = ids[j];
+                    const int slot = l.lookup[eid];
                     dj.routed_out[j] = slot;
                     if (slot >= 0) {
-                        if (n_in_flight > 0 && has_slot(in_flight_ids, n_in_flight, slot))
+                        if (n_in_flight > 0 && has_slot(in_flight_ids, n_in_flight, slot)) {
                             need_prefetch_wait = true;
+                            bool dup = false;
+                            for (int wi = 0; wi < n_wait_exps; ++wi)
+                                if (wait_exps[wi] == eid) { dup = true; break; }
+                            if (!dup && n_wait_exps < 32) {
+                                wait_exps[n_wait_exps] = eid;
+                                wait_slots[n_wait_exps] = slot;
+                                ++n_wait_exps;
+                            }
+                        }
                         pack_dedup_job(num_miss, miss_slots, miss_masks, slot, r, k, rows);
                     }
                 }
@@ -222,37 +301,65 @@ void MetalExperts::handle_job(const sm_dispatched_job &dj) {
         if (dstats.count > 0)
             apply_deferred_stats(l, dstats);
 
-        // On 3:1 GDN:QSA hybrid models, skip speculative MoE prefetch directly before QSA layers
-        // so background expert reads do not contend with synchronous QSA KV SSD reads on single-NVMe Macs.
+        // On 3:1 GDN:QSA hybrid models, skip legacy unaligned prefetch directly before QSA layers
+        // so background expert reads do not contend with synchronous QSA KV SSD reads.
         const bool next_qsa = (layers.size() % 4 == 0) && (((l.index + 1) % 4) == 3);
-        Layer *deferred_pref = nullptr;
+        const bool allow_legacy_next = !next_qsa;
         if (!pref_in_flight && l.demand_transfers.empty()) {
-            bool launched = false;
-            if (dj.pred_mode && !next_qsa && prefetcher->is_idle()) {
-                if (Layer *nx = plan_next_prefetch(l, pred_ids, live, 1)) {
+            last_demand_layer = l.index;
+            last_demand_zero = true;
+            if (!l.prefetch_transfers.empty())
+                l.finish_prefetch_gpu_map();
+            if (pending_preattn.layer) {
+                launch_pending_preattn(l.index, /*zero_demand=*/true);
+            } else if (dj.pred_mode && allow_legacy_next && prefetcher && prefetcher->can_submit()) {
+                if (Layer *nx = plan_next_prefetch(l, pred_ids, live, 4))
                     prefetcher->submit(*nx);
-                    launched = true;
-                }
             }
-            if (!launched && l.index + 2 < int(layers.size()))
-                warm_hot_layer_async(6, /*free_only=*/true, l.index + 2);
             sm_storage_signal_done(storage.get(), dj.seq);
         } else {
             if (!l.demand_transfers.empty()) {
+                const size_t ntr = l.demand_transfers.size();
                 DemandLoadCtx dctx{shard_files, l};
-                pool.run(l.demand_transfers.size() * 3, load_demand_matrix, &dctx);
+                if (l.v2_shard >= 0) {
+                    pool.run(ntr, load_demand_expert_v2, &dctx);
+                } else {
+                    pool.run(ntr * 3, load_demand_matrix, &dctx);
+                }
                 l.finish_demand_gpu_map();
             }
             if (pref_in_flight && need_prefetch_wait) {
+                if (l.v2_shard >= 0 && l.gpu_lookup) {
+                    for (int wi = 0; wi < n_wait_exps; ++wi) {
+                        const int we = wait_exps[wi], ws = wait_slots[wi];
+                        while (__atomic_load_n(&l.gpu_lookup[we], __ATOMIC_ACQUIRE) != ws &&
+                               l.prefetch_busy_fast.load(std::memory_order_acquire)) {
+#if defined(__aarch64__)
+                            asm volatile("yield" ::: "memory");
+#else
+                            std::this_thread::yield();
+#endif
+                        }
+                    }
+                    std::atomic_thread_fence(std::memory_order_acquire);
+                    if (!l.prefetch_busy_fast.load(std::memory_order_acquire) && !l.prefetch_transfers.empty())
+                        l.finish_prefetch_gpu_map();
+                } else {
+                    l.finish_prefetch_gpu_map();
+                }
+            } else if (!pref_in_flight && !l.prefetch_transfers.empty()) {
                 l.finish_prefetch_gpu_map();
             }
             sm_storage_signal_done(storage.get(), dj.seq);
-            if (dj.pred_mode && !next_qsa && prefetcher->is_idle()) {
+            last_demand_layer = l.index;
+            last_demand_zero = l.demand_transfers.empty();
+            if (pending_preattn.layer) {
+                launch_pending_preattn(l.index, /*zero_demand=*/l.demand_transfers.empty());
+            } else if (dj.pred_mode && allow_legacy_next && prefetcher && prefetcher->can_submit()) {
                 if (!l.is_prefetch_busy() && !l.prefetch_transfers.empty())
                     l.finish_prefetch_gpu_map();
-                deferred_pref = plan_next_prefetch(l, pred_ids, live, 1);
-                if (deferred_pref)
-                    prefetcher->submit(*deferred_pref);
+                if (Layer *nx = plan_next_prefetch(l, pred_ids, live, 4))
+                    prefetcher->submit(*nx);
             }
         }
         return;
@@ -260,8 +367,13 @@ void MetalExperts::handle_job(const sm_dispatched_job &dj) {
 
     if (gpu_stage1) {
         gpu_jobs += size_t(live) * top;
-        if (dj.pred_mode)
+        last_demand_layer = l.index;
+        last_demand_zero = true;
+        if (pending_preattn.layer) {
+            launch_pending_preattn(l.index, /*zero_demand=*/true);
+        } else if (dj.pred_mode) {
             trigger_next_prefetch(l, pred_ids, live, 2);
+        }
 
         if (need_done)
             sm_storage_signal_done(storage.get(), dj.seq);
@@ -270,6 +382,7 @@ void MetalExperts::handle_job(const sm_dispatched_job &dj) {
 
     const bool gpu_cold = (dj.flags & 32) != 0 && l.dyn_ord >= 0 && l.staging_gate != nullptr;
     if (gpu_cold) {
+        tok_observe_prefill(l.index, ids, live);
         const int next_ord = l.dyn_ord + kStagingBanks - 1;
         bool first = true, last = true;
         if (group_chunks > 1) {
@@ -473,6 +586,7 @@ void MetalExperts::handle_job(const sm_dispatched_job &dj) {
         return;
     }
 
+    if (!two_stage && !gpu_stage1) tok_observe_prefill(l.index, ids, live);
     l.finish_prefetch_gpu_map();
     if (l.dynamic_cache && active_map_rows > 0) {
         plan_layer_cache(l, ids, active_map_rows, live, /*predict=*/false,
@@ -499,7 +613,8 @@ void MetalExperts::handle_job(const sm_dispatched_job &dj) {
             const int id = ids[j];
             if (id < 0 || id >= total)
                 throw std::runtime_error("Invalid Metal expert route: dispatch layer=" + std::to_string(l.index) + " id=" + std::to_string(id) + " assignment=" + std::to_string(j) + " rows=" + std::to_string(rows));
-            if (seed_decode_chunk && l.dynamic_cache && r < live && rows >= kDualMinChunkRows)
+            if (((seed_decode_chunk && l.dynamic_cache && rows >= kDualMinChunkRows) ||
+                 (l.index == 0 && !l.prefill_hits.empty())) && r < live)
                 ++l.prefill_hits[id];
             const int slot = l.slots_count ? l.lookup[id] : -1;
             dj.routed_out[j] = slot;

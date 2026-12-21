@@ -17,16 +17,28 @@ void Archive::LayerArchive::init(int d, int h, int budget) {
     head_dim = d;
     kv_heads = h;
     index_budget = budget;
-    kb = size_t(d) * size_t(h) * sizeof(ggml_fp16_t);
-    vb = kb;
-    cell_bytes = kb + vb;
-    stride = round_up(kPageCells * cell_bytes, kSectorAlign);
-
     const size_t total_pages = (size_t(owner->max_cells) + kPageCells - 1) / kPageCells;
+    if (owner->kv_format == QsaKvFormat::Q8) {
+        kb = size_t(d) * size_t(h) * sizeof(int8_t);
+        vb = kb;
+        cell_bytes = kb + vb;
+        stride = round_up(kPageCells * cell_bytes, kSectorAlign);
+        scale_cell_bytes = size_t(h) * 2 * sizeof(float);
+        scale_stride = kPageCells * scale_cell_bytes;
+        logical_scales.assign(total_pages * kPageCells * size_t(h) * 2, 0.0f);
+        tail_scales.assign(kPageCells * size_t(h) * 2, 0.0f);
+    } else {
+        kb = size_t(d) * size_t(h) * sizeof(ggml_fp16_t);
+        vb = kb;
+        cell_bytes = kb + vb;
+        stride = round_up(kPageCells * cell_bytes, kSectorAlign);
+        scale_cell_bytes = 0;
+        scale_stride = 0;
+    }
     valid.assign(total_pages, 0);
 
     const size_t per_layer_host = owner->host_budget / std::max<size_t>(1, owner->qsa_layers);
-    host_slots = std::min(per_layer_host / stride, total_pages);
+    host_slots = std::min(per_layer_host / (stride + scale_stride), total_pages);
     if (host_slots > 0) {
         hot.reserve(host_slots * stride);
         hot_data = hot.data;
@@ -236,6 +248,14 @@ void Archive::LayerArchive::ingest_raw(const uint8_t *keys, const uint8_t *vals,
     }
     if (partial) {
         std::memcpy(tail.data, stage.data + disk_pages * stride, stride);
+        if (scale_stride) {
+            const size_t tail_cells = size_t(end_cell % kPageCells);
+            auto *ls = reinterpret_cast<uint8_t *>(logical_scales.data()) + size_t(p_last) * scale_stride;
+            auto *ts = reinterpret_cast<uint8_t *>(tail_scales.data());
+            std::memcpy(ts, ls, tail_cells * scale_cell_bytes);
+            std::memset(ts + tail_cells * scale_cell_bytes, 0, (kPageCells - tail_cells) * scale_cell_bytes);
+            std::memset(ls + tail_cells * scale_cell_bytes, 0, (kPageCells - tail_cells) * scale_cell_bytes);
+        }
         tail_id = int64_t(p_last);
         tail_dirty = true;
     } else if (tail_id >= int64_t(p0) && tail_id <= int64_t(p_last)) {

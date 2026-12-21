@@ -136,6 +136,44 @@ struct ExpertBeginArgs {
     uint width, top, rows, live, xstride, istride, wstride, pstride, pred_mode, skip_x;
     uint gpu_stage1, pack_dedup, map_rows;
 };
+kernel void sm_expert_preattn(device float *out_buf, device const float *pred,
+                              constant uint *a,
+                              uint sg [[simdgroup_index_in_threadgroup]],
+                              uint lane [[thread_index_in_simdgroup]]) {
+    uint live = a[0], pstride = a[1];
+    if (sg >= live) return;
+    device const float *prow = pred + size_t(sg) * pstride;
+    float v[8];
+    for (ushort j = 0; j < 8; ++j)
+        v[j] = prow[lane * 8 + j];
+    uint my_id = 0;
+    float my_val = -INFINITY;
+    float cut8 = -INFINITY;
+    for (ushort k = 0; k < 8; ++k) {
+        float best_p = -INFINITY;
+        uint best_i = 0xffffffffu;
+        for (ushort j = 0; j < 8; ++j) {
+            uint idx = lane * 8 + j;
+            if (v[j] > best_p || (v[j] == best_p && idx < best_i)) {
+                best_p = v[j];
+                best_i = idx;
+            }
+        }
+        float peak = simd_max(best_p);
+        uint winner = simd_min(best_p == peak ? best_i : 0xffffffffu);
+        if (lane == k) {
+            my_id = winner;
+            my_val = peak;
+        }
+        if (k == 7) cut8 = peak;
+        for (ushort j = 0; j < 8; ++j)
+            if (lane * 8 + j == winner) v[j] = -INFINITY;
+    }
+    if (lane < 8) {
+        ((device int *)out_buf)[size_t(sg) * 8 + lane] = int(my_id);
+        out_buf[64 + size_t(sg) * 8 + lane] = my_val - cut8;
+    }
+}
 kernel void sm_expert_begin(device float *work, device const float *x, device const int *ids,
                             device const float *weights, device const float *pred,
                             device int *routed_out, device const int *gpu_map,
@@ -1635,25 +1673,41 @@ kernel void sm_qsa_update_index(device int *out, device const float *k_raw, devi
     }
 }
 
-kernel void sm_qsa_relu_sum(device float *out, device const float *raw_scores, constant uint4 &a,
-                            uint2 p [[thread_position_in_grid]]) {
-    uint groups = a.x, heads = a.y, rows = a.z, stride = a.w;
-    uint col = p.x * 4;
-    uint row = p.y;
-    if (col >= groups || row >= rows) return;
-    device const float *base = raw_scores + size_t(row * heads) * stride + col;
-    if (col + 4 <= groups && ((groups | stride) & 3u) == 0u) {
-        float4 acc = 0.0f;
-        for (uint h = 0; h < heads; ++h)
-            acc += max(((device const float4 *)(base + size_t(h) * stride))[0], float4(0.0f));
-        ((device float4 *)(out + size_t(row) * groups + col))[0] = acc;
-    } else {
-        for (uint c = 0; c < 4 && col + c < groups; ++c) {
-            float acc = 0.0f;
+kernel void sm_qsa_relu_sum(device float *out, device const float *raw_scores, constant uint *a,
+                            uint2 tg [[threadgroup_position_in_grid]],
+                            uint tid [[thread_index_in_threadgroup]]) {
+    uint groups = a[0], heads = a[1], rows = a[2], stride = a[3], n_chunks_out = a[4];
+    uint n_chunks = (groups + 63u) >> 6;
+    uint chunk = tg.x * 16u + (tid >> 4);
+    uint row = tg.y;
+    if (row >= rows || chunk >= n_chunks) return;
+    uint col = chunk * 64u + (tid & 15u) * 4u;
+    float m = 0.0f;
+    if (col < groups) {
+        device const float *base = raw_scores + size_t(row * heads) * stride + col;
+        if (col + 4u <= groups && ((groups | stride) & 3u) == 0u) {
+            float4 acc = 0.0f;
             for (uint h = 0; h < heads; ++h)
-                acc += max(base[size_t(h) * stride + c], 0.0f);
-            out[size_t(row) * groups + col + c] = acc;
+                acc += max(((device const float4 *)(base + size_t(h) * stride))[0], float4(0.0f));
+            ((device float4 *)(out + size_t(row) * groups + col))[0] = acc;
+            m = max(max(acc.x, acc.y), max(acc.z, acc.w));
+        } else {
+            for (uint c = 0; c < 4u && col + c < groups; ++c) {
+                float acc = 0.0f;
+                for (uint h = 0; h < heads; ++h)
+                    acc += max(base[size_t(h) * stride + c], 0.0f);
+                out[size_t(row) * groups + col + c] = acc;
+                m = max(m, acc);
+            }
         }
+    }
+    if (n_chunks_out > 0u) {
+        m = max(m, simd_shuffle_xor(m, 1));
+        m = max(m, simd_shuffle_xor(m, 2));
+        m = max(m, simd_shuffle_xor(m, 4));
+        m = max(m, simd_shuffle_xor(m, 8));
+        if ((tid & 15u) == 0u)
+            out[size_t(rows) * groups + size_t(row) * n_chunks_out + chunk] = m;
     }
 }
 
@@ -2271,7 +2325,8 @@ kernel void sm_qsa_cache_q8(device int*out [[buffer(0)]],device const float*k [[
     constant uint*a [[buffer(7)]],uint2 group [[threadgroup_position_in_grid]],ushort lane [[thread_index_in_simdgroup]]){
     const uint head=group.y;const int pos=positions[group.x];
     if(pos<0||uint(pos)>=a[1])return;
-    const ulong kb=ulong(group.x)*a[3]+head*a[2],vb=ulong(group.x)*a[5]+head*a[4],dst=(ulong(pos)*a[0]+head)*256;
+    const ulong kb=ulong(group.x)*a[3]+head*a[2],vb=ulong(group.x)*a[5]+head*a[4];
+    const ulong kdst=ulong(pos)*a[6]+head*256,vdst=ulong(pos)*a[7]+head*256;
     float4 k0=float4(*(device const float4*)(k+kb+lane*8)),k1=float4(*(device const float4*)(k+kb+lane*8+4));
     float4 v0=float4(*(device const float4*)(v+vb+lane*8)),v1=float4(*(device const float4*)(v+vb+lane*8+4));
     float4 km=max(abs(k0),abs(k1)),vm=max(abs(v0),abs(v1));
@@ -2279,10 +2334,10 @@ kernel void sm_qsa_cache_q8(device int*out [[buffer(0)]],device const float*k [[
     float vmax=simd_max(max(max(vm.x,vm.y),max(vm.z,vm.w)));
     float ks=precise::divide(kmax,127.f),vs=precise::divide(vmax,127.f);
     auto code=[](float4 x,float largest){return largest>0?char4(clamp(rint(precise::divide(x*127.f,float4(largest))),-127.f,127.f)):char4(0);};
-    *(device char4*)(qk+dst+lane*8)=code(k0,kmax);
-    *(device char4*)(qk+dst+lane*8+4)=code(k1,kmax);
-    *(device char4*)(qv+dst+lane*8)=code(v0,vmax);
-    *(device char4*)(qv+dst+lane*8+4)=code(v1,vmax);
+    *(device char4*)(qk+kdst+lane*8)=code(k0,kmax);
+    *(device char4*)(qk+kdst+lane*8+4)=code(k1,kmax);
+    *(device char4*)(qv+vdst+lane*8)=code(v0,vmax);
+    *(device char4*)(qv+vdst+lane*8+4)=code(v1,vmax);
     if(lane==0)scales[ulong(pos)*a[0]+head]=float2(ks,vs);
     if(group.x==0&&head==0&&lane==0)*out=0;
 }

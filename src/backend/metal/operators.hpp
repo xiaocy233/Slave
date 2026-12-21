@@ -30,7 +30,8 @@ ggml_tensor *metal_qsa_mask(ggml_context *, ggml_tensor *scores, ggml_tensor *po
 ggml_tensor *metal_qsa_update_index_keys(ggml_context *, ggml_tensor *k_raw, ggml_tensor *raw_ring,
                                          ggml_tensor *pooled, ggml_tensor *k_norm, ggml_tensor *positions,
                                          int ratio, int rot_dims, float eps, float rope_base);
-ggml_tensor *metal_qsa_relu_sum(ggml_context *, ggml_tensor *scores, int groups, int heads, int rows);
+ggml_tensor *metal_qsa_relu_sum(ggml_context *, ggml_tensor *scores, int groups, int heads, int rows,
+                                bool emit_cmax = false);
 ggml_tensor *metal_ssd_qsa_scores(ggml_context *, ggml_tensor *pool, ggml_tensor *queries,
                                   ggml_tensor *positions, ggml_tensor *dependency = nullptr);
 ggml_tensor *metal_ssd_qsa_tiled(ggml_context *, ggml_tensor *pool, ggml_tensor *queries,
@@ -40,6 +41,7 @@ ggml_tensor *metal_qsa_select_cells(ggml_context *, ggml_tensor *scores, ggml_te
                                     bool ssd_index = false);
 ggml_tensor *metal_ssd_publish_selection(ggml_context *, ggml_tensor *selection, ggml_tensor *table);
 ggml_tensor *metal_kv_event(ggml_context *, void *, int, bool, ggml_tensor *, ggml_tensor *, ggml_tensor *);
+ggml_tensor *metal_kv_pref_publish(ggml_context *, void *, int, ggml_tensor *, ggml_tensor *, ggml_tensor *);
 ggml_tensor *metal_qsa_sparse_attn(ggml_context *, ggml_tensor *q, ggml_tensor *k_cache, ggml_tensor *v_cache,
                                    ggml_tensor *sel_ids, float scale, ggml_tensor *&scratch,ggml_tensor *kv_scales=nullptr,ggml_tensor *cache_dependency=nullptr, int logical_window=0);
 ggml_tensor *metal_qsa_dense_cells(ggml_context *, ggml_tensor *positions, ggml_tensor *tree, int window);
@@ -86,6 +88,8 @@ void metal_pack_ssd_gdn_inputs(ggml_cgraph *graph);
 // BF16 weights, BF16-rounded/padded input, FP32 output. DFlash proposals only.
 ggml_tensor *metal_dense_project_planes(ggml_context *, ggml_tensor *packed, ggml_tensor *x,
     ggml_type type, int full_columns, int column_offset, int columns, ggml_tensor *&scratch);
+ggml_tensor *metal_dense_project_planes_tiles(ggml_context *, ggml_tensor *packed, ggml_tensor *x,
+    ggml_type type, int full_columns, ggml_tensor *tiles, int tile_width);
 ggml_tensor *metal_dflash_project(ggml_context *, ggml_tensor *w, ggml_tensor *x);
 ggml_tensor *metal_dflash_project_affine(ggml_context *, ggml_tensor *packed_weight, ggml_tensor *x, int64_t columns);
 ggml_tensor *metal_dflash_attention(ggml_context *, ggml_tensor *q, ggml_tensor *k, ggml_tensor *v,

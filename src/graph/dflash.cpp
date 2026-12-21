@@ -210,6 +210,34 @@ void Plan::dflash2() {
         ggml_backend_sched_set_tensor_backend(sched, logits, devices.fast());
     } else
 #endif
+#ifdef QWENEDGE_HAS_METAL
+    if (devices.gpu && source && source->proposal_tiles && target.mtp_tile_width == 256) {
+        if (auto it = target.dense_plane_weights.find(head);
+            it != target.dense_plane_weights.end() &&
+            (head->type == GGML_TYPE_Q6_K || head->type == GGML_TYPE_Q8_0)) {
+            if (auto *tiled_logits = metal_dense_project_planes_tiles(
+                    c, it->second, x, head->type, int(head->ne[1]), source->proposal_tiles, target.mtp_tile_width)) {
+                candidate_ids = source->proposal_tiles;
+                candidate_count = int(source->proposal_tiles->ne[0]) * target.mtp_tile_width;
+                logits = tiled_logits;
+                ggml_backend_sched_set_tensor_backend(sched, logits->src[1], devices.fast());
+                ggml_backend_sched_set_tensor_backend(sched, logits, devices.fast());
+            }
+        }
+    }
+    if (!logits) {
+        if (dflash_subset) {
+            candidate_count = DFlashVocabulary::columns;
+            GGML_ASSERT(head->ne[1] == DFlashVocabulary::vocabulary);
+            auto *leading = ggml_view_2d(c, head, head->ne[0], DFlashVocabulary::leading, head->nb[1], 0);
+            auto *trailing = ggml_view_2d(c, head, head->ne[0], head->ne[1] - DFlashVocabulary::trailing,
+                                         head->nb[1], DFlashVocabulary::trailing * head->nb[1]);
+            logits = ggml_concat(c, mm(leading, x), mm(trailing, x), 0);
+        } else {
+            logits = mm(head, x);
+        }
+    }
+#else
     if (dflash_subset) {
         candidate_count = DFlashVocabulary::columns;
         GGML_ASSERT(head->ne[1] == DFlashVocabulary::vocabulary);
@@ -220,13 +248,14 @@ void Plan::dflash2() {
     } else {
         logits = mm(head, x);
     }
+#endif
     auto *hidden = mm(model.get("selector.weight"), x);
 #ifndef QWENEDGE_HAS_CUDA
     if (tree_proposal) {
         GGML_ASSERT(n >= 2 && n <= int(QWENEDGE_DFLASH_QUERY_ROWS));
         tree_config = input(GGML_TYPE_I32, sizeof(DFlashTreeRequest) / 4);
         auto *selected = dflash_tree(c, logits, hidden, model.get("selector.predecessor"),
-                                     model.get("selector.successor"), tree_config);
+                                     model.get("selector.successor"), tree_config, candidate_ids);
         ggml_backend_sched_set_tensor_backend(sched, selected, devices.fast());
         picks = ggml_view_1d(c, selected, sizeof(DFlashTreeResult) / 4, 0);
         ggml_set_output(picks);
@@ -234,7 +263,7 @@ void Plan::dflash2() {
         return;
     }
 #endif
-    auto *partial = dflash_candidates(c, logits, candidate_count, 64, candidate_ids, dflash_subset);
+    auto *partial = dflash_candidates(c, logits, candidate_count, 64, candidate_ids, candidate_ids ? false : dflash_subset);
     auto *selected = dflash_select(c, partial, hidden, model.get("selector.predecessor"), model.get("selector.successor"),
         ids, model.dflash_vocab_size(), model.real(model.architecture.key("logit_softcap"), 0), picks, confidence,
         model.mapped_dflash_codebooks.get());

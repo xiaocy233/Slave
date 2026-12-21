@@ -38,36 +38,6 @@ Tensor *Plan::ffn(int i, Tensor *x, Tensor **shared, Tensor **shared_gate) {
         return project(i, "ffn_down.weight", hidden);
     }
     const auto &routed_names = *model.architecture.routed;
-#ifdef QWENEDGE_HAS_METAL
-    // Both routers consume the same activation. The model stores each
-    // 256-way router and its shared gate as one matrix, in layer order.
-    // When adjacent, expose one larger matrix to the unchanged BF16 op.
-    if (pass == Pass::Verify && mem.metal_batch.fp16_kernels &&
-        split && devices.gpu && s.hc > 1 && s.experts == 256 && n >= 3 && n <= 8 &&
-        i + 1 < s.layers && split->predicts(i + 1) && split->ranks_predictions(n)) {
-        auto router = [&](int layer) -> Tensor * {
-            auto it = model.projections.find(weight(layer, "ffn_gate_inp.weight"));
-            if (it == model.projections.end() || it->second.offset != 0) return nullptr;
-            auto *w = it->second.matrix;
-            if (!w->buffer || w->buffer != model.router_word_buffer.get() || !w->data ||
-                w->type != GGML_TYPE_BF16 || w->ne[0] != x->ne[0] || w->ne[1] != s.experts + 1 ||
-                !ggml_is_contiguous(w) || !ggml_is_matrix(w) || joint_outputs.contains({w, x}))
-                return nullptr;
-            return w;
-        };
-        auto *a = router(i), *b = router(i + 1);
-        if (a && b && static_cast<char *>(a->data) + ggml_nbytes(a) == b->data) {
-            auto *both = ggml_new_tensor_2d(c, a->type, a->ne[0], a->ne[1] + b->ne[1]);
-            if (ggml_backend_tensor_alloc(a->buffer, both, a->data) == GGML_STATUS_SUCCESS) {
-                if (auto *y = metal_router_bf16_f32(c, both, x)) {
-                    ggml_backend_sched_set_tensor_backend(sched, y, devices.fast());
-                    joint_outputs[{a, x}] = ggml_view_2d(c, y, a->ne[1], n, y->nb[1], 0);
-                    joint_outputs[{b, x}] = ggml_view_2d(c, y, b->ne[1], n, y->nb[1], a->ne[1] * sizeof(float));
-                }
-            }
-        }
-    }
-#endif
     auto *logits = project(i, "ffn_gate_inp.weight", x, false);
     Tensor *expert = nullptr, *weights = nullptr;
     Tensor *expert_jobs = nullptr;
@@ -151,8 +121,14 @@ Tensor *Plan::ffn(int i, Tensor *x, Tensor **shared, Tensor **shared_gate) {
                 ggml_backend_sched_set_tensor_backend(sched, staged, devices.fast());
                 expand(staged);
             }
-            auto *prediction = project(future, "ffn_gate_inp.weight", x, !split->ranks_predictions(n));
-            predicted = split->ranks_predictions(n) ? prediction : ggml_argsort_top_k(c, prediction, s.used);
+#ifdef QWENEDGE_HAS_METAL
+            // HyperConnection models use HC-aligned pre-attention prefetch instead of unaligned adjacent-layer routing.
+            if (s.hc <= 1)
+#endif
+            {
+                auto *prediction = project(future, "ffn_gate_inp.weight", x, !split->ranks_predictions(n));
+                predicted = split->ranks_predictions(n) ? prediction : ggml_argsort_top_k(c, prediction, s.used);
+            }
         }
         Tensor *shared_x_q8 = nullptr;
 #ifdef QWENEDGE_HAS_CUDA
@@ -170,6 +146,16 @@ Tensor *Plan::ffn(int i, Tensor *x, Tensor **shared, Tensor **shared_gate) {
         auto *routed = split->begin_predicted(c, i, x, expert, weights, predicted, staged, shared_x_q8);
         ggml_backend_sched_set_tensor_backend(sched, routed, devices.fast());
         expand(routed);
+#ifdef QWENEDGE_HAS_METAL
+        if (pending_hide_pa) {
+            expand(pending_hide_pa);
+            pending_hide_pa = nullptr;
+        }
+        if (pending_hide_kv) {
+            expand(pending_hide_kv);
+            pending_hide_kv = nullptr;
+        }
+#endif
         if (shared && shared_gate && split->supports_direct_routed(i, n)) {
             shared_expert(true);
             if (auto *direct = split->direct_routed(c, sched, devices.fast(), graph, routed, weights, *shared, *shared_gate, prefill_scratch))

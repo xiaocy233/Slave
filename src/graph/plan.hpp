@@ -49,7 +49,7 @@ class Plan {
 #endif
 #ifdef QWENEDGE_HAS_METAL
     std::shared_ptr<void> indirect;
-    Tensor *kv_banks[2]{}, *kv_event = nullptr;
+    Tensor *kv_banks[2]{}, *kv_scale_banks[2]{}, *kv_event = nullptr;
     int kv_selection_width = 0;
     bool kv_direct = false, kv_grouped = false;
     std::map<Tensor *, Tensor *> layer_planes;
@@ -57,8 +57,14 @@ class Plan {
     Tensor *grouped_prefill(Tensor *, Tensor *);
     Tensor *dense_ssd_attention(Tensor *, Tensor *, Tensor *, float);
     Tensor *metal_ssd_attention(int, Tensor *, Tensor *, Tensor *, Tensor *);
-    Tensor *metal_qsa_attention(Tensor *q, Tensor *keys, Tensor *values, Tensor *selection);
+    Tensor *metal_qsa_attention(Tensor *q, Tensor *keys, Tensor *values, Tensor *selection,
+                                Tensor *scales = nullptr, Tensor *cache_dep = nullptr);
     void kv_fence(int layer, bool publish, Tensor *storage, Tensor *dep);
+    Tensor *kv_pref_fence(int layer, Tensor *storage, Tensor *dep, bool do_expand = true);
+    Tensor *current_hc_pre_attn = nullptr;
+    Tensor *pending_qsa_pre_logits = nullptr;
+    Tensor *pending_hide_pa = nullptr;
+    Tensor *pending_hide_kv = nullptr;
 #endif
     Schedule owned_schedule;
     ggml_backend_sched_t sched;
@@ -122,7 +128,7 @@ class Plan {
     };
     Tensor *qwen4_layer(int i, Tensor *x, Tensor *ple_emb, Tensor *ple_pending, Tensor *&next_norm, FeatureSpan capture);
     Tensor *qsa(int, Tensor *);
-    Tensor *qsa_head_scores(Tensor *raw, int groups, int heads, int rows);
+    Tensor *qsa_head_scores(Tensor *raw, int groups, int heads, int rows, bool emit_cmax = false);
     Tensor *qsa_select(int, Tensor *, Tensor *);
     Tensor *attention_qsa(int, Tensor *);
     std::pair<Tensor *, Tensor *> project_qsa_kv(int, Tensor *);
@@ -139,7 +145,7 @@ class Plan {
     Plan(Devices &, const Weights &, const Weights &target, const Shape &, Memory &,
          const Memory *source, Experts *, Pass, int, int, const DraftContext *draft = nullptr,
          size_t *measure_bytes = nullptr, Schedule reused_sched = nullptr, bool capture_decode = false,
-         PrefillShape prefill_shape = {});
+         PrefillShape prefill_shape = {}, ggml_backend_buffer_type_t shared_fast_buft = nullptr);
     bool matches(PrefillShape shape) const { return prefill_shape == shape; }
     Schedule detach_schedule(int &out_max_nodes) {
         out_max_nodes = max_nodes;

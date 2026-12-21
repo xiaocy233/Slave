@@ -61,16 +61,25 @@ int Plan::graph_capacity(const Shape &shape, const DraftContext *draft, Pass pas
         throw std::runtime_error("Model graph exceeds the backend node limit");
     return std::max(1024, int(nodes));
 }
+static ggml_backend_sched_t make_plan_sched(Devices &d, int max_nodes, ggml_backend_buffer_type_t shared_fast_buft) {
+    if (!shared_fast_buft || d.order.empty())
+        return ggml_backend_sched_new(d.order.data(), nullptr, int(d.order.size()), max_nodes, false, false);
+    std::vector<ggml_backend_buffer_type_t> bufts(d.order.size());
+    bufts[0] = shared_fast_buft;
+    for (size_t i = 1; i < d.order.size(); ++i)
+        bufts[i] = ggml_backend_get_default_buffer_type(d.order[i]);
+    return ggml_backend_sched_new(d.order.data(), bufts.data(), int(d.order.size()), max_nodes, false, false);
+}
 Plan::Plan(Devices &d, const Weights &m, const Weights &t, const Shape &shape, Memory &state,
            const Memory *src, Experts *ex, Pass p, int rows, int win, const DraftContext *draft,
-           size_t *measure_bytes, Schedule reused_sched, bool capture, PrefillShape layout)
+           size_t *measure_bytes, Schedule reused_sched, bool capture, PrefillShape layout,
+           ggml_backend_buffer_type_t shared_fast_buft)
     : devices(d), model(m), target(t), s(shape), mem(state), source(src), split(ex), pass(p), prefill_shape(layout), capture_decode(capture), n(rows),
       window(win), max_nodes(graph_capacity(s, draft, p, rows, state, bool(d.gpu))),
       arena_(arena(ggml_graph_overhead_custom(max_nodes, false) + max_nodes * ggml_tensor_overhead())),
       c(arena_.get()), graph(ggml_new_graph_custom(c, max_nodes, false)),
       owned_schedule(reused_sched ? (ggml_backend_sched_reset(reused_sched.get()), std::move(reused_sched))
-                                  : Schedule(ggml_backend_sched_new(d.order.data(), nullptr, int(d.order.size()),
-                                                                    max_nodes, false, false))),
+                                  : Schedule(make_plan_sched(d, max_nodes, shared_fast_buft))),
       sched(owned_schedule.get()) {
 
     if (p == Pass::ProposeTree || p == Pass::ProposeTreeSubset) {

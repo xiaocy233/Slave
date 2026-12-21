@@ -236,7 +236,8 @@ Memory::Memory(Devices &d, const Weights &w, const Shape &s, const qwenedge_call
             } else if (kv_ssd && ratio > 0) {
                 kv_ssd->init_layer(global_layer, s.head_dim, s.kv_heads, s.index_budget);
                 const int ring_cap = ((std::max(cfg.prefill_rows, std::max(slots, 16)) + 32 + 63) / 64) * 64;
-                const int64_t max_groups = (int64_t(cap) + ratio - 1) / ratio;
+                const int64_t raw_groups = (int64_t(cap) + ratio - 1) / ratio;
+                const int64_t max_groups = (raw_groups + 63) & ~int64_t(63);
                 l.index_keys = ggml_new_tensor_2d(a, GGML_TYPE_F16, s.index_dim, ring_cap);
                 l.pooled_index_keys = ggml_new_tensor_2d(a, GGML_TYPE_F16, s.index_dim, max_groups);
             } else {
@@ -279,7 +280,8 @@ Memory::Memory(Devices &d, const Weights &w, const Shape &s, const qwenedge_call
 #if defined(QWENEDGE_HAS_CUDA) || defined(QWENEDGE_HAS_METAL)
                     if (d.gpu && !any_host) {
                         const int ring_cap = std::max(2112, ((std::max(cfg.prefill_rows, std::max(slots, 16)) + 32 + 63) / 64) * 64);
-                        const int64_t max_groups = (int64_t(cap) + ratio - 1) / ratio;
+                        const int64_t raw_groups = (int64_t(cap) + ratio - 1) / ratio;
+                        const int64_t max_groups = (raw_groups + 63) & ~int64_t(63);
                         l.index_keys = ggml_new_tensor_2d(a, GGML_TYPE_F16, s.index_dim, ring_cap);
                         l.pooled_index_keys = ggml_new_tensor_2d(a, GGML_TYPE_F16, s.index_dim, max_groups);
                     } else
@@ -308,10 +310,21 @@ Memory::Memory(Devices &d, const Weights &w, const Shape &s, const qwenedge_call
     if (d.gpu && !is_draft && !any_host && w.architecture.graph == BlockGraph::HyperConnection)
         feature_rows = std::min(feature_rows, std::max(dflash2_window, slots));
 #endif
+    const bool separate_features =
+        !cfg.measure_only && !cfg.tree_verification && d.gpu && !any_host &&
+        !cfg.taps.empty() && feature_rows > std::max(slots, 16);
+    if (separate_features) {
+        feature_arena = arena((cfg.taps.size() + 4) * ggml_tensor_overhead());
+        feature_taps.assign(cfg.taps.begin(), cfg.taps.end());
+        feature_hidden = s.hidden;
+        prefill_feature_rows = feature_rows;
+        cur_feature_rows = feature_rows;
+    }
     for (int i : cfg.taps) {
         if (i < 0 || i >= s.layers || layers[i].feature)
             throw std::runtime_error("Invalid DFlash target layer");
-        layers[i].feature = ggml_new_tensor_2d(fast_arena.get(), GGML_TYPE_F32, s.hidden, feature_rows);
+        layers[i].feature = ggml_new_tensor_2d(separate_features ? feature_arena.get() : fast_arena.get(),
+                                               GGML_TYPE_F32, s.hidden, feature_rows);
     }
     if (cfg.capture_final)
         final_hidden =
@@ -351,6 +364,7 @@ Memory::Memory(Devices &d, const Weights &w, const Shape &s, const qwenedge_call
         ggml_backend_buffer_clear(b.get(), 0);
     };
     allocate(fast_arena, d.fast(), fast_buffer);
+    if (separate_features) allocate(feature_arena, d.fast(), feature_buffer);
     allocate(host_arena, d.cpu.get(), host_buffer);
 }
 Memory::~Memory() {
@@ -463,9 +477,28 @@ void Memory::copy_to(Memory &dst, int live_positions) const {
     dst.read_half = read_half;
 #endif
 }
+bool Memory::resize_features(Devices &d, int new_rows) {
+    if (feature_taps.empty() || !d.gpu || new_rows <= 0 || new_rows == cur_feature_rows)
+        return false;
+    ggml_backend_synchronize(d.fast());
+    for (int i : feature_taps) layers[i].feature = nullptr;
+    feature_buffer.reset();
+    feature_arena.reset();
+    feature_arena = arena((feature_taps.size() + 4) * ggml_tensor_overhead());
+    for (int i : feature_taps)
+        layers[i].feature = ggml_new_tensor_2d(feature_arena.get(), GGML_TYPE_F32, feature_hidden, new_rows);
+    feature_buffer.reset(ggml_backend_alloc_ctx_tensors(feature_arena.get(), d.fast()));
+    if (!feature_buffer)
+        throw std::runtime_error("Model feature buffer resize failed");
+    ggml_backend_buffer_clear(feature_buffer.get(), 0);
+    cur_feature_rows = new_rows;
+    return true;
+}
 void Memory::reset() {
     if (fast_buffer)
         ggml_backend_buffer_clear(fast_buffer.get(), 0);
+    if (feature_buffer)
+        ggml_backend_buffer_clear(feature_buffer.get(), 0);
     if (host_buffer)
         ggml_backend_buffer_clear(host_buffer.get(), 0);
 #ifdef QWENEDGE_HAS_CUDA

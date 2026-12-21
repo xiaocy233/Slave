@@ -122,7 +122,13 @@ void MetalExperts::stage_loop() {
 void MetalExperts::begin_prefill(int total_new_rows) {
     for(auto&sp:slot_pools)sp->recycling.reset();
     end_prefill();
-    for (auto &l : layers) std::fill(l->prefill_hits.begin(), l->prefill_hits.end(), 0);
+    for (auto &l : layers) {
+        std::fill(l->prefill_hits.begin(), l->prefill_hits.end(), 0);
+        l->lrfu_seeded = false;
+        l->lrfu_score.clear();
+        l->lrfu_slow.clear();
+        l->lrfu_prior.clear();
+    }
     if (total_new_rows < kDualMinChunkRows || !saved_gpu || !staging_limit)
         return;
     for (auto &l : layers)

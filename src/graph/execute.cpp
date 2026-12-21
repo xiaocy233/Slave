@@ -151,6 +151,11 @@ std::vector<int> Plan::run(int pos, int back, std::span<const int> tokens, std::
         p.leading = dflash_subset ? DFlashVocabulary::leading : vocabulary;
         p.trailing = dflash_subset ? DFlashVocabulary::trailing : vocabulary;
         p.columns = p.stride = p.leading + vocabulary - p.trailing;
+        if (picks && picks->view_src && picks->view_src->src[0] && picks->view_src->src[5]) {
+            p.columns = p.stride = uint32_t(picks->view_src->src[0]->ne[0]);
+            p.leading = p.columns;
+            p.trailing = vocabulary;
+        }
         p.anchor = uint32_t(tokens.front());
         request.tree.anchor = p.anchor;
         request.tree.softcap = model.real(model.architecture.key("logit_softcap"), 0);
@@ -292,7 +297,8 @@ std::vector<int> Plan::run(int pos, int back, std::span<const int> tokens, std::
                                 n <= 8 && !picks && !confidence && !split && devices.gpu;
 #ifdef QWENEDGE_HAS_METAL
         if (kv_event || kv_direct)
-            mem.kv_ssd->start_metal(pos, n, kv_banks[0], kv_banks[1], kv_selection_width, pass == Pass::Verify, kv_grouped);
+            mem.kv_ssd->start_metal(pos, n, kv_banks[0], kv_banks[1], kv_selection_width,
+                                    pass == Pass::Verify, kv_grouped, kv_scale_banks[0], kv_scale_banks[1]);
 #endif
         const auto status = async_seed ? ggml_backend_sched_graph_compute_async(sched, graph)
                                        : ggml_backend_sched_graph_compute(sched, graph);

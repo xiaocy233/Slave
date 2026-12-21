@@ -73,10 +73,14 @@ void gather_custom_op(Tensor *dst, int ith, int, void *userdata) {
 } // namespace
 
 QsaSsdStore::QsaSsdStore(Devices &devices, const std::string &dir, int max_cells, int qsa_layers,
-                         int total_layers, int gpu_mb, int host_mb, int max_batch_rows)
-    : impl_(std::make_unique<kv::Archive>(devices, dir, max_cells, qsa_layers, total_layers, gpu_mb, host_mb, max_batch_rows)) {}
+                         int total_layers, int gpu_mb, int host_mb, int max_batch_rows, QsaKvFormat format)
+    : impl_(std::make_unique<kv::Archive>(devices, dir, max_cells, qsa_layers, total_layers, gpu_mb, host_mb, max_batch_rows, format)) {}
 
 QsaSsdStore::~QsaSsdStore() = default;
+
+QsaKvFormat QsaSsdStore::kv_format() const {
+    return impl_->kv_format;
+}
 
 void QsaSsdStore::init_layer(int global_layer, int head_dim, int kv_heads, int index_budget) {
     impl_->at(global_layer).init(head_dim, kv_heads, index_budget);
@@ -344,9 +348,9 @@ QsaTileKv QsaSsdStore::gather_tile(ggml_context *c, ggml_backend_sched_t sched, 
 
 std::shared_ptr<QsaSsdStore> make_qsa_ssd_store(Devices &devices, const std::string &dir, int max_cells,
                                                 int qsa_layers, int total_layers, int gpu_mb,
-                                                int host_mb, int max_batch_rows) {
+                                                int host_mb, int max_batch_rows, QsaKvFormat format) {
     return std::make_shared<QsaSsdStore>(devices, dir, max_cells, qsa_layers, total_layers,
-                                         gpu_mb, host_mb, max_batch_rows);
+                                         gpu_mb, host_mb, max_batch_rows, format);
 }
 
 } // namespace qwenedge::native
