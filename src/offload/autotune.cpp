@@ -205,7 +205,7 @@ NonKvVramBreakdown estimate_non_kv_vram_breakdown(const Weights &target, const W
     if (mixed && target.dimensions.used > 0 && target.architecture.routed) {
         const auto &names = *target.architecture.routed;
         const auto *g0 = target.get(target.layer_name(0, names.gate));
-        const uint64_t width = uint64_t(g0->ne[0]), inner = uint64_t(g0->ne[1]);
+        const uint64_t width = (g0->type == GGML_TYPE_I8) ? uint64_t(target.dimensions.hidden) : uint64_t(g0->ne[0]), inner = uint64_t(g0->ne[1]);
         const uint64_t work_rows = uint64_t(std::min(std::max(eff_prefill, draft_tokens + 1), context));
         const uint64_t fb_rows = std::min<uint64_t>(work_rows, 255);
         const uint64_t top_k = uint64_t(target.dimensions.used);
@@ -306,7 +306,7 @@ HardwareOffloadPlan plan_hardware_offload(
 #endif
         // Leave 2 physical cores free on high-core NUMA sockets (host/CUDA thread + OS/driver)
         // to eliminate spin-wait preemption convoys under host load.
-        const int target_workers = phys_cap >= 16 ? (phys_cap - 2) : (phys_cap >= 8 ? phys_cap : phys_cap - 1);
+        const int target_workers = phys_cap >= 16 ? std::min(phys_cap - 2, 48) : (phys_cap >= 8 ? phys_cap : phys_cap - 1);
         plan.expert_threads = std::clamp(target_workers, 2, phys_cap);
         plan.threads = 1;
     }
@@ -655,7 +655,8 @@ void AutotuneController::init(Mode mode,
             costs_.ensure_shape(key, s.expert_bytes, expert_threads_);
         }
         experts_->set_tuning_policy(policy_.prefetch, policy_.cpu_cap,
-                                    /*fixed_policy=*/true, /*tunable_graph=*/true);
+                                    /*fixed_policy=*/true,
+                                    /*tunable_graph=*/(mode_ == Mode::OfflineCalibration || policy_.prefetch > 0));
         update_cold_policy();
     }
 }
@@ -670,7 +671,8 @@ void AutotuneController::begin_request() {
     cooldown_rounds_ = 0;
     consecutive_slow_rounds_ = 0;
     experts_->set_tuning_policy(policy_.prefetch, policy_.cpu_cap,
-                                /*fixed_policy=*/true, /*tunable_graph=*/true);
+                                /*fixed_policy=*/true,
+                                /*tunable_graph=*/(mode_ == Mode::OfflineCalibration || policy_.prefetch > 0));
 }
 
 void AutotuneController::prepare_round(int decode_round, int physical_rows) {
@@ -685,7 +687,7 @@ void AutotuneController::prepare_round(int decode_round, int physical_rows) {
     // (or Round 3 in OfflineCalibration after 3 graph-warmup steps).
     const int trace_start_round = (mode_ == Mode::OfflineCalibration) ? 3 : 1;
     if (decode_round < trace_start_round) {
-        experts_->set_tuning_policy(policy_.prefetch, policy_.cpu_cap, true, true);
+        experts_->set_tuning_policy(policy_.prefetch, policy_.cpu_cap, true, mode_ == Mode::OfflineCalibration || policy_.prefetch > 0);
         experts_->prepare_tuning_round(0, false, false, -1);
         return;
     }
@@ -730,7 +732,22 @@ void AutotuneController::prepare_round(int decode_round, int physical_rows) {
             force_next_sample_ = false;
             committed_since_sample_ = 0;
             if (cold_bootstrap) {
-                if (decode_round == 1) {
+                int cold_rows = 1, cold_dcap = 0;
+                compute_cold_policy(policy_, cold_rows, cold_dcap);
+                const bool keep_async_deferred = (policy_.prefetch == 0 && policy_.cpu_cap >= 16 && cold_dcap > 0);
+                if (keep_async_deferred) {
+                    // Preserve async_deferred_demand (cpu_cap >= 16, tunable_graph = false) across
+                    // early rounds so CUDA graph capture locks onto the single-pass deferred-demand path.
+                    if (decode_round == 1) {
+                        round_executed_ = policy_;
+                    } else if (decode_round == 2) {
+                        round_executed_ = {0, std::max(16, policy_.cpu_cap / 2)};
+                    } else if (decode_round == 3) {
+                        round_executed_ = {0, std::min(c_max_, std::max(16, policy_.cpu_cap))};
+                    } else {
+                        round_executed_ = policy_;
+                    }
+                } else if (decode_round == 1) {
                     round_executed_ = {0, 0};
                 } else if (decode_round == 2) {
                     round_executed_ = {std::min(4, p_max_), 0};
@@ -739,7 +756,8 @@ void AutotuneController::prepare_round(int decode_round, int physical_rows) {
                 } else if (decode_round == 4 && c_max_ > 0) {
                     round_executed_ = {0, std::min(12, c_max_)};
                 }
-                experts_->set_tuning_policy(round_executed_.prefetch, round_executed_.cpu_cap, true, true);
+                experts_->set_tuning_policy(round_executed_.prefetch, round_executed_.cpu_cap, true,
+                                            mode_ == Mode::OfflineCalibration || round_executed_.prefetch > 0);
             } else if (need_c0_probe) {
                 probe_c = std::min(2, c_max_);
                 round_executed_.cpu_cap = probe_c;
@@ -893,7 +911,8 @@ void AutotuneController::finish_round(int decode_round, int physical_rows, int c
     if (!active()) return;
     // Restore nominal policy if a 1-round probe was active in Online mode.
     if (mode_ == Mode::Online && round_executed_ != policy_) {
-        experts_->set_tuning_policy(policy_.prefetch, policy_.cpu_cap, true, true);
+        experts_->set_tuning_policy(policy_.prefetch, policy_.cpu_cap, true,
+                                    mode_ == Mode::OfflineCalibration || policy_.prefetch > 0);
     }
 
     if (round_recorded_ || round_sampled_) {
@@ -949,7 +968,8 @@ void AutotuneController::finish_round(int decode_round, int physical_rows, int c
                 rejected_policies_.push_back(policy_);
                 events_.push_back({decode_round, policy_, pre_adapt_policy_, -reg_pct, "rollback_gt2pct"});
                 policy_ = pre_adapt_policy_;
-                experts_->set_tuning_policy(policy_.prefetch, policy_.cpu_cap, true, true);
+                experts_->set_tuning_policy(policy_.prefetch, policy_.cpu_cap, true,
+                                            mode_ == Mode::OfflineCalibration || policy_.prefetch > 0);
                 update_cold_policy();
                 cooldown_rounds_ = 32;
                 steady_rounds_ = 0;
@@ -1250,7 +1270,8 @@ bool AutotuneController::try_adapt(int decode_round, size_t recent_window, doubl
     const double gain_pct = 100.0 * (incumbent_tpot / best.predicted_tpot_ms - 1.0);
     events_.push_back({decode_round, policy_, best.policy, gain_pct, reason});
     policy_ = best.policy;
-    experts_->set_tuning_policy(policy_.prefetch, policy_.cpu_cap, true, true);
+    experts_->set_tuning_policy(policy_.prefetch, policy_.cpu_cap, true,
+                                mode_ == Mode::OfflineCalibration || policy_.prefetch > 0);
     update_cold_policy();
     return true;
 }

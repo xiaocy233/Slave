@@ -108,6 +108,39 @@ __global__ void branch_scores(const float *scores, const float *query, const flo
         if (!tid) out[row*groups+g] = total;
     }
 }
+__global__ void tree_cells_kernel(int *__restrict__ out, const int *__restrict__ selected,
+                                  const int *__restrict__ positions, const DFlashTreeRow *__restrict__ tree,
+                                  int n_sel, int rows) {
+    const int x = blockIdx.x * blockDim.x + threadIdx.x;
+    const int y = blockIdx.y;
+    if (x >= n_sel || y >= rows) return;
+    int cell = selected[size_t(y) * n_sel + x];
+    const int start = positions[0];
+    if (cell >= start) {
+        const int depth = cell - start;
+        cell = -1;
+        uint32_t bits = tree[y].ancestors;
+        while (bits) {
+            const int row = __ffs(bits) - 1;
+            bits &= bits - 1;
+            if (int(tree[row].depth) == depth) {
+                cell = start + row;
+                break;
+            }
+        }
+    }
+    out[size_t(y) * n_sel + x] = cell;
+}
+__global__ void tree_dense_cells_kernel(int *__restrict__ out, const int *__restrict__ positions,
+                                        const DFlashTreeRow *__restrict__ tree, int width, int rows) {
+    const int x = blockIdx.x * blockDim.x + threadIdx.x;
+    const int y = blockIdx.y;
+    if (x >= width || y >= rows) return;
+    const int start = positions[0];
+    const int row = x - start;
+    const bool visible = (row < 0) || (row < rows && ((tree[y].ancestors & (1u << uint32_t(row))) != 0u));
+    out[size_t(y) * width + x] = visible ? x : -1;
+}
 } // namespace
 
 Tensor *cuda_tree_path_peaks(ggml_context *c, Tensor *peaks, Tensor *path) {
@@ -163,6 +196,32 @@ Tensor *cuda_tree_index_scores(ggml_context *c, Tensor *scores, Tensor *q, Tenso
             static_cast<float *>(y->data),int(y->ne[0]),int(q->ne[1]),int(y->src[3]->ne[1]),y->op_params[6],eps,theta,
             int(q->nb[1]/sizeof(float)),int(q->nb[2]/sizeof(float)));
     },nullptr);
+    return t;
+}
+Tensor *cuda_tree_cells(ggml_context *c, Tensor *selected, Tensor *pos, Tensor *tree) {
+    Tensor *args[]{selected, pos, tree};
+    auto *t = ggml_custom_4d(c, GGML_TYPE_I32, selected->ne[0], selected->ne[1], 1, 1, args, 3, require_cuda, 1, nullptr);
+    qwenedge_cuda_attach(t, [](Tensor *y, cudaStream_t stream, void *) {
+        const int n_sel = int(y->ne[0]), rows = int(y->ne[1]);
+        tree_cells_kernel<<<dim3((n_sel + 255) / 256, rows), 256, 0, stream>>>(
+            static_cast<int *>(y->data), static_cast<const int *>(y->src[0]->data),
+            static_cast<const int *>(y->src[1]->data), static_cast<const DFlashTreeRow *>(y->src[2]->data),
+            n_sel, rows);
+    }, nullptr);
+    ggml_set_name(t, "cuda_tree_cells");
+    return t;
+}
+Tensor *cuda_tree_dense_cells(ggml_context *c, Tensor *pos, Tensor *tree, int window) {
+    Tensor *args[]{pos, tree};
+    const int rows = int(ggml_nelements(pos));
+    auto *t = ggml_custom_4d(c, GGML_TYPE_I32, window, rows, 1, 1, args, 2, require_cuda, 1, nullptr);
+    qwenedge_cuda_attach(t, [](Tensor *y, cudaStream_t stream, void *) {
+        const int width = int(y->ne[0]), rows = int(y->ne[1]);
+        tree_dense_cells_kernel<<<dim3((width + 255) / 256, rows), 256, 0, stream>>>(
+            static_cast<int *>(y->data), static_cast<const int *>(y->src[0]->data),
+            static_cast<const DFlashTreeRow *>(y->src[1]->data), width, rows);
+    }, nullptr);
+    ggml_set_name(t, "cuda_tree_dense_cells");
     return t;
 }
 } // namespace qwenedge::native

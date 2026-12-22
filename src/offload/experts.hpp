@@ -32,14 +32,21 @@ class Experts {
     virtual bool four_row_router() const { return false; }
     virtual void link_prefetches(ggml_cgraph *) {}
     virtual void prepare_kernels(ggml_cgraph *) {}
-    virtual Tensor *stage(ggml_context *, int, Tensor *, Tensor *, Tensor *) { return nullptr; }
+    virtual Tensor *stage(ggml_context *, int, Tensor *, Tensor *, Tensor *, Tensor * = nullptr) { return nullptr; }
     virtual Tensor *preattn_predict(ggml_context *, int, Tensor *, bool /*immediate*/ = false,
                                     Tensor * /*dep*/ = nullptr) { return nullptr; }
     virtual Tensor *begin_predicted(ggml_context *c, int i, Tensor *x, Tensor *ids, Tensor *weights,
                                     Tensor *, Tensor * = nullptr, Tensor * = nullptr) {
         return begin(c, i, x, ids, weights);
     }
+    virtual Tensor *begin_predicted_active(ggml_context *c, int i, Tensor *x, Tensor *ids, Tensor *weights,
+                                           Tensor *prediction, Tensor *staged = nullptr, Tensor *packed_x = nullptr,
+                                           Tensor * = nullptr) {
+        return begin_predicted(c, i, x, ids, weights, prediction, staged, packed_x);
+    }
     virtual bool supports_shared_join(int) const { return false; }
+    virtual bool fully_resident() const { return false; }
+    virtual void *resident_done_event() const { return nullptr; }
     virtual bool supports_direct_routed(int, int) const { return false; }
     virtual Tensor *direct_routed(ggml_context *, ggml_backend_sched_t, ggml_backend_t, ggml_cgraph *,
                                   Tensor *, Tensor *, Tensor *, Tensor *, Tensor *&) {
@@ -62,6 +69,8 @@ class Experts {
     virtual bool stable_group_slots(int) const { return false; }
     virtual bool supports_cuda_grouped_prefill() const { return false; }
     virtual int cuda_grouped_chunks() const { return 4; }
+    virtual int cuda_moe_batch_chunks() const { return 1; }
+    virtual int cuda_grouped_step() const { return 2048; }
     // Only a non-seeding group may omit unused final-layer routes.
     virtual bool can_skip_prefix_routes(int) const { return false; }
     virtual void end_prefill() {}

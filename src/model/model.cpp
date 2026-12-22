@@ -690,6 +690,32 @@ void Weights::place_tensors(Devices &dev, int gpu_layers, bool cpu_experts, bool
     std::vector<std::pair<Tensor *, const uint32_t *>> compressible_routers;
     bool deferred_codebooks = false;
 #ifdef QWENEDGE_HAS_CUDA
+    bool keep_token_embd_gpu = false;
+    if (dev.gpu && !draft && cpu_experts && separate_head && architecture.graph == BlockGraph::HyperConnection) {
+        size_t avail_vram = 0, total_vram = 0;
+        ggml_backend_dev_memory(ggml_backend_get_device(dev.fast()), &avail_vram, &total_vram);
+        size_t model_gpu_bytes = 0;
+        auto sum_part = [&](Part &p) {
+            for (int64_t i = 0; i < gguf_get_n_tensors(p.header.get()); ++i) {
+                std::string nm = gguf_get_tensor_name(p.header.get(), i);
+                if (nm == "per_layer_token_embd.weight") continue;
+                if (auto *t = ggml_get_tensor(p.directory.get(), nm.c_str()))
+                    model_gpu_bytes += ggml_nbytes(t);
+            }
+        };
+        for (auto &p : parts) sum_part(*p);
+        if (parts.empty()) {
+            for (int64_t i = 0; i < gguf_get_n_tensors(header.get()); ++i) {
+                std::string nm = gguf_get_tensor_name(header.get(), i);
+                if (nm == "per_layer_token_embd.weight") continue;
+                if (auto *t = ggml_get_tensor(directory.get(), nm.c_str()))
+                    model_gpu_bytes += ggml_nbytes(t);
+            }
+        }
+        // Only keep token_embd on GPU if all dense + routed weights fit comfortably (>= 4 GiB headroom).
+        if (avail_vram > (size_t(4) << 30) && model_gpu_bytes < avail_vram - (size_t(4) << 30))
+            keep_token_embd_gpu = true;
+    }
     const bool cuda_affine_draft = dev.gpu && gpu_layers >= layers && architecture.dflash2();
     const auto cuda_affine_source = [](const Tensor *t) {
         return t && t->type == GGML_TYPE_BF16 && ggml_is_matrix(t) && ggml_is_contiguous(t) &&
@@ -834,7 +860,7 @@ void Weights::place_tensors(Devices &dev, int gpu_layers, bool cpu_experts, bool
                 gpu = false;
                 dflash_affine_host_bytes += ggml_nbytes(t);
             }
-            if (gpu && !draft && cpu_experts && name == "token_embd.weight" && separate_head &&
+            if (gpu && !draft && cpu_experts && !keep_token_embd_gpu && name == "token_embd.weight" && separate_head &&
                 architecture.graph == BlockGraph::HyperConnection) {
                 // Register a distinct virtual view. Page rounding on the main
                 // view could pin only the first bytes of an adjacent GGUF
@@ -913,6 +939,26 @@ void Weights::place_tensors(Devices &dev, int gpu_layers, bool cpu_experts, bool
                         continue;
 #endif
                     auto *first = members[0]->tensor;
+                    if (first->type == GGML_TYPE_I8 && !architecture.dflash2()) continue;
+#ifdef QWENEDGE_HAS_CUDA
+                    if (architecture.dflash2() && count == 3 && std::string_view(names[0]) == "attn_q.weight" &&
+                        first->type == GGML_TYPE_Q8_0) {
+                        // Keep Q standalone (eligible for dense_draft_i4) and merge [K, V] into one disjoint tensor
+                        // shared by both projections & kv_projections (eligible for dense_int8 with zero alias overlap!).
+                        auto *key = members[1]->tensor, *value = members[2]->tensor;
+                        auto *kv = ggml_new_tensor_2d(projection_views.get(), key->type, key->ne[0], key->ne[1] + value->ne[1]);
+                        if (ggml_backend_buft_get_alloc_size(buft, kv) == ggml_nbytes(kv)) {
+                            ggml_format_name(kv, "%s.kv", key->name);
+                            aliases.emplace_back(kv, key);
+                            projections.emplace(key, ProjectionSlice{kv, 0});
+                            projections.emplace(value, ProjectionSlice{kv, key->ne[1]});
+                            kv_projections.emplace(key, ProjectionSlice{kv, 0});
+                            kv_projections.emplace(value, ProjectionSlice{kv, key->ne[1]});
+                            for (int j = 0; j < count; ++j) order.push_back(members[j]);
+                            continue;
+                        }
+                    }
+#endif
                     auto *joint = ggml_new_tensor_2d(projection_views.get(), first->type, first->ne[0], rows);
                     if (ggml_backend_buft_get_alloc_size(buft, joint) != ggml_nbytes(joint)) continue;
                     ggml_format_name(joint, "%s.joined", first->name);

@@ -7,6 +7,7 @@
 // state layout, separate input/output state and snapshot-aware conv history.
 #include "gdn_prefill_kernel.hpp"
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <atomic>
 #include <cstdint>
@@ -87,10 +88,12 @@ __device__ __forceinline__ void cp16(void* dst, const void* src, int bytes) {
 }
 // QwenEdge projections retain FP32 activations; MMA fragments below use BF16.
 __device__ __forceinline__ float ld1(const float* p) { return *p; }
+__device__ __forceinline__ float ld1(const __half* p) { return __half2float(*p); }
 
 // The 4-tap causal conv + SiLU of one channel at token t from its inputs t-3 .. t (the history before the call's first
 // token), rounded as the activations are stored: the conv runs inside the kernels that read its output.
 __device__ __forceinline__ float round_as(float v, const float*) { return v; }
+__device__ __forceinline__ float round_as(float v, const __half*) { return v; }
 template <class In>
 __device__ __forceinline__ float conv_silu(float v0, float v1, float v2, float x, const float (&w)[4]) {
     const float s = __fmaf_rn(x, w[3], __fmaf_rn(v2, w[2], __fmaf_rn(v1, w[1], __fmul_rn(v0, w[0]))));
@@ -383,6 +386,7 @@ __device__ __forceinline__ void produce(ChunkShared<In, DV>& sm, const In* __res
 }
 
 __device__ __forceinline__ float2 ld2(const float* p) { return *reinterpret_cast<const float2*>(p); }
+__device__ __forceinline__ float2 ld2(const __half* p) { return __half22float2(*reinterpret_cast<const __half2*>(p)); }
 
 // The consumers convolve their own values: lane (g, t) the rows g and g + 8 of its columns 2t, 2t + 1, from the rows
 // g - 3 .. g and g + 5 .. g + 8; the rows before the chunk are the previous chunk's 13 .. 15 (lanes g = 5 .. 7 keep
@@ -545,42 +549,114 @@ __global__ void gdn_prefill_rates(GdnPrefillInput in, float *gate, float *beta) 
     gate[i] = (a > 20.f ? a : log1pf(__expf(a))) * in.decay[h];
     beta[i] = 1.f / (1.f + __expf(-in.beta[t * in.beta_stride + h]));
 }
+template<typename In>
 __global__ void gdn_prefill_history(GdnPrefillInput in, float *out) {
     const int ch = blockIdx.x * blockDim.x + threadIdx.x;
     const int channels = (2 * HK + in.heads) * S;
     if (ch >= channels) return;
     const float *hist = in.history + size_t(*in.back) * in.history_stride;
+    const auto *qkv = static_cast<const In *>(in.qkv);
 #pragma unroll
     for (int k = 0; k < 3; ++k) {
         const int t = in.rows - 3 + k;
-        out[ch * 3 + k] = t >= 0 ? in.qkv[size_t(t) * in.qkv_stride + ch] : hist[ch * 3 + t + 3];
+        out[ch * 3 + k] = t >= 0 ? ld1(qkv + size_t(t) * in.qkv_stride + ch) : hist[ch * 3 + t + 3];
     }
 }
-// One warp per head: combine output normalization, gamma and the output gate.
-template<int HV>
-__global__ void gdn_prefill_output(const __nv_bfloat16 *y, const float *z, int z_stride,
-                                  const float *gamma, float eps, bool sigmoid, float *out) {
-    const int t = blockIdx.x, warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+// One warp per head: vectorized uint2/float4 output normalization, gamma and output gate.
+__device__ __forceinline__ float4 ld4_gate(const float *z, size_t idx4) {
+    return __ldg(reinterpret_cast<const float4 *>(z) + idx4);
+}
+__device__ __forceinline__ float4 ld4_gate(const __half *z, size_t idx4) {
+    const uint2 zu = __ldg(reinterpret_cast<const uint2 *>(z) + idx4);
+    const float2 lo = __half22float2(*reinterpret_cast<const __half2 *>(&zu.x));
+    const float2 hi = __half22float2(*reinterpret_cast<const __half2 *>(&zu.y));
+    return make_float4(lo.x, lo.y, hi.x, hi.y);
+}
+template<int HV, typename GateIn>
+__global__ void gdn_prefill_output(const __nv_bfloat16 *__restrict__ y, const GateIn *__restrict__ z, int z_stride,
+                                  const float *__restrict__ gamma, float eps, bool sigmoid, float *__restrict__ out) {
+    const int t = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const float4 g4 = __ldg(reinterpret_cast<const float4 *>(gamma) + lane);
+    const int z_stride4 = z_stride >> 2;
 #pragma unroll
     for (int head = warp; head < HV; head += 16) {
-        const size_t base = (size_t(t) * HV + head) * S;
-        float a[4], sums[4];
+        const size_t base4 = (size_t(t) * HV + head) * (S >> 2);
+        const uint2 yu = __ldg(reinterpret_cast<const uint2 *>(y) + base4 + lane);
+        const float2 a0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&yu.x));
+        const float2 a1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&yu.y));
+        float sum = fmaf(a0.x, a0.x, fmaf(a0.y, a0.y, fmaf(a1.x, a1.x, a1.y * a1.y)));
 #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            a[j] = __bfloat162float(y[base + lane + 32 * j]);
-            float sum = a[j] * a[j];
+        for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+        const float inv = rsqrtf(sum * (1.0f / float(S)) + eps);
+        const float4 zv = ld4_gate(z, size_t(t) * z_stride4 + size_t(head) * (S >> 2) + lane);
+        auto gate_fn = [sigmoid](float v) {
+            const float s = 1.f / (1.f + __expf(-v));
+            return sigmoid ? s : v * s;
+        };
+        reinterpret_cast<float4 *>(out)[base4 + lane] = make_float4(
+            a0.x * inv * g4.x * gate_fn(zv.x),
+            a0.y * inv * g4.y * gate_fn(zv.y),
+            a1.x * inv * g4.z * gate_fn(zv.z),
+            a1.y * inv * g4.w * gate_fn(zv.w));
+    }
+}
+template<int HV, typename GateIn>
+__global__ void gdn_prefill_output_i8(const __nv_bfloat16 *__restrict__ y, const GateIn *__restrict__ z, int z_stride,
+                                      const float *__restrict__ gamma, float eps, bool sigmoid,
+                                      int8_t *__restrict__ dst_i8, float *__restrict__ dst_sc) {
+    constexpr int kH = (HV + 15) / 16;
+    __shared__ float s_red[16];
+    const int t = int(blockIdx.x), warp = int(threadIdx.x) >> 5, lane = int(threadIdx.x) & 31;
+    const float4 g4 = __ldg(reinterpret_cast<const float4 *>(gamma) + lane);
+    const int z_stride4 = z_stride >> 2;
+    float4 vals[kH];
+    float local_max = 0.0f;
 #pragma unroll
-            for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
-            sums[j] = sum;
-        }
-        const float inv = rsqrtf((sums[0] + sums[1] + sums[2] + sums[3]) / S + eps);
+    for (int i = 0; i < kH; ++i) {
+        const int head = warp + i * 16;
+        if (head >= HV) break;
+        const size_t base4 = (size_t(t) * HV + head) * (S >> 2);
+        const uint2 yu = __ldg(reinterpret_cast<const uint2 *>(y) + base4 + lane);
+        const float2 a0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&yu.x));
+        const float2 a1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&yu.y));
+        float sum = fmaf(a0.x, a0.x, fmaf(a0.y, a0.y, fmaf(a1.x, a1.x, a1.y * a1.y)));
 #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const int col = lane + 32 * j;
-            const float zv = z[size_t(t) * z_stride + head * S + col];
-            const float sig = 1.f / (1.f + __expf(-zv));
-            out[base + col] = a[j] * inv * gamma[col] * (sigmoid ? sig : zv * sig);
-        }
+        for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+        const float inv = rsqrtf(sum * (1.0f / float(S)) + eps);
+        const float4 zv = ld4_gate(z, size_t(t) * z_stride4 + size_t(head) * (S >> 2) + lane);
+        auto gate_fn = [sigmoid](float v) {
+            const float sv = 1.f / (1.f + __expf(-v));
+            return sigmoid ? sv : v * sv;
+        };
+        const float4 v = make_float4(
+            a0.x * inv * g4.x * gate_fn(zv.x),
+            a0.y * inv * g4.y * gate_fn(zv.y),
+            a1.x * inv * g4.z * gate_fn(zv.z),
+            a1.y * inv * g4.w * gate_fn(zv.w));
+        vals[i] = v;
+        local_max = fmaxf(local_max, fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) local_max = fmaxf(local_max, __shfl_xor_sync(0xffffffffu, local_max, o));
+    if (lane == 0) s_red[warp] = local_max;
+    __syncthreads();
+    float amax = 0.0f;
+#pragma unroll
+    for (int w = 0; w < 16; ++w) amax = fmaxf(amax, s_red[w]);
+    const float sc = amax * (1.0f / 127.0f);
+    const float inv_s = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    if (threadIdx.x == 0) dst_sc[t] = sc;
+#pragma unroll
+    for (int i = 0; i < kH; ++i) {
+        const int head = warp + i * 16;
+        if (head >= HV) break;
+        const size_t base4 = (size_t(t) * HV + head) * (S >> 2);
+        const float4 v = vals[i];
+        auto q8 = [inv_s](float x) -> int8_t {
+            int iv = __float2int_rn(x * inv_s);
+            return static_cast<int8_t>(max(-127, min(127, iv)));
+        };
+        reinterpret_cast<char4 *>(dst_i8)[base4 + lane] = make_char4(q8(v.x), q8(v.y), q8(v.z), q8(v.w));
     }
 }
 // Choose a recurrence stripe for the device's SM count.
@@ -601,32 +677,45 @@ int pick_stripe(int heads, int sms) {
     }
     return best;
 }
-template<int HV, int DV>
+template<typename In, int HV, int DV>
 void launch_chunk(const GdnPrefillInput &in, const float *initial, float *next,
                   const Workspace &w, int device, cudaStream_t stream) {
     static std::atomic<bool> configured[64]{};
     if (!configured[device].load(std::memory_order_acquire)) {
-        check(cudaFuncSetAttribute(gdn_chunk_kernel<float, HV, DV>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                   sizeof(ChunkShared<float, DV>)));
+        check(cudaFuncSetAttribute(gdn_chunk_kernel<In, HV, DV>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                   sizeof(ChunkShared<In, DV>)));
         configured[device].store(true, std::memory_order_release);
     }
-    gdn_chunk_kernel<float, HV, DV><<<HV * (S / DV), (DV / 8 + 1) * 32, sizeof(ChunkShared<float, DV>), stream>>>(
-        initial, next, in.history, in.qkv, in.conv, w.qk, w.control, w.y, in.rows,
+    gdn_chunk_kernel<In, HV, DV><<<HV * (S / DV), (DV / 8 + 1) * 32, sizeof(ChunkShared<In, DV>), stream>>>(
+        initial, next, in.history, static_cast<const In *>(in.qkv), in.conv, w.qk, w.control, w.y, in.rows,
         in.qkv_stride, in.back, in.history_stride);
 }
 template<int HV>
-void finish(const GdnPrefillInput &in, const float *initial, const float *gate, int gate_stride,
+void finish(const GdnPrefillInput &in, const float *initial, const void *gate, int gate_stride, bool gate_f16,
             const float *norm, const Workspace &w, float *out, float *state, float *history,
-            bool sigmoid, int device, int stripe, cudaStream_t stream) {
-    switch (stripe) {
-        case 8: launch_chunk<HV,8>(in,initial,state,w,device,stream); break;
-        case 16: launch_chunk<HV,16>(in,initial,state,w,device,stream); break;
-        case 32: launch_chunk<HV,32>(in,initial,state,w,device,stream); break;
-        case 64: launch_chunk<HV,64>(in,initial,state,w,device,stream); break;
-        default: throw std::runtime_error("Unsupported GDN stripe");
+            bool sigmoid, int device, int stripe, cudaStream_t stream, int8_t *out_i8, float *out_sc) {
+    auto dispatch_chunk = [&]<typename In>() {
+        switch (stripe) {
+            case 8: launch_chunk<In,HV,8>(in,initial,state,w,device,stream); break;
+            case 16: launch_chunk<In,HV,16>(in,initial,state,w,device,stream); break;
+            case 32: launch_chunk<In,HV,32>(in,initial,state,w,device,stream); break;
+            case 64: launch_chunk<In,HV,64>(in,initial,state,w,device,stream); break;
+            default: throw std::runtime_error("Unsupported GDN stripe");
+        }
+        gdn_prefill_history<In><<<((2*HK+HV)*S+127)/128,128,0,stream>>>(in,history);
+    };
+    if (in.qkv_f16) dispatch_chunk.template operator()<__half>();
+    else dispatch_chunk.template operator()<float>();
+    if (out_i8 != nullptr) {
+        if (gate_f16)
+            gdn_prefill_output_i8<HV, __half><<<in.rows,512,0,stream>>>(w.y,static_cast<const __half *>(gate),gate_stride,norm,in.epsilon,sigmoid,out_i8,out_sc);
+        else
+            gdn_prefill_output_i8<HV, float><<<in.rows,512,0,stream>>>(w.y,static_cast<const float *>(gate),gate_stride,norm,in.epsilon,sigmoid,out_i8,out_sc);
+    } else if (gate_f16) {
+        gdn_prefill_output<HV, __half><<<in.rows,512,0,stream>>>(w.y,static_cast<const __half *>(gate),gate_stride,norm,in.epsilon,sigmoid,out);
+    } else {
+        gdn_prefill_output<HV, float><<<in.rows,512,0,stream>>>(w.y,static_cast<const float *>(gate),gate_stride,norm,in.epsilon,sigmoid,out);
     }
-    gdn_prefill_history<<<((2*HK+HV)*S+127)/128,128,0,stream>>>(in,history);
-    gdn_prefill_output<HV><<<in.rows,512,0,stream>>>(w.y,gate,gate_stride,norm,in.epsilon,sigmoid,out);
 }
 } // namespace
 
@@ -637,18 +726,23 @@ void gdn_prefill_prepare_cuda(const GdnPrefillInput &in, void *scratch, cudaStre
     const Workspace w(scratch,in.rows,in.heads);
     gdn_prefill_rates<<<(in.rows*in.heads+255)/256,256,0,stream>>>(in,w.gate,w.beta);
     const int blocks = HK * ((in.rows+CK-1)/CK);
-    if (in.heads==32)
-        gdn_prepare_kernel<float,32><<<blocks,NTH,0,stream>>>(in.history,in.qkv,in.conv,w.gate,w.beta,
-            in.epsilon,in.rows,in.qkv_stride,in.back,in.history_stride,w.qk,w.control);
-    else if (in.heads==48)
-        gdn_prepare_kernel<float,48><<<blocks,NTH,0,stream>>>(in.history,in.qkv,in.conv,w.gate,w.beta,
-            in.epsilon,in.rows,in.qkv_stride,in.back,in.history_stride,w.qk,w.control);
-    else throw std::runtime_error("Unsupported GDN head geometry");
+    auto dispatch_prep = [&]<typename In>() {
+        const auto *qkv = static_cast<const In *>(in.qkv);
+        if (in.heads==32)
+            gdn_prepare_kernel<In,32><<<blocks,NTH,0,stream>>>(in.history,qkv,in.conv,w.gate,w.beta,
+                in.epsilon,in.rows,in.qkv_stride,in.back,in.history_stride,w.qk,w.control);
+        else if (in.heads==48)
+            gdn_prepare_kernel<In,48><<<blocks,NTH,0,stream>>>(in.history,qkv,in.conv,w.gate,w.beta,
+                in.epsilon,in.rows,in.qkv_stride,in.back,in.history_stride,w.qk,w.control);
+        else throw std::runtime_error("Unsupported GDN head geometry");
+    };
+    if (in.qkv_f16) dispatch_prep.template operator()<__half>();
+    else dispatch_prep.template operator()<float>();
     check(cudaGetLastError());
 }
-void gdn_prefill_finish_cuda(const GdnPrefillInput &in, const float *initial, const float *gate,
-    int gate_stride, const float *norm, void *scratch, float *out, float *next_state,
-    float *next_history, bool sigmoid, cudaStream_t stream) {
+void gdn_prefill_finish_cuda(const GdnPrefillInput &in, const float *initial, const void *gate,
+    int gate_stride, bool gate_f16, const float *norm, void *scratch, float *out, float *next_state,
+    float *next_history, bool sigmoid, cudaStream_t stream, int8_t *out_i8, float *out_sc) {
     int device=0;
     check(cudaGetDevice(&device));
     if (device<0 || device>=64) throw std::runtime_error("Invalid GDN CUDA device");
@@ -660,8 +754,8 @@ void gdn_prefill_finish_cuda(const GdnPrefillInput &in, const float *initial, co
     }
     const int stripe=pick_stripe(in.heads,sms);
     const Workspace w(scratch,in.rows,in.heads);
-    if(in.heads==32) finish<32>(in,initial,gate,gate_stride,norm,w,out,next_state,next_history,sigmoid,device,stripe,stream);
-    else if(in.heads==48) finish<48>(in,initial,gate,gate_stride,norm,w,out,next_state,next_history,sigmoid,device,stripe,stream);
+    if(in.heads==32) finish<32>(in,initial,gate,gate_stride,gate_f16,norm,w,out,next_state,next_history,sigmoid,device,stripe,stream,out_i8,out_sc);
+    else if(in.heads==48) finish<48>(in,initial,gate,gate_stride,gate_f16,norm,w,out,next_state,next_history,sigmoid,device,stripe,stream,out_i8,out_sc);
     else throw std::runtime_error("Unsupported GDN head geometry");
     check(cudaGetLastError());
 }

@@ -1,4 +1,8 @@
 #include "session_state.hpp"
+#ifdef QWENEDGE_HAS_CUDA
+#include "backend/cuda/prefill_ops.hpp"
+#include "backend/cuda/linear/dense.hpp"
+#endif
 #include "placement.hpp"
 #include "ggml-cpu.h"
 #include "graph/execution_limits.hpp"
@@ -102,10 +106,20 @@ bool resident_round(const native::Weights &model) {
 native::Vocab load_target(native::Devices &devices, native::Weights &model, const GenerationOptions &o,
                           const qwenedge_callbacks &cb, bool mixed) {
     using namespace native;
-    if (o.kv_format == QsaKvFormat::Q8) {
+    if (o.kv_format != QsaKvFormat::F16) {
 #if !defined(QWENEDGE_HAS_METAL) && !defined(QWENEDGE_HAS_CUDA)
-        throw std::invalid_argument("--kv-q8 1 requires CUDA or Metal");
+        throw std::invalid_argument("Quantized QSA KV requires CUDA or Metal");
+#elif defined(QWENEDGE_HAS_CUDA)
+        Shape shape(model);
+        if (!devices.gpu || o.cpu_kv || cb.host_kv || cb.place || !o.kv_ssd_dir.empty())
+            throw std::invalid_argument("Quantized QSA KV on CUDA requires GPU/pinned-host KV without CPU placement or QSA KV SSD");
+        if (shape.head_dim != 256 ||
+            (shape.heads != 8 * shape.kv_heads && shape.heads != 12 * shape.kv_heads) ||
+            std::none_of(shape.ratios.begin(), shape.ratios.end(), [](int r) { return r > 0; }))
+            throw std::invalid_argument("Quantized QSA KV on CUDA requires QSA with head dimension 256 and GQA 8 or 12");
 #else
+        if (o.kv_format != QsaKvFormat::Q8)
+            throw std::invalid_argument("--kv-format k8v4 requires CUDA");
         Shape shape(model);
         const bool metal_qsa_ssd =
 #ifdef QWENEDGE_HAS_METAL
@@ -121,7 +135,10 @@ native::Vocab load_target(native::Devices &devices, native::Weights &model, cons
             throw std::invalid_argument("--kv-q8 1 requires QSA with head dimension 256 and GQA 8");
 #endif
     }
-    std::fprintf(stderr, "QSA KV format: %s\n", o.kv_format == QsaKvFormat::Q8 ? "Q8 (INT8 + FP32 scales)" : "FP16");
+    std::fprintf(stderr, "QSA KV format: %s\n",
+                 o.kv_format == QsaKvFormat::NVFP4 ? "NVFP4 (FWHT-256 E2M1+E4M3 K/V)"
+                 : o.kv_format == QsaKvFormat::K8V4 ? "K8V4 (INT8 K + 4-bit V)"
+                 : o.kv_format == QsaKvFormat::Q8 ? "Q8 (INT8 K/V)" : "FP16");
     // Tokenization tables read immutable GGUF metadata; uploads only bind tensor storage.
     auto policy = devices.gpu ? std::launch::async | std::launch::deferred : std::launch::deferred;
     auto tokenizer = std::async(policy, [&model] { return Vocab(model); });
@@ -132,6 +149,17 @@ native::Vocab load_target(native::Devices &devices, native::Weights &model, cons
 #endif
     model.place_tensors(devices, o.gpu_layers, mixed, false,
                         o.draft.empty() && o.width != 0 ? EmbeddedMtp::Load : EmbeddedMtp::Skip, compact_ple);
+#ifdef QWENEDGE_HAS_CUDA
+    if (devices.gpu && !model.architecture.dflash2()) {
+        std::vector<Tensor *> i8_cands;
+        for (const auto &kv : model.by_name) {
+            if (!model.projections.count(kv.second)) i8_cands.push_back(kv.second);
+        }
+        for (const auto &kv : model.projections) i8_cands.push_back(kv.second.matrix);
+        dense_int8_repack_batch(i8_cands, model.int8_repacked);
+        if (auto *out_w = model.output_weight()) q80p_ensure_repacked(out_w);
+    }
+#endif
     bool warm_hc = false;
 #ifdef QWENEDGE_HAS_METAL
     warm_hc = model.architecture.graph == BlockGraph::HyperConnection && model.resident_backbone;
@@ -174,16 +202,72 @@ native::Vocab load_target(native::Devices &devices, native::Weights &model, cons
     return tokenizer.get();
 }
 
+#ifdef QWENEDGE_HAS_CUDA
+uint64_t cuda_total_expert_bytes(const Weights &model) {
+    if (model.dimensions.used <= 0 || !model.architecture.routed) return 0;
+    const auto &names = *model.architecture.routed;
+    uint64_t total_exp_bytes = 0;
+    const int n_layers = Shape(model).layers;
+    for (int i = 0; i < n_layers; ++i) {
+        const auto *g = model.get(model.layer_name(i, names.gate));
+        const auto *u = model.get(model.layer_name(i, names.up));
+        const auto *d = model.get(model.layer_name(i, names.down));
+        total_exp_bytes += (uint64_t(g->nb[2]) + uint64_t(u->nb[2]) + uint64_t(d->nb[2])) * uint64_t(model.dimensions.experts);
+    }
+    return total_exp_bytes;
+}
+bool cuda_experts_fit_gpu(const GenerationOptions &o, const Weights &model, const ExpertBudget &budget) {
+    if (o.resident >= 0 && o.resident < model.dimensions.experts) return false;
+    const uint64_t total_exp_bytes = cuda_total_expert_bytes(model);
+    return budget.initial_free > (2ull << 30) && total_exp_bytes + (2ull << 30) <= budget.initial_free;
+}
+uint64_t cuda_full_kv_bytes(const GenerationOptions &o, const Weights &model) {
+    const Shape sh(model);
+    int attn_layers = 0;
+    for (int i = 0; i < sh.layers; ++i)
+        if (!sh.recurrent[i]) ++attn_layers;
+    const uint64_t kv_row = uint64_t(qsa_kv_row_bytes(sh.head_dim, sh.kv_heads, o.kv_format));
+    return uint64_t(attn_layers) * uint64_t(o.context) * kv_row;
+}
+#endif
+
 } // namespace
 
 void Session::State::configure_target() {
     const bool wide_ssd = o.prefill_rows > 2048 && !o.kv_ssd_dir.empty();
+#ifdef QWENEDGE_HAS_CUDA
+    const bool cuda_hc_gpu = model.architecture.graph == BlockGraph::HyperConnection &&
+                             devices.gpu && !o.cpu_kv && !cb.place && !cb.host_kv;
+    if (!o.prefill_rows_explicit && cuda_hc_gpu && (o.prefill_rows == 0 || o.prefill_rows == 2048)) {
+        const bool all_res = cuda_experts_fit_gpu(o, model, expert_budget);
+        if (all_res) {
+            const uint64_t base_need = cuda_total_expert_bytes(model) + cuda_full_kv_bytes(o, model);
+            const uint64_t need_16k = base_need + (8ull << 30);
+            const uint64_t need_8k  = base_need + (6ull << 30);
+            if (o.context >= 16384 && expert_budget.initial_free >= need_16k)
+                o.prefill_rows = 16384;
+            else if (o.context >= 16384 && expert_budget.initial_free >= need_8k)
+                o.prefill_rows = 8192;
+            else if (o.context >= 4096)
+                o.prefill_rows = 4096;
+        } else if (o.context >= 16384) {
+            o.prefill_rows = 4096;
+        }
+    }
+    const bool cuda_wide_ok = (o.prefill_rows == 4096 || o.prefill_rows == 8192 || o.prefill_rows == 16384) && cuda_hc_gpu;
+    if (cuda_wide_ok) o.require_metal_batch = false;
+#endif
     if ((wide_ssd || o.require_metal_batch) &&
         (o.prefill_rows != 4096 || model.architecture.graph != BlockGraph::HyperConnection || !devices.gpu ||
          o.cpu_kv || cb.place || cb.host_kv))
         throw std::invalid_argument("--ubatch above 2048 requires 4096 with Metal QSA");
 #ifndef QWENEDGE_HAS_METAL
-    if (wide_ssd || o.require_metal_batch) throw std::invalid_argument("--ubatch above 2048 requires Metal QSA");
+    if (
+#ifdef QWENEDGE_HAS_CUDA
+        !cuda_wide_ok &&
+#endif
+        (wide_ssd || o.require_metal_batch))
+        throw std::invalid_argument("--ubatch above 2048 requires Metal QSA");
 #endif
 #ifdef QWENEDGE_HAS_METAL
     if (!o.kv_ssd_dir.empty() && model.architecture.graph == BlockGraph::Hybrid && o.draft.empty() && o.width < 0)
@@ -212,7 +296,15 @@ Weights *Session::State::load_draft(std::vector<int> &taps) {
     if (mtp) return draft_weights;
     const bool df2 = draft_weights->architecture.dflash2();
     if (o.width < 0 && devices.gpu && (mixed || resident_round(model))) {
-        width = df2 ? (devices.backend() == Backend::Metal ? 7 : 4) : devices.backend() == Backend::Metal ? 2 : 5;
+        width = df2 ? (devices.backend() == Backend::Metal ? 7 : 6) : devices.backend() == Backend::Metal ? 2 : 5;
+#ifdef QWENEDGE_HAS_CUDA
+        if (df2 && devices.gpu && o.dflash_strategy != DFlashStrategy::Tree &&
+            !cb.keep && o.draft_min_p <= 0.0f && !o.sampling.needs_logits() &&
+            cuda_experts_fit_gpu(o, model, expert_budget)) {
+            // All experts fit in VRAM: keep draft_min_p=0 to enable single-graph joined_dflash2 at width=7.
+            width = 7;
+        }
+#endif
 #ifdef QWENEDGE_HAS_METAL
         // With streamed experts in tree mode, seven fixed rows multiply SSD
         // misses; linear mode uses the adaptive I/O-aware bucketed cutoff (k in {0,1,3,7})
@@ -474,7 +566,7 @@ KvBudget Session::State::plan_kv(const Weights *draft_weights) {
             plan_in.cpu_kv = o.cpu_kv;
             plan_in.requested_gpu_experts = o.resident;
             plan_in.supports_mapped_qsa_kv =
-                !cb.host_kv && !tree_dflash && o.kv_format == QsaKvFormat::F16 &&
+                !cb.host_kv && !tree_dflash &&
                 !model.architecture.feature_draft() && target_shape.head_dim == 256 &&
                 (target_shape.heads == 8 * target_shape.kv_heads || target_shape.heads == 12 * target_shape.kv_heads);
 
@@ -571,7 +663,8 @@ void Session::State::configure_vocabulary(const Weights *draft_weights) {
 #elif defined(QWENEDGE_HAS_CUDA)
     const auto valid_mtp_head = [](const Tensor *v) {
         return (v->type == GGML_TYPE_Q6_K && v->ne[0] == 2048) ||
-               (v->type == GGML_TYPE_Q8_0 && v->ne[0] > 0 && v->ne[0] % 32 == 0);
+               (v->type == GGML_TYPE_Q8_0 && v->ne[0] > 0 && v->ne[0] % 32 == 0) ||
+               (v->type == GGML_TYPE_BF16 && v->ne[0] > 0 && v->ne[0] % 8 == 0);
     };
 #endif
     model.mtp_full_vocab = (o.mtp_vocab_tiles == 0);
@@ -882,6 +975,16 @@ Session::State::State(const GenerationOptions &options, const qwenedge_callbacks
     }
 #endif
 #ifdef QWENEDGE_HAS_CUDA
+    if (devices.gpu) {
+        if (draft && drafter && drafter->architecture.dflash2()) {
+            const int inj_rows = std::min(draft->memory.capacity, std::max(1, draft->shape.window - 1));
+            draft->prewarm_plan(Pass::Inject, inj_rows, false);
+        }
+        if (split && split->fully_resident()) {
+            const int pf_rows = std::min(o.prefill_rows + (o.prefill_rows >= 8192 ? 1024 : 0), target->memory.capacity);
+            target->prewarm_plan(Pass::Prefill, pf_rows, true);
+        }
+    }
     if (plan_codebooks) {
         if (!split) {
             std::map<std::pair<Pass, int>, size_t> draft_sizes;
@@ -907,13 +1010,20 @@ Session::State::State(const GenerationOptions &options, const qwenedge_callbacks
                      : tree_dflash ? "tree"
                      : draft       ? "linear"
                                    : "lookup",
-                     width, model.mtp_vocab_tiles, o.kv_format == QsaKvFormat::Q8 ? "q8" : "fp16",
+                     width, model.mtp_vocab_tiles, qsa_kv_format_name(o.kv_format),
                      int(o.sampling.greedy), o.sampling.repeat_penalty);
         if (!o.sampling.greedy)
             std::fprintf(stderr, "QWENEDGE_DEBUG seed=%llu temperature=%g top_k=%d top_p=%g min_p=%g\n",
                          static_cast<unsigned long long>(sampler.seed()), o.sampling.temperature, o.sampling.top_k,
                          o.sampling.top_p, o.sampling.min_p);
     }
+#ifdef QWENEDGE_HAS_CUDA
+    if (devices.gpu) {
+        native::cuda_warmup_prefill_ops();
+        native::qsa_cuda_warmup_prefill();
+        native::cuda_warmup_dense_ops();
+    }
+#endif
     report_memory("ready");
 }
 
@@ -935,7 +1045,7 @@ Session::State::RoundModes Session::State::round_modes(const Experts *experts) c
 #ifdef QWENEDGE_HAS_CUDA
     if (devices.gpu && model.architecture.graph == BlockGraph::HyperConnection) {
         auto *table = model.find("per_layer_token_embd.weight");
-        q4_graph = table && table->type == GGML_TYPE_IQ4_NL && table->buffer &&
+        q4_graph = table && (table->type == GGML_TYPE_IQ4_NL || table->type == GGML_TYPE_Q8_0) && table->buffer &&
                    ggml_backend_buffer_is_host(table->buffer) && ggml_is_contiguous(table);
         q4_proposal = true;
     }

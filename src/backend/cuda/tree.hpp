@@ -10,4 +10,6 @@ ggml_tensor *cuda_tree_mask(ggml_context *, ggml_tensor *positions, ggml_tensor 
 ggml_tensor *cuda_tree_index_scores(ggml_context *, ggml_tensor *scores, ggml_tensor *query,
                                      ggml_tensor *pending, ggml_tensor *ring, ggml_tensor *gamma,
                                      ggml_tensor *positions, ggml_tensor *tree, int rot, float eps, float base);
+ggml_tensor *cuda_tree_cells(ggml_context *, ggml_tensor *selected, ggml_tensor *positions, ggml_tensor *tree);
+ggml_tensor *cuda_tree_dense_cells(ggml_context *, ggml_tensor *positions, ggml_tensor *tree, int window);
 } // namespace qwenedge::native

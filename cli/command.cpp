@@ -201,7 +201,8 @@ int gguf_command(int argc, char **argv) {
                    "  --dflash-strategy S    Qwen4 DFlash2: tree (resident Metal default) or linear (SSD/CUDA/CPU default)\n"
                    "                         tree uses 1..7 --draft-tokens on CUDA or Metal\n"
                    "  --memory-report        log Metal allocations at startup and during generation\n"
-                   "  --kv-q8 0|1           QSA KV format: 0 FP16 (default), 1 INT8 with FP32 scales (CUDA/Metal)\n"
+                   "  --kv-q8 0|1           QSA KV format alias: 0 FP16, 1 Q8 (CUDA/Metal)\n"
+                   "  --kv-format F         QSA KV format: fp16 (default), q8, k8v4, nvfp4 (CUDA)\n"
                    "  --tokens N --ctx N     generation limit and context capacity (defaults: 32, 512)\n"
                    "  --ubatch N|auto        prompt rows per physical batch (auto, 1..2048, default: 2048, grouped Metal QSA also 4096)\n"
                    "  --thinking             enable reasoning in the chat template\n"
@@ -300,6 +301,14 @@ int gguf_command(int argc, char **argv) {
                 throw std::invalid_argument("--kv-q8 must be 0 or 1");
             o.kv_format = std::string_view(v) == "1" ? QsaKvFormat::Q8 : QsaKvFormat::F16;
         }
+        else if (key == "--kv-format") {
+            const std::string_view fmt(v);
+            if (fmt == "fp16" || fmt == "f16") o.kv_format = QsaKvFormat::F16;
+            else if (fmt == "q8" || fmt == "int8") o.kv_format = QsaKvFormat::Q8;
+            else if (fmt == "k8v4") o.kv_format = QsaKvFormat::K8V4;
+            else if (fmt == "nvfp4" || fmt == "fp4" || fmt == "k4v4") o.kv_format = QsaKvFormat::NVFP4;
+            else throw std::invalid_argument("--kv-format must be fp16, q8, k8v4, or nvfp4");
+        }
         else if (key == "--dflash-strategy") {
             const std::string_view strategy(v);
             if (strategy == "tree") o.dflash_strategy = DFlashStrategy::Tree;
@@ -327,8 +336,11 @@ int gguf_command(int argc, char **argv) {
         }
         else if (key == "--output-json")
             output_json_path = v;
-        else if (key == "--ubatch")
-            o.prefill_rows = std::string_view(v) == "auto" ? 0 : integer(v, 1, 4096);
+        else if (key == "--ubatch") {
+            const bool is_auto = std::string_view(v) == "auto";
+            o.prefill_rows = is_auto ? 0 : integer(v, 1, 16384);
+            o.prefill_rows_explicit = !is_auto;
+        }
         else if (key == "--mtp-vocab-tiles") {
             o.mtp_vocab_tiles = integer(v, 0, 2048);
             o.mtp_tiles_explicit = true;
@@ -382,9 +394,9 @@ int gguf_command(int argc, char **argv) {
             throw std::invalid_argument("Unknown option " + std::string(key));
     }
     o.sampling.greedy = o.sampling.temperature == 0 || greedy.value_or(!sampling_requested);
-    if (o.prefill_rows > 2048 && o.prefill_rows != 4096)
+    if (o.prefill_rows > 2048 && o.prefill_rows != 4096 && o.prefill_rows != 8192 && o.prefill_rows != 16384)
         throw std::invalid_argument("--ubatch above 2048 requires 4096 with Metal QSA");
-    o.require_metal_batch = o.prefill_rows == 4096;
+    o.require_metal_batch = o.prefill_rows > 2048;
     if (o.available_memory && o.resident >= 0)
         throw std::invalid_argument("--available-memory-gib and --gpu-experts cannot be used together");
     if (o.model.empty() || o.prompt.empty())
@@ -493,6 +505,7 @@ int autotune_command(int argc, char **argv, int first_arg) {
                    "  --draft-tokens N       每轮投机草稿步数上限 (默认: 3)\n"
                    "  --mtp-vocab-tiles N    MTP 草稿词表分块裁剪数 (Qwen4 默认自动: 256)\n"
                    "  --kv-q8 0|1           QSA KV: 0 FP16 (default), 1 Q8 (CUDA/Metal)\n"
+                   "  --kv-format F         QSA KV format: fp16 (default), q8, k8v4, nvfp4 (CUDA)\n"
                    "  --kv-ssd-dir DIR       配合 QSA KV SSD 分层卸载测算显存（无效路径则不开启）\n";
             return 0;
         }
@@ -523,6 +536,14 @@ int autotune_command(int argc, char **argv, int first_arg) {
             if (std::string_view(v) != "0" && std::string_view(v) != "1")
                 throw std::invalid_argument("--kv-q8 must be 0 or 1");
             opts.base.kv_format = std::string_view(v) == "1" ? QsaKvFormat::Q8 : QsaKvFormat::F16;
+        }
+        else if (key == "--kv-format") {
+            const std::string_view fmt(v);
+            if (fmt == "fp16" || fmt == "f16") opts.base.kv_format = QsaKvFormat::F16;
+            else if (fmt == "q8" || fmt == "int8") opts.base.kv_format = QsaKvFormat::Q8;
+            else if (fmt == "k8v4") opts.base.kv_format = QsaKvFormat::K8V4;
+            else if (fmt == "nvfp4" || fmt == "fp4" || fmt == "k4v4") opts.base.kv_format = QsaKvFormat::NVFP4;
+            else throw std::invalid_argument("--kv-format must be fp16, q8, k8v4, or nvfp4");
         }
         else if (key == "--output" || key == "-o")
             opts.output_path = v;

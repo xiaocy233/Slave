@@ -101,6 +101,8 @@ struct Weights : Part {
         size_t offset = 0;
     };
     TensorSource tensor_source(const Tensor &t) const;
+    mutable std::unordered_set<const void *> int8_repacked;
+    mutable std::unordered_set<const void *> draft_i4_repacked;
     Tensor *output_weight() const;
     size_t device_weight_bytes() const;
     size_t allocated_device_bytes() const;

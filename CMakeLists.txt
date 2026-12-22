@@ -25,7 +25,7 @@ find_package(Threads REQUIRED)
 
 if(QWENEDGE_ENABLE_CUDA)
     if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
-        set(CMAKE_CUDA_ARCHITECTURES 120-real)
+        set(CMAKE_CUDA_ARCHITECTURES 120a-real)
     endif()
     enable_language(CUDA)
     find_package(CUDAToolkit REQUIRED)

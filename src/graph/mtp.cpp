@@ -59,6 +59,101 @@ void Plan::mtp_verify(const DraftContext &draft) {
     expand(picks);
 }
 
+
+#ifdef QWENEDGE_HAS_CUDA
+Tensor *Plan::try_cuda_dflash_inject(const DraftContext &draft, const std::vector<Tensor *> &views, bool async_side) {
+    if (!devices.gpu || mem.host_buffer || !draft.model.architecture.dflash2()) return nullptr;
+    const auto &ds = draft.shape;
+    if (n < 1 || n > 8 || ds.head_dim != 128 || ds.hidden > 4096 || (ds.hidden % 64) != 0) return nullptr;
+    if (views.empty() || views.size() > size_t(async_side ? 7 : DFlashInjectSpec::kMaxTaps)) return nullptr;
+    if (ds.layers < 1 || ds.layers > DFlashInjectSpec::kMaxLayers) return nullptr;
+    for (auto *v : views) {
+        if (!v || v->type != GGML_TYPE_F32 || !ggml_is_contiguous(v) || v->ne[0] != ds.hidden || v->ne[1] != n)
+            return nullptr;
+    }
+    auto *fc_w = draft.model.get("fc.weight");
+    auto *enc_norm_w = draft.model.get("enc.output_norm.weight");
+    if (!fc_w || !enc_norm_w || enc_norm_w->type != GGML_TYPE_F32 || !ggml_is_contiguous(enc_norm_w)) return nullptr;
+
+    DFlashInjectSpec spec;
+    spec.n_taps = int(views.size());
+    spec.n_layers = ds.layers;
+    spec.n_rows = n;
+    spec.hidden = ds.hidden;
+    spec.head_dim = ds.head_dim;
+    spec.kv_heads = ds.kv_heads;
+    spec.rot = ds.rot;
+    spec.eps = ds.eps;
+    spec.base = ds.base;
+    spec.enc_norm_w = static_cast<const float *>(enc_norm_w->data);
+    spec.async_side_stream = async_side;
+
+    const int K_fc = spec.n_taps * ds.hidden;
+    auto resolve_w = [&](Tensor *w, int expected_k, int &kind, const void *&data, int &out_n) -> bool {
+        if (!w || !w->buffer || ggml_backend_buffer_is_host(w->buffer) || !ggml_is_contiguous(w) || !ggml_is_matrix(w))
+            return false;
+        Tensor *af4 = nullptr;
+        if (auto it = draft.model.dflash_affine_weights.find(w); it != draft.model.dflash_affine_weights.end())
+            af4 = it->second;
+        else if (w->type == GGML_TYPE_I8 && draft.model.number(draft.model.architecture.key("converter_revision"), 0) == 2)
+            af4 = w;
+        if (af4) {
+            if ((expected_k % 64) != 0 || af4->ne[0] != (expected_k / 64) * 36) return false;
+            kind = 1; data = af4->data; out_n = int(af4->ne[1]);
+            return true;
+        }
+        if (draft.model.int8_repacked.count(w->data) > 0) {
+            if (w->ne[0] != expected_k) return false;
+            kind = 0; data = w->data; out_n = int(w->ne[1]);
+            return true;
+        }
+        if (w->type == GGML_TYPE_Q8_0 && w->ne[0] == expected_k) {
+            kind = 2; data = w->data; out_n = int(w->ne[1]);
+            return true;
+        }
+        return false;
+    };
+
+    if (draft.model.dflash_affine_weights.count(fc_w) == 0 && fc_w->type != GGML_TYPE_I8 &&
+        draft.model.int8_repacked.count(fc_w->data) == 0 && dense_int8_eligible(fc_w)) {
+        if (dense_int8_repack_inplace(fc_w)) draft.model.int8_repacked.insert(fc_w->data);
+    }
+    if (!resolve_w(fc_w, K_fc, spec.fc_kind, spec.fc_data, spec.fc_n)) return nullptr;
+    if (spec.fc_n != ds.hidden) return nullptr;
+    spec.fc_k = K_fc;
+
+    for (int l = 0; l < ds.layers; ++l) {
+        auto *kw = draft.model.get(draft.model.layer_name(l + ds.first_layer, "attn_k.weight"));
+        auto *vw = draft.model.get(draft.model.layer_name(l + ds.first_layer, "attn_v.weight"));
+        auto *knw = draft.model.get(draft.model.layer_name(l + ds.first_layer, "attn_k_norm.weight"));
+        auto *rk = draft.memory.layers[l].k;
+        auto *rv = draft.memory.layers[l].v;
+        if (!kw || !vw || !knw || !rk || !rv) return nullptr;
+        if (knw->type != GGML_TYPE_F32 || !ggml_is_contiguous(knw) || rk->type != GGML_TYPE_F16 || rv->type != GGML_TYPE_F16)
+            return nullptr;
+        if (l == 0) spec.ring_cap = int(rk->ne[1]);
+        if (int(rk->ne[1]) != spec.ring_cap || int(rv->ne[1]) != spec.ring_cap) return nullptr;
+        auto it_k = draft.model.kv_projections.find(kw);
+        auto it_v = draft.model.kv_projections.find(vw);
+        if (it_k == draft.model.kv_projections.end() || it_v == draft.model.kv_projections.end() ||
+            it_k->second.matrix != it_v->second.matrix) return nullptr;
+        Tensor *kv_m = it_k->second.matrix;
+        if (!resolve_w(kv_m, ds.hidden, spec.kv_kind[l], spec.kv_data[l], spec.kv_n[l])) return nullptr;
+        if (spec.kv_n[l] > 4096) return nullptr;
+        spec.k_off[l] = it_k->second.offset;
+        spec.v_off[l] = it_v->second.offset;
+        spec.k_norm_w[l] = static_cast<const float *>(knw->data);
+        spec.ring_k[l] = rk->data;
+        spec.ring_v[l] = rv->data;
+        spec.ring_k_stride[l] = int(rk->nb[1] / sizeof(ggml_fp16_t));
+        spec.ring_v_stride[l] = int(rv->nb[1] / sizeof(ggml_fp16_t));
+    }
+    auto *tok = cuda_dflash_inject_run(c, positions, views.data(), int(views.size()), spec);
+    ggml_backend_sched_set_tensor_backend(sched, tok, devices.fast());
+    return tok;
+}
+#endif
+
 void Plan::inject(bool compacted) {
     if (model.architecture.dflash2() && !direct_features && !compacted) seed_rows = input(GGML_TYPE_I32, n);
     std::vector<Tensor *> views;
@@ -73,6 +168,15 @@ void Plan::inject(bool compacted) {
             views.push_back(seed_rows ? ggml_get_rows(c, f, seed_rows) : ggml_view_2d(c, f, s.hidden, n, f->nb[1], 0));
         }
     }
+#ifdef QWENEDGE_HAS_CUDA
+    if (devices.gpu && !mem.host_buffer && model.architecture.dflash2() && n <= 8) {
+        DraftContext self_draft{model, s, mem};
+        if (auto *tok = try_cuda_dflash_inject(self_draft, views, /*async_side=*/false)) {
+            expand(tok);
+            return;
+        }
+    }
+#endif
     Tensor *joined = nullptr;
 #ifdef QWENEDGE_HAS_METAL
     if (devices.gpu && (target.resident_backbone || model.architecture.dflash2()) &&
@@ -149,7 +253,13 @@ Tensor *Plan::mtp(Tensor *conditioning) {
             else if (mem.layers[0].uses_mapped_kv) {
                 auto *wr = qsa_cuda_write_kv_mapped(c, k, v, positions,
                     mem.layers[0].k_mapped_dev, mem.layers[0].v_mapped_dev, s.kv_heads * s.head_dim,
-                    mem.layers[0].k_gpu_hot, mem.layers[0].v_gpu_hot);
+                    mem.layers[0].k_gpu_hot, mem.layers[0].v_gpu_hot, mem.layers[0].kv_format);
+                ggml_backend_sched_set_tensor_backend(sched, wr, devices.fast());
+                expand(wr);
+            } else if (mem.layers[0].kv_format != QsaKvFormat::F16) {
+                auto *wr = qsa_cuda_write_kv_mapped(c, k, v, positions,
+                    nullptr, nullptr, s.kv_heads * s.head_dim,
+                    mem.layers[0].k, mem.layers[0].v, mem.layers[0].kv_format);
                 ggml_backend_sched_set_tensor_backend(sched, wr, devices.fast());
                 expand(wr);
             }

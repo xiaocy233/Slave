@@ -203,10 +203,10 @@ void Plan::dflash2() {
         // and verification. Expand on device on every replay, never on the host.
         candidate_ids = vocabulary_tile_ids(c, tiles, target.mtp_tile_width);
         candidate_count = int(candidate_ids->ne[0]);
-        auto *packed = round_quantize(c, x);
-        logits = dense_indexed_vocabulary(c, head, packed, candidate_ids, target.mtp_tile_width);
+        Tensor *inp = (head->type == GGML_TYPE_BF16) ? (ggml_is_contiguous(x) ? x : ggml_cont(c, x)) : round_quantize(c, x);
+        logits = dense_indexed_vocabulary(c, head, inp, candidate_ids, target.mtp_tile_width);
         ggml_backend_sched_set_tensor_backend(sched, candidate_ids, devices.fast());
-        ggml_backend_sched_set_tensor_backend(sched, packed, devices.fast());
+        if (inp != x) ggml_backend_sched_set_tensor_backend(sched, inp, devices.fast());
         ggml_backend_sched_set_tensor_backend(sched, logits, devices.fast());
     } else
 #endif

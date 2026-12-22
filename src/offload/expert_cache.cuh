@@ -37,6 +37,7 @@ __device__ __forceinline__ void learn_route_latency(RouteLatency *model, const R
 struct CacheState {
     int *slots, *frequency, *last_use, *last_routed, *epoch, *count;
     ExpertTransfer *copies;
+    int *slow_frequency = nullptr;
     RouteLatency *latency = nullptr;
     RouteTrial *trial = nullptr;
     const TuneControl *ctrl = nullptr;
@@ -114,10 +115,12 @@ __device__ __forceinline__ void rank_cache_256(uint64_t key, int id, int misses,
 // stays pinned for this pass. Misses with the most votes get the GPU slots.
 __global__ void plan_expert_copies(CacheState cache, const int *ids, int rows, int top,
                                    int experts, int limit, bool predict, int cpu_cap,
-                                   const float *predicted_logits, int predicted_stride = 256) {
+                                   const float *predicted_logits, int predicted_stride = 256,
+                                   const int *active_rows = nullptr) {
     extern __shared__ int data[];
     int *votes = data, *requests = data + experts, *victims = data + 2 * experts, *first = data + 3 * experts;
     const int e = threadIdx.x;
+    const int live = active_rows ? min(rows, max(1, *active_rows)) : rows;
     __shared__ TuneControl s_ctrl;
     const bool has_ctrl = (cache.ctrl != nullptr && rows <= kTuneMaxRows);
     if (has_ctrl) {
@@ -142,7 +145,7 @@ __global__ void plan_expert_copies(CacheState cache, const int *ids, int rows, i
     if (predicted_logits && (limit > 0 || !predict || (rec && s_ctrl.record_routes))) {
         const int warp = e / 32, lane = e % 32;
         const int per_lane = experts / 32;
-        if (warp < rows) {
+        if (warp < live) {
             float values[16];
             for (int i = 0; i < per_lane; ++i) values[i] = predicted_logits[warp * predicted_stride + i * 32 + lane];
             for (int k = 0; k < top; ++k) {
@@ -163,7 +166,7 @@ __global__ void plan_expert_copies(CacheState cache, const int *ids, int rows, i
         ids = selected;
     }
     if (rec && has_ctrl && s_ctrl.record_routes) {
-        const int n_ids = min(rows * top, kTuneMaxRouteIds);
+        const int n_ids = min(live * top, kTuneMaxRouteIds);
         if (predict) {
             for (int j = e; j < n_ids; j += experts) rec->predicted[j] = uint16_t(ids[j]);
             if (e == 0) rec->n_predicted = int16_t(n_ids);
@@ -182,9 +185,9 @@ __global__ void plan_expert_copies(CacheState cache, const int *ids, int rows, i
     __shared__ unsigned eligible[32];
     if (e == 0 && !predict) ++*cache.epoch;
     votes[e] = 0;
-    first[e] = rows * top;
+    first[e] = live * top;
     __syncthreads();
-    for (int j = e; j < rows * top; j += experts) {
+    for (int j = e; j < live * top; j += experts) {
         atomicAdd(votes + ids[j], 1);
         atomicMin(first + ids[j], j);
     }
@@ -248,7 +251,11 @@ __global__ void plan_expert_copies(CacheState cache, const int *ids, int rows, i
     // One block plans the whole layer. Avoid a contended counter per
     // resident victim and skip both ranking barriers for an all-hit layer.
     const int misses = __syncthreads_count(miss);
-    if (!predict && *cache.epoch > 1 && ((*cache.epoch - 1) & 7) == 0) cache.frequency[e] >>= 1;
+    if (!predict && *cache.epoch > 1) {
+        cache.frequency[e] = (cache.frequency[e] * 230) >> 8;
+        if (cache.slow_frequency)
+            cache.slow_frequency[e] = (cache.slow_frequency[e] * 1019) >> 10;
+    }
     const int available = __syncthreads_count(victim);
     const int demand_limit = (!predict && rows <= 8 && has_ctrl && s_ctrl.demand_load_cap > 0 && cpu_cap > 0)
                                  ? s_ctrl.demand_load_cap : misses;
@@ -268,24 +275,33 @@ __global__ void plan_expert_copies(CacheState cache, const int *ids, int rows, i
             }
         }
     }
+    auto lrfu_score = [&](int idx) -> int {
+        const int slow = cache.slow_frequency ? cache.slow_frequency[idx] : 0;
+        return min(1 << 20, cache.frequency[idx] + ((slow * 31) >> 8));
+    };
     if (loads && (experts == 256 || experts == 512)) {
         uint64_t key = UINT64_MAX;
-        if (miss)
-            key = (uint64_t(tail_only_cold ? 1 : 0) << 40) | (uint64_t(rows - used) << 32) | unsigned(first[e]);
+        const int sc_e = lrfu_score(e);
+        if (miss) {
+            const uint32_t inv_lrfu = uint32_t(max(0, (1 << 20) - min(1 << 20, sc_e + used * 287)));
+            key = (uint64_t(tail_only_cold ? 1 : 0) << 44) | (uint64_t(rows - used) << 36) |
+                  (uint64_t(inv_lrfu) << 12) | unsigned(first[e]);
+        }
         if (victim)
-            key = (uint64_t(1) << 63) | (uint64_t(cache.frequency[e]) << 42) |
+            key = (uint64_t(1) << 63) | (uint64_t(sc_e) << 42) |
                   (uint64_t(unsigned(cache.last_use[e])) << 10) | unsigned(slot);
         if (loads <= 4) rank_cache_few(key, e, loads, experts / 32, requests, victims);
         else if (experts == 256) rank_cache_pow2<256>(key, e, misses, loads, requests, victims);
         else rank_cache_pow2<512>(key, e, misses, loads, requests, victims);
     } else if (loads && (miss || victim)) {
         int rank = 0;
+        const int lf = lrfu_score(e);
         for (int j = 0; j < experts; ++j) {
             if (miss) {
                 if (cache.slots[j] < 0 && (votes[j] > used || (votes[j] == used && first[j] < first[e]))) ++rank;
             } else if (!votes[j] && cache.slots[j] >= 0 &&
                        !(protect_previous && cache.last_use[j] >= *cache.epoch)) {
-                const int f = cache.frequency[j], lf = cache.frequency[e];
+                const int f = lrfu_score(j);
                 const int t = cache.last_use[j], lt = cache.last_use[e];
                 if (f < lf || (f == lf && (t < lt || (t == lt && cache.slots[j] < slot)))) ++rank;
             }
@@ -293,22 +309,29 @@ __global__ void plan_expert_copies(CacheState cache, const int *ids, int rows, i
         if (rank < loads) (miss ? requests : victims)[rank] = e;
     }
     if (loads) {
+        const bool guard = !predict && rows <= 8 && has_ctrl && cpu_cap > 0 && s_ctrl.demand_load_cap > 0;
+        if (guard && e == 0) *cache.count = 0;
         __syncthreads();
         if (e < loads) {
-            const int src = requests[e], old = victims[e], dst = cache.slots[old];
-            cache.copies[e] = {src, dst};
-            cache.slots[old] = -1;
-            cache.slots[src] = dst;
-            cache.last_use[src] = *cache.epoch;
+            const int src = requests[e], old = victims[e];
+            const bool admit = !guard || (lrfu_score(src) + votes[src] * 287 >= lrfu_score(old)) || votes[src] >= 3;
+            if (admit) {
+                const int idx = guard ? atomicAdd(cache.count, 1) : e;
+                const int dst = cache.slots[old];
+                cache.copies[idx] = {src, dst};
+                cache.slots[old] = -1;
+                cache.slots[src] = dst;
+                cache.last_use[src] = *cache.epoch;
+            }
         }
         __syncthreads();
     }
     if (!predict && used) {
-        if (cache.slots[e] >= 0 && (used_core || rows <= 2)) {
-            cache.frequency[e] += used;
-            cache.last_use[e] = *cache.epoch;
-        }
         if (used_core || rows <= 2) {
+            cache.frequency[e] = min(1 << 18, cache.frequency[e] + (used << 8));
+            if (cache.slow_frequency)
+                cache.slow_frequency[e] = min(1 << 19, cache.slow_frequency[e] + (used << 8));
+            if (cache.slots[e] >= 0) cache.last_use[e] = *cache.epoch;
             cache.last_routed[e] = *cache.epoch;
         }
     }

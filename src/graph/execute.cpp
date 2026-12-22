@@ -54,6 +54,13 @@ void Plan::fill_round_control(int *dst, int pos, int back, std::span<const int> 
             dst[4 * n + 4 + j] = pos + j;
         }
     }
+    if (ple_prev) {
+        const int off = int(ple_prev->view_offs / sizeof(int));
+        for (int j = 0; j < 8; ++j) {
+            const int bp = pos - 1 - j;
+            dst[off + j] = (bp >= 0 && bp < int(mem.token_history.size())) ? mem.token_history[bp] : s.eos;
+        }
+    }
 #endif
 }
 static void gather_embeddings(const Tensor *source, std::span<const int> tokens, std::vector<char> &values,
@@ -219,6 +226,16 @@ std::vector<int> Plan::run(int pos, int back, std::span<const int> tokens, std::
 #endif
         qsa_mb.finish();
         if (split) split->check();
+#ifdef QWENEDGE_HAS_CUDA
+        if (ple_prev && !ple_graph_lookup && !mem.token_history.empty() && pos >= 0 && pos + n <= int(mem.token_history.size())) {
+            mem.token_history[pos] = tokens[0];
+            if (draft_ids && int(count) >= n - 1) {
+                std::copy_n(result, n - 1, mem.token_history.begin() + pos + 1);
+            } else {
+                std::copy_n(tokens.data(), n, mem.token_history.begin() + pos);
+            }
+        }
+#endif
         return {result, result + count};
     }
     if (control) {

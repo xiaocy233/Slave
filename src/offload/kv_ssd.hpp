@@ -1,4 +1,5 @@
 #pragma once
+#include "model/kv_format.hpp"
 #include "model/model.hpp"
 #include "model/kv_format.hpp"
 #include <cstddef>
@@ -209,13 +210,31 @@ Tensor *qsa_cuda_mailbox_write_only(ggml_context *c, Tensor *kf, Tensor *vf, Ten
 
 Tensor *qsa_cuda_write_kv_mapped(ggml_context *c, Tensor *k_cur, Tensor *v_cur, Tensor *positions,
                                  void *k_dev_ptr, void *v_dev_ptr, int kv_stride_elems,
-                                 Tensor *k_gpu_hot = nullptr, Tensor *v_gpu_hot = nullptr);
+                                 Tensor *k_gpu_hot = nullptr, Tensor *v_gpu_hot = nullptr,
+                                 QsaKvFormat kv_format = QsaKvFormat::F16);
+
+Tensor *qsa_cuda_index_select_hi(ggml_context *c, ggml_backend_t backend,
+                                 Tensor *x_f32, Tensor *w_ik_bf16, Tensor *w_ik_norm,
+                                 Tensor *w_iq_bf16, Tensor *w_iq_norm,
+                                 Tensor *raw_ring, Tensor *pooled_f16, Tensor *positions,
+                                 int groups, int heads, int pool, int top,
+                                 int rot_dims, float eps, float base,
+                                 Tensor *active_rows = nullptr);
+bool qsa_cuda_reserve_prefill_layer_stage(size_t k_bytes, size_t v_bytes);
+void qsa_cuda_release_prefill_layer_stage();
+void qsa_cuda_set_prefill_group_pos(int group_pos);
+void qsa_cuda_warmup_prefill();
+void qsa_cuda_free_lru_for_hot(const void *k_hot_ptr);
 
 Tensor *qsa_cuda_sparse_attn(ggml_context *c, Tensor *q, Tensor *k_src_or_dep, Tensor *v_src_or_null,
                              Tensor *sel_ids_or_null, Tensor *positions,
                              const void *k_dev_override, const void *v_dev_override,
                              int kv_heads, int head_dim, int window, float scale,
-                             Tensor *k_gpu_hot = nullptr, Tensor *v_gpu_hot = nullptr);
+                             Tensor *k_gpu_hot = nullptr, Tensor *v_gpu_hot = nullptr,
+                             QsaKvFormat kv_format = QsaKvFormat::F16,
+                             Tensor *gate_full = nullptr,
+                             bool wait_qsa_hi = false,
+                             Tensor *active_rows = nullptr);
 #endif
 
 } // namespace qwenedge::native

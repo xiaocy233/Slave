@@ -13,19 +13,49 @@ struct PleMailbox {
 };
 inline bool supports_round_norm(int64_t width) { return width == 2048 || width == 4096; }
 bool supports_round_q8_product(const ggml_tensor *weight);
+struct PleDevMap {
+    static constexpr int kMaxChunks = 16;
+    int n_chunks = 0;
+    size_t chunk_start[kMaxChunks] = {};
+    size_t chunk_end[kMaxChunks] = {};
+    const char *dev_base[kMaxChunks] = {};
+};
+struct PleHashParams {
+    static constexpr int kMaxNgram = 8;
+    static constexpr int kMaxHeads = 32;
+    int ngram = 0;
+    int per_gram = 0;
+    int n_heads = 0;
+    int eos = 0;
+    uint64_t multipliers[kMaxNgram] = {};
+    uint64_t offsets[kMaxHeads] = {};
+    uint64_t moduli[kMaxHeads] = {};
+};
+const PleDevMap *ple_direct_register_cuda(const void *host_ptr, size_t total_bytes);
+ggml_tensor *ple_direct_gather_cuda(ggml_context *, ggml_tensor *ids, ggml_tensor *prev_tokens,
+                                    ggml_tensor *dep, const PleDevMap *dev_map,
+                                    const PleHashParams &hp, int width, int row_bytes,
+                                    int n_tokens, ggml_type src_type);
 ggml_tensor *ple_mailbox_publish(ggml_context *, ggml_tensor *ids, ggml_tensor *positions, PleMailbox *device_box);
 ggml_tensor *ple_mailbox_unpack_iq4(ggml_context *, ggml_tensor *dep0, ggml_tensor *dep1,
-                                    PleMailbox *device_box, const void *device_rows, int width, int total_rows);
+                                    PleMailbox *device_box, const void *device_rows, int width, int total_rows,
+                                    ggml_type src_type = GGML_TYPE_IQ4_NL);
 ggml_tensor *unpack_ple_rows(ggml_context *, ggml_tensor *rows);
 ggml_tensor *ple_convolution(ggml_context *, ggml_tensor *history, ggml_tensor *taps,
                              ggml_tensor *gated, ggml_tensor *residual);
+ggml_tensor *ple_prefill_convolution(ggml_context *, ggml_tensor *normed, ggml_tensor *state,
+                                     ggml_tensor *snapshot, ggml_tensor *taps, ggml_tensor *gated,
+                                     ggml_tensor *residual, int ngram, int slots);
 ggml_tensor *ple_state_convolution(ggml_context *, ggml_tensor *normed, ggml_tensor *state,
                                    ggml_tensor *back, ggml_tensor *taps, ggml_tensor *gated,
                                    ggml_tensor *residual, int ngram, int slots, ggml_tensor *tree = nullptr);
+void ple_gate_norm_cuda(ggml_context *, ggml_tensor *x, ggml_tensor *key, ggml_tensor *val,
+                        ggml_tensor *g_q, ggml_tensor *g_k, ggml_tensor *g_c, float eps,
+                        ggml_tensor *&gated_out, ggml_tensor *&normed_out);
 ggml_tensor *hc_norm_q8(ggml_context *, ggml_tensor *x, ggml_tensor *scale, float eps,
                         ggml_tensor *&normalized, ggml_tensor *&packed, ggml_tensor **combined = nullptr);
 ggml_tensor *hc_activate(ggml_context *, ggml_tensor *projection, int branches,
-                         ggml_tensor *&low, ggml_tensor *&injection, ggml_tensor **packed = nullptr);
+                         ggml_tensor *&low, ggml_tensor *&injection, ggml_tensor **packed = nullptr, int inj_split = 1);
 ggml_tensor *cuda_qsa_cache_q8(ggml_context *, ggml_tensor *k, ggml_tensor *v, ggml_tensor *positions,
                                 ggml_tensor *qk, ggml_tensor *qv, ggml_tensor *scales, int window);
 ggml_tensor *qsa_relu_sum(ggml_context *, ggml_tensor *raw, int heads);

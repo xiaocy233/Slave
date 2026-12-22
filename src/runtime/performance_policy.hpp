@@ -8,7 +8,7 @@
 
 namespace qwenedge::native {
 inline bool compact_vocab_policy(int rows, int columns) {
-    return rows == 1 && columns >= 65536;
+    return rows >= 1 && rows <= 8 && columns >= 65536;
 }
 inline bool warp_q6_policy(int rows, int k, int columns) {
     return (rows == 2 || rows == 3) && k == 2048 && columns >= 4096 && columns <= 12288;

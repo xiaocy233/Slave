@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstring>
 #include <numeric>
+#include <thread>
 #ifdef QWENEDGE_HAS_CUDA
 #include "ggml-cuda.h"
 #include "backend/cuda/dispatch.hpp"
@@ -73,10 +74,33 @@ static void read_ple_rows(Tensor *table, std::span<const int> rows, float *dst, 
 
     if (!warm) prefetch_ple_pages(static_cast<const char *>(table->data), table->nb[1], rows);
     const auto width = size_t(table->ne[0]);
+    const size_t stride = table->nb[1];
+    const auto *base = static_cast<const char *>(table->data);
+    if (packed && rows.size() >= 1024) {
+        const size_t n_threads = std::min<size_t>(8, std::max<size_t>(1, std::thread::hardware_concurrency() / 4));
+        if (n_threads > 1) {
+            std::vector<std::thread> workers;
+            workers.reserve(n_threads - 1);
+            auto worker = [&](size_t begin, size_t end) {
+                char *out = reinterpret_cast<char *>(dst);
+                for (size_t j = begin; j < end; ++j)
+                    std::memcpy(out + j * stride, base + size_t(rows[j]) * stride, stride);
+            };
+            const size_t chunk = (rows.size() + n_threads - 1) / n_threads;
+            for (size_t t = 1; t < n_threads; ++t) {
+                const size_t b = t * chunk;
+                if (b >= rows.size()) break;
+                workers.emplace_back(worker, b, std::min(rows.size(), b + chunk));
+            }
+            worker(0, std::min(rows.size(), chunk));
+            for (auto &w : workers) w.join();
+            return;
+        }
+    }
     auto decode = ggml_get_type_traits(table->type)->to_float;
     for (size_t j = 0; j < rows.size(); ++j) {
-        const auto *src = static_cast<const char *>(table->data) + size_t(rows[j]) * table->nb[1];
-        if (packed) std::memcpy(reinterpret_cast<char *>(dst) + j * table->nb[1], src, table->nb[1]);
+        const auto *src = base + size_t(rows[j]) * stride;
+        if (packed) std::memcpy(reinterpret_cast<char *>(dst) + j * stride, src, stride);
         else decode(src, dst + j * width, width);
     }
 }
@@ -124,7 +148,7 @@ void Plan::hash(int pos, std::span<const int> tokens, const std::function<void()
     }
     const auto bytes = ggml_nbytes(ple_input);
     auto *dst = ple_staging ? static_cast<float *>(ggml_backend_buffer_get_base(ple_staging.get())) : ple_values.data();
-    const bool packed = ple_input->type == GGML_TYPE_IQ4_NL;
+    const bool packed = (ple_input->type == GGML_TYPE_IQ4_NL || ple_input->type == GGML_TYPE_Q8_0);
 #ifdef _WIN32
     if (packed && model.gather_windows_ple(*ple_table, rows, dst)) {
         if (ple_staging) ggml_backend_tensor_set_async(devices.fast(), ple_input, dst, 0, bytes);
@@ -275,29 +299,84 @@ struct PleGraphLookup {
             throw std::invalid_argument("Unsupported PLE mailbox token count");
         const size_t header_bytes = (sizeof(PleMailbox) + 127) & ~size_t(127);
         const size_t payload_bytes = rows.size() * table->nb[1];
-        check(cudaHostAlloc(&host_alloc, header_bytes + payload_bytes, cudaHostAllocMapped));
+        const size_t need_bytes = header_bytes + payload_bytes;
         void *dev_raw = nullptr;
-        check(cudaHostGetDevicePointer(&dev_raw, host_alloc, 0));
+        {
+            std::lock_guard<std::mutex> lock(pinned_pool_mu());
+            auto &pool = pinned_pool();
+            for (size_t idx = 0; idx < pool.size(); ++idx) {
+                if (pool[idx].bytes >= need_bytes) {
+                    host_alloc = pool[idx].host;
+                    dev_raw    = pool[idx].dev;
+                    alloc_bytes = pool[idx].bytes;
+                    pool.erase(pool.begin() + ptrdiff_t(idx));
+                    break;
+                }
+            }
+        }
+        if (!host_alloc) {
+            check(cudaHostAlloc(&host_alloc, need_bytes, cudaHostAllocMapped));
+            check(cudaHostGetDevicePointer(&dev_raw, host_alloc, 0));
+            alloc_bytes = need_bytes;
+        }
         auto *dev_base = static_cast<char *>(dev_raw);
-        std::memset(host_alloc, 0, header_bytes + payload_bytes);
+        std::memset(host_alloc, 0, need_bytes);
         host_box = static_cast<PleMailbox *>(host_alloc);
         dev_box = reinterpret_cast<PleMailbox *>(dev_base);
         host_rows = static_cast<char *>(host_alloc) + header_bytes;
         dev_rows = dev_base + header_bytes;
     }
+    size_t alloc_bytes = 0;
+    struct PinnedBuf { void *host; void *dev; size_t bytes; };
+    static std::mutex &pinned_pool_mu() { static std::mutex m; return m; }
+    static std::vector<PinnedBuf> &pinned_pool() { static std::vector<PinnedBuf> v; return v; }
     ~PleGraphLookup() {
-        if (host_alloc) cudaFreeHost(host_alloc);
+        if (host_alloc) {
+            std::lock_guard<std::mutex> lock(pinned_pool_mu());
+            auto &pool = pinned_pool();
+            if (pool.size() < 8) {
+                pool.push_back({host_alloc, static_cast<void *>(dev_box), alloc_bytes});
+            } else {
+                cudaFreeHost(host_alloc);
+            }
+        }
     }
 };
 // The host already has the physical tree and its ancestor hashes. Publish
 // the request before launching verification so disk reads can overlap the
 // graph launch and the layers preceding PLE. Each plan owns one mailbox.
+static bool try_build_ple_hash_params(const Shape &s, PleHashParams &hp) {
+    if (s.ngram < 2 || s.ngram > PleHashParams::kMaxNgram || s.per_gram <= 0 ||
+        s.offsets.empty() || s.offsets.size() > PleHashParams::kMaxHeads ||
+        s.multipliers.size() < size_t(s.ngram) || s.moduli.size() != s.offsets.size())
+        return false;
+    hp.ngram = s.ngram;
+    hp.per_gram = s.per_gram;
+    hp.n_heads = int(s.offsets.size());
+    hp.eos = s.eos;
+    for (int j = 0; j < s.ngram; ++j) hp.multipliers[j] = s.multipliers[j];
+    for (int h = 0; h < hp.n_heads; ++h) {
+        hp.offsets[h] = s.offsets[h];
+        hp.moduli[h] = s.moduli[h];
+    }
+    return true;
+}
 Tensor *Plan::publish_ple_lookup() {
     if (devices.gpu && pass == Pass::Verify && draft_ids && control && !mem.host_buffer && n <= 16 &&
         s.ple_layer > 0) {
+        auto *chk_table = model.get("per_layer_token_embd.weight");
+        PleHashParams hp_chk;
+        if (ple_prev && !tree_verification &&
+            (chk_table->type == GGML_TYPE_IQ4_NL || chk_table->type == GGML_TYPE_Q8_0) &&
+            chk_table->buffer && ggml_backend_buffer_is_host(chk_table->buffer) &&
+            ggml_is_contiguous(chk_table) && chk_table->nb[1] <= 576 &&
+            try_build_ple_hash_params(s, hp_chk) &&
+            ple_direct_register_cuda(chk_table->data, ggml_nbytes(chk_table)) != nullptr) {
+            return nullptr;
+        }
         auto *table = model.get("per_layer_token_embd.weight");
-        if (table->type == GGML_TYPE_IQ4_NL && table->buffer && ggml_backend_buffer_is_host(table->buffer) &&
-            ggml_is_contiguous(table)) {
+        if ((table->type == GGML_TYPE_IQ4_NL || table->type == GGML_TYPE_Q8_0) && table->buffer &&
+            ggml_backend_buffer_is_host(table->buffer) && ggml_is_contiguous(table)) {
             ple_graph_lookup = std::make_shared<PleGraphLookup>(s, &model, table, mem.token_history, n);
             auto *ple_pending = ple_mailbox_publish(c, ids, positions, ple_graph_lookup->dev_box);
             ggml_backend_sched_set_tensor_backend(sched, ple_pending, devices.fast());
@@ -375,10 +454,20 @@ Tensor *Plan::ple_embedding(Tensor *dependency, Tensor *published) {
     }
     Tensor *selected;
 #ifdef QWENEDGE_HAS_CUDA
-    if (devices.gpu && table->type == GGML_TYPE_IQ4_NL &&
+    if (devices.gpu && (table->type == GGML_TYPE_IQ4_NL || table->type == GGML_TYPE_Q8_0) &&
         (direct_host || (table->buffer && ggml_backend_buffer_is_host(table->buffer))) && ggml_is_contiguous(table)) {
         const bool host_tree = tree_verification && direct_host && s.ple_layer > 0 && dependency;
-        if (pass == Pass::Verify && (draft_ids || host_tree) && control && !mem.host_buffer && n <= 16) {
+        PleHashParams hp_direct;
+        const PleDevMap *dev_map = nullptr;
+        if (pass == Pass::Verify && ple_prev && !tree_verification && !direct_host && !mem.host_buffer && n <= 16 &&
+            table->nb[1] <= 576 && try_build_ple_hash_params(s, hp_direct)) {
+            dev_map = ple_direct_register_cuda(table->data, ggml_nbytes(table));
+        }
+        if (dev_map) {
+            selected = ple_direct_gather_cuda(c, ids, ple_prev, dependency, dev_map, hp_direct,
+                                              int(table->ne[0]), int(table->nb[1]), n, table->type);
+            ggml_backend_sched_set_tensor_backend(sched, selected, devices.fast());
+        } else if (pass == Pass::Verify && (draft_ids || host_tree) && control && !mem.host_buffer && n <= 16) {
             if (host_tree) {
                 ple_graph_lookup = std::make_shared<PleGraphLookup>(s, &model, table, mem.token_history, n);
                 published = control;
@@ -390,13 +479,13 @@ Tensor *Plan::ple_embedding(Tensor *dependency, Tensor *published) {
             }
             selected = ple_mailbox_unpack_iq4(c, published, dependency, ple_graph_lookup->dev_box,
                                               ple_graph_lookup->dev_rows, int(table->ne[0]),
-                                              n * int(s.offsets.size()));
+                                              n * int(s.offsets.size()), table->type);
             ggml_backend_sched_set_tensor_backend(sched, selected, devices.fast());
         } else {
-            ple_input = input(GGML_TYPE_IQ4_NL, int(table->ne[0]), n * int(s.offsets.size()));
+            ple_input = input(table->type, int(table->ne[0]), n * int(s.offsets.size()));
             ggml_backend_sched_set_tensor_backend(sched, ple_input, devices.fast());
             ple_staging.reset(ggml_backend_buft_alloc_buffer(ggml_backend_cuda_host_buffer_type(), ggml_nbytes(ple_input)));
-            if (!ple_staging) ple_values.resize(ggml_nelements(ple_input));
+            if (!ple_staging) ple_values.resize((ggml_nbytes(ple_input) + sizeof(float) - 1) / sizeof(float));
             selected = unpack_ple_rows(c, ple_input);
             ggml_backend_sched_set_tensor_backend(sched, selected, devices.fast());
         }
@@ -422,17 +511,35 @@ Tensor *Plan::ple_embedding(Tensor *dependency, Tensor *published) {
 Tensor *Plan::ple(int i, Tensor *x, Tensor *emb) {
     auto gamma = [&](const char *key) { return ggml_reshape_2d(c, weight(i, key), s.hidden, s.hc); };
     auto *key = ggml_reshape_3d(c, project(i, "ple_key.weight", emb), s.hidden, s.hc, n);
-    auto *q = norm(x, gamma("ple_norm_query.weight"));
-    auto *score =
-        ggml_scale(c, ggml_sum_rows(c, ggml_mul(c, norm(key, gamma("ple_norm_key.weight")), q)),
-                   1.f / std::sqrt(float(s.hidden)));
-    auto *magnitude = ggml_sqrt(c, ggml_clamp(c, ggml_abs(c, score), 1e-6f, INFINITY));
-    auto *gate = ggml_sigmoid(c, ggml_mul(c, ggml_sgn(c, score), magnitude));
-    auto *v = ggml_repeat_4d(c, ggml_reshape_3d(c, project(i, "ple_value.weight", emb), s.hidden, 1, n),
-                             s.hidden, s.hc, n, 1);
-    auto *gated = ggml_mul(c, v, gate);
+    auto *val_raw = project(i, "ple_value.weight", emb);
     int channels = s.hidden * s.hc;
-    auto *normed = norm(gated, gamma("ple_norm_conv.weight"));
+    Tensor *gated = nullptr, *normed = nullptr;
+#ifdef QWENEDGE_HAS_CUDA
+    if (devices.gpu && !mem.host_buffer && x->type == GGML_TYPE_F32 && key->type == GGML_TYPE_F32 &&
+        val_raw->type == GGML_TYPE_F32 && (s.hidden % 4) == 0 &&
+        ggml_is_contiguous(x) && ggml_is_contiguous(key) && ggml_is_contiguous(val_raw)) {
+        auto *gq = gamma("ple_norm_query.weight");
+        auto *gk = gamma("ple_norm_key.weight");
+        auto *gc = gamma("ple_norm_conv.weight");
+        if (gq->type == GGML_TYPE_F32 && gk->type == GGML_TYPE_F32 && gc->type == GGML_TYPE_F32 &&
+            ggml_is_contiguous(gq) && ggml_is_contiguous(gk) && ggml_is_contiguous(gc)) {
+            ple_gate_norm_cuda(c, x, key, val_raw, gq, gk, gc, s.eps, gated, normed);
+            ggml_backend_sched_set_tensor_backend(sched, gated->view_src, devices.fast());
+        }
+    }
+#endif
+    if (!gated) {
+        auto *q = norm(x, gamma("ple_norm_query.weight"));
+        auto *score =
+            ggml_scale(c, ggml_sum_rows(c, ggml_mul(c, norm(key, gamma("ple_norm_key.weight")), q)),
+                       1.f / std::sqrt(float(s.hidden)));
+        auto *magnitude = ggml_sqrt(c, ggml_clamp(c, ggml_abs(c, score), 1e-6f, INFINITY));
+        auto *gate = ggml_sigmoid(c, ggml_mul(c, ggml_sgn(c, score), magnitude));
+        auto *v = ggml_repeat_4d(c, ggml_reshape_3d(c, val_raw, s.hidden, 1, n),
+                                 s.hidden, s.hc, n, 1);
+        gated = ggml_mul(c, v, gate);
+        normed = norm(gated, gamma("ple_norm_conv.weight"));
+    }
     auto *kernel = weight(i, "ple_conv1d.weight");
     int h = (int(kernel->ne[0]) - 1) * s.ngram;
     auto *state = mem.layers[i].ple;
@@ -448,11 +555,20 @@ Tensor *Plan::ple(int i, Tensor *x, Tensor *emb) {
     }
 #endif
 #ifdef QWENEDGE_HAS_CUDA
+    const bool cuda_ple_tap = (kernel->type == GGML_TYPE_F16 || kernel->type == GGML_TYPE_BF16 || kernel->type == GGML_TYPE_F32);
     if (devices.gpu && !mem.host_buffer && n <= 8 && h + n <= 24 &&
-        kernel->type == GGML_TYPE_F16 && kernel->ne[0] == 4 && kernel->ne[1] == channels &&
+        cuda_ple_tap && kernel->ne[0] == 4 && kernel->ne[1] == channels &&
         ggml_is_contiguous(kernel) && ggml_is_contiguous(normed) && ggml_is_contiguous(gated) &&
         ggml_is_contiguous(x)) {
         auto *out = ple_state_convolution(c, normed, state, snapshot_index(), kernel, gated, x, s.ngram, slots, tree_rows);
+        ggml_backend_sched_set_tensor_backend(sched, out, devices.fast());
+        return out;
+    }
+    if (devices.gpu && !mem.host_buffer && !tree_verification && n > 8 && n >= h + slots - 1 &&
+        (channels % 4) == 0 && cuda_ple_tap && kernel->ne[0] == 4 && kernel->ne[1] == channels &&
+        ggml_is_contiguous(kernel) && ggml_is_contiguous(normed) && ggml_is_contiguous(gated) &&
+        ggml_is_contiguous(x)) {
+        auto *out = ple_prefill_convolution(c, normed, state, snapshot_index(), kernel, gated, x, s.ngram, slots);
         ggml_backend_sched_set_tensor_backend(sched, out, devices.fast());
         return out;
     }
@@ -467,7 +583,7 @@ Tensor *Plan::ple(int i, Tensor *x, Tensor *emb) {
         expand(ggml_cpy(c, src, dst));
     }
 #ifdef QWENEDGE_HAS_CUDA
-    if (devices.gpu && kernel->type == GGML_TYPE_F16 && kernel->ne[0] == 4 && kernel->ne[1] == channels &&
+    if (devices.gpu && cuda_ple_tap && kernel->ne[0] == 4 && kernel->ne[1] == channels &&
         ggml_is_contiguous(kernel) && ggml_is_contiguous(padded) && ggml_is_contiguous(gated) && ggml_is_contiguous(x)) {
         auto *out = ple_convolution(c, padded, kernel, gated, x);
         ggml_backend_sched_set_tensor_backend(sched, out, devices.fast());

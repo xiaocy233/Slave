@@ -149,6 +149,9 @@ void validate_draft(const Weights &target, const Weights &draft, int vocabulary,
             draft.number(draft.architecture.key("conv_kernel_size"), 2) != 2 ||
             draft.number(draft.architecture.key("conv_group_size"), 16) != 16)
             throw std::runtime_error("Incompatible Qwen4 DFlash2 (hc_mean) checkpoint");
+        const int rev = draft.number(draft.architecture.key("converter_revision"), 0);
+        if (rev == 2 && (backend != Backend::Cuda || draft.text(draft.architecture.key("projection_dtype")) != "af4"))
+            throw std::runtime_error("DFlash2 revision 2 requires CUDA AF4G64");
         for (int tap : shape.taps)
             if (tap < 0 || tap >= target.dimensions.target_blocks())
                 throw std::runtime_error("DFlash2 hc_mean capture is outside target layers");

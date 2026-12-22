@@ -19,6 +19,21 @@ __global__ void unpack_iq4_rows(const block_iq4_nl *blocks, float *values, int p
     out[0] = d * kvalues_iq4nl[q & 15];
     out[16] = d * kvalues_iq4nl[q >> 4];
 }
+__global__ void unpack_q8_0_rows(const block_q8_0 *blocks, float *values, int total_blocks) {
+    const int idx = int(blockIdx.x) * int(blockDim.x) + int(threadIdx.x);
+    const int blk = idx >> 3;
+    if (blk >= total_blocks) return;
+    const int g = idx & 7;
+    const auto &block = blocks[blk];
+    const float d = __half2float(block.d);
+    const int off = g << 2;
+    const float4 v = make_float4(
+        d * float(block.qs[off + 0]),
+        d * float(block.qs[off + 1]),
+        d * float(block.qs[off + 2]),
+        d * float(block.qs[off + 3]));
+    reinterpret_cast<float4 *>(values + size_t(blk) * 32 + off)[0] = v;
+}
 __device__ __forceinline__ uint32_t ple_system_read_u32(const uint32_t *p) {
 #if __CUDA_ARCH__ >= 700
     uint32_t v;
@@ -103,11 +118,220 @@ __global__ void unpack_ple_iq4_coalesced(const PleMailbox *box, const block_iq4_
         out[16] = d * kvalues_iq4nl[q >> 4];
     }
 }
+
+// Fused PLE query/key RMSNorm + scaled dot + signed-sqrt-sigmoid gate + value gating + conv RMSNorm.
+// Replaces 15 separate kernels in Plan::ple() with ONE single CTA-per-(hc, token) pass!
+__global__ void __launch_bounds__(256, 4) ple_gate_norm_kernel(
+        const float *__restrict__ x,
+        const float *__restrict__ key,
+        const float *__restrict__ val,
+        const float *__restrict__ g_q,
+        const float *__restrict__ g_k,
+        const float *__restrict__ g_c,
+        float *__restrict__ gated_out,
+        float *__restrict__ normed_out,
+        int hidden, int hc, float eps) {
+    const int h = int(blockIdx.x);
+    const int tok = int(blockIdx.y);
+    const int tid = int(threadIdx.x);
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int w4 = hidden >> 2;
+    const size_t xk_base4 = (size_t(tok) * hc + h) * w4;
+    const size_t v_base4  = size_t(tok) * w4;
+    const size_t g_base4  = size_t(h) * w4;
+
+    const float4 *x4p  = reinterpret_cast<const float4 *>(x) + xk_base4;
+    const float4 *k4p  = reinterpret_cast<const float4 *>(key) + xk_base4;
+    const float4 *v4p  = reinterpret_cast<const float4 *>(val) + v_base4;
+    const float4 *gq4p = reinterpret_cast<const float4 *>(g_q) + g_base4;
+    const float4 *gk4p = reinterpret_cast<const float4 *>(g_k) + g_base4;
+    const float4 *gc4p = reinterpret_cast<const float4 *>(g_c) + g_base4;
+
+    float sx = 0.f, sk = 0.f, sdot = 0.f;
+    for (int i = tid; i < w4; i += 256) {
+        const float4 xv = x4p[i];
+        const float4 kv = k4p[i];
+        const float4 gqv = gq4p[i];
+        const float4 gkv = gk4p[i];
+        sx   += xv.x * xv.x + xv.y * xv.y + xv.z * xv.z + xv.w * xv.w;
+        sk   += kv.x * kv.x + kv.y * kv.y + kv.z * kv.z + kv.w * kv.w;
+        sdot += (xv.x * gqv.x) * (kv.x * gkv.x) + (xv.y * gqv.y) * (kv.y * gkv.y) +
+                (xv.z * gqv.z) * (kv.z * gkv.z) + (xv.w * gqv.w) * (kv.w * gkv.w);
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        sx   += __shfl_xor_sync(0xffffffffu, sx, o);
+        sk   += __shfl_xor_sync(0xffffffffu, sk, o);
+        sdot += __shfl_xor_sync(0xffffffffu, sdot, o);
+    }
+    __shared__ float s_buf[3][8];
+    if (lane == 0) { s_buf[0][warp] = sx; s_buf[1][warp] = sk; s_buf[2][warp] = sdot; }
+    __syncthreads();
+    if (warp == 0) {
+        float a = lane < 8 ? s_buf[0][lane] : 0.f;
+        float b = lane < 8 ? s_buf[1][lane] : 0.f;
+        float d = lane < 8 ? s_buf[2][lane] : 0.f;
+#pragma unroll
+        for (int o = 4; o > 0; o >>= 1) {
+            a += __shfl_xor_sync(0xffffffffu, a, o);
+            b += __shfl_xor_sync(0xffffffffu, b, o);
+            d += __shfl_xor_sync(0xffffffffu, d, o);
+        }
+        if (lane == 0) {
+            const float inv_x = rsqrtf(a / float(hidden) + eps);
+            const float inv_k = rsqrtf(b / float(hidden) + eps);
+            const float score = d * (inv_x * inv_k * rsqrtf(float(hidden)));
+            const float mag = sqrtf(fmaxf(fabsf(score), 1e-6f));
+            const float sgn = score > 0.f ? 1.f : (score < 0.f ? -1.f : 0.f);
+            s_buf[0][0] = __frcp_rn(1.f + __expf(-(sgn * mag)));
+        }
+    }
+    __syncthreads();
+    const float gate = s_buf[0][0];
+
+    float4 *gd_out = reinterpret_cast<float4 *>(gated_out) + xk_base4;
+    float sg = 0.f;
+    for (int i = tid; i < w4; i += 256) {
+        const float4 vv = v4p[i];
+        const float4 gv = make_float4(vv.x * gate, vv.y * gate, vv.z * gate, vv.w * gate);
+        gd_out[i] = gv;
+        sg += gv.x * gv.x + gv.y * gv.y + gv.z * gv.z + gv.w * gv.w;
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) sg += __shfl_xor_sync(0xffffffffu, sg, o);
+    if (lane == 0) s_buf[0][warp] = sg;
+    __syncthreads();
+    if (warp == 0) {
+        float a = lane < 8 ? s_buf[0][lane] : 0.f;
+#pragma unroll
+        for (int o = 4; o > 0; o >>= 1) a += __shfl_xor_sync(0xffffffffu, a, o);
+        if (lane == 0) s_buf[0][0] = rsqrtf(a / float(hidden) + eps);
+    }
+    __syncthreads();
+    const float inv_g = s_buf[0][0];
+
+    float4 *nm_out = reinterpret_cast<float4 *>(normed_out) + xk_base4;
+    for (int i = tid; i < w4; i += 256) {
+        const float4 gv = gd_out[i];
+        const float4 gc = gc4p[i];
+        nm_out[i] = make_float4(gv.x * inv_g * gc.x, gv.y * inv_g * gc.y,
+                                gv.z * inv_g * gc.z, gv.w * inv_g * gc.w);
+    }
+}
+
+
+template <bool IsQ8>
+__global__ void __launch_bounds__(32, 16) ple_direct_gather_kernel(
+        const int *__restrict__ ids,
+        const int *__restrict__ prev_tokens,
+        PleDevMap map,
+        PleHashParams hp,
+        int width,
+        int row_bytes,
+        float *__restrict__ out) {
+    const int h = int(blockIdx.x);
+    const int t = int(blockIdx.y);
+    const int lane = int(threadIdx.x);
+
+    uint32_t row = 0;
+    if (lane == 0) {
+        uint64_t mixed = uint64_t(uint32_t(ids[t])) * hp.multipliers[0];
+        bool cut = false;
+        const int j_target = (h / hp.per_gram) + 1;
+        for (int j = 1; j <= j_target; ++j) {
+            const int prev = (t >= j) ? ids[t - j] : prev_tokens[j - 1 - t];
+            cut = cut || (prev == hp.eos);
+            mixed ^= uint64_t(uint32_t(cut ? hp.eos : prev)) * hp.multipliers[j];
+        }
+        row = static_cast<uint32_t>(hp.offsets[h] + mixed % hp.moduli[h]);
+    }
+    row = __shfl_sync(0xffffffffu, row, 0);
+
+    const size_t byte_off = size_t(row) * size_t(row_bytes);
+    const uint8_t *src = nullptr;
+    for (int c = 0; c < map.n_chunks; ++c) {
+        if (byte_off >= map.chunk_start[c] && byte_off + size_t(row_bytes) <= map.chunk_end[c]) {
+            src = reinterpret_cast<const uint8_t *>(map.dev_base[c] + (byte_off - map.chunk_start[c]));
+            break;
+        }
+    }
+    float *dst = out + (size_t(t) * size_t(hp.n_heads) + size_t(h)) * size_t(width);
+    if (!src) {
+        for (int i = lane; i < width; i += 32) dst[i] = 0.f;
+        return;
+    }
+
+    __shared__ uint32_t s_raw[144]; // up to 576 bytes (128-wide Q8_0=136B, IQ4_NL=72B, 256-wide Q8_0=272B)
+    const int n_words = (row_bytes + 3) >> 2;
+    if ((reinterpret_cast<uintptr_t>(src) & 3u) == 0u) {
+        const auto *src_u32 = reinterpret_cast<const uint32_t *>(src);
+        for (int w = lane; w < n_words; w += 32) s_raw[w] = src_u32[w];
+    } else {
+        auto *s_u8 = reinterpret_cast<uint8_t *>(s_raw);
+        for (int b = lane; b < row_bytes; b += 32) s_u8[b] = src[b];
+    }
+    __syncwarp();
+
+    const int n_blocks = width >> 5;
+    if constexpr (IsQ8) {
+        const auto *blks = reinterpret_cast<const block_q8_0 *>(s_raw);
+        for (int b = 0; b < n_blocks; ++b) {
+            const float d = __half2float(blks[b].d);
+            dst[b * 32 + lane] = d * float(blks[b].qs[lane]);
+        }
+    } else {
+        const auto *blks = reinterpret_cast<const block_iq4_nl *>(s_raw);
+        for (int b = 0; b < n_blocks; ++b) {
+            const float d = __half2float(blks[b].d);
+            const int q = blks[b].qs[lane & 15];
+            const int val = (lane < 16) ? kvalues_iq4nl[q & 15] : kvalues_iq4nl[q >> 4];
+            dst[b * 32 + lane] = d * float(val);
+        }
+    }
+}
+
+__global__ void unpack_ple_q8_0_coalesced(const PleMailbox *box, const block_q8_0 *blocks,
+                                          float *values, int total_blocks) {
+    if (box->timed_out) return;
+    constexpr int kBlocksPerCta = 32;
+    constexpr int kBytesPerCta = kBlocksPerCta * int(sizeof(block_q8_0)); // 1088 bytes (multiple of 4)
+    constexpr int kWordsPerCta = kBytesPerCta / 4; // 272 u32 words
+    __shared__ uint32_t smem[kWordsPerCta];
+    const int base_blk = int(blockIdx.x) * kBlocksPerCta;
+    const int n_blks = min(kBlocksPerCta, total_blocks - base_blk);
+    if (n_blks <= 0) return;
+    const int n_words = (n_blks * int(sizeof(block_q8_0)) + 3) / 4;
+    const auto *src_u32 = reinterpret_cast<const uint32_t *>(blocks + base_blk);
+    for (int w = int(threadIdx.x); w < n_words; w += int(blockDim.x))
+        smem[w] = ple_system_read_u32_relaxed(src_u32 + w);
+    __syncthreads();
+    const auto *s_blocks = reinterpret_cast<const block_q8_0 *>(smem);
+    const int tid = int(threadIdx.x);
+    const int b = tid >> 3;
+    if (b < n_blks) {
+        const int g = tid & 7;
+        const auto &blk = s_blocks[b];
+        const float d = __half2float(blk.d);
+        const int off = g << 2;
+        const float4 v = make_float4(
+            d * float(blk.qs[off + 0]),
+            d * float(blk.qs[off + 1]),
+            d * float(blk.qs[off + 2]),
+            d * float(blk.qs[off + 3]));
+        reinterpret_cast<float4 *>(values + size_t(base_blk + b) * 32 + off)[0] = v;
+    }
+}
 __device__ __forceinline__ float ple_exact_silu(float x) {
     return __fdiv_rn(x, __fadd_rn(1.0f, expf(-x)));
 }
+__device__ __forceinline__ float ple_tap_f32(float v) { return v; }
+__device__ __forceinline__ float ple_tap_f32(__half v) { return __half2float(v); }
+__device__ __forceinline__ float ple_tap_f32(__nv_bfloat16 v) { return __bfloat162float(v); }
+
+template <typename TapT>
 __global__ void ple_state_conv4(const float *normed, float *state, int slot_stride, const int *back,
-                                const __half *taps, const float *gated, const float *residual,
+                                const TapT *taps, const float *gated, const float *residual,
                                 float *result, int channels, int tokens, int ngram, int slots, const DFlashTreeRow *tree) {
     const int ch = blockIdx.x * blockDim.x + threadIdx.x;
     if (ch >= channels) return;
@@ -116,15 +340,16 @@ __global__ void ple_state_conv4(const float *normed, float *state, int slot_stri
     const float *old = state + size_t(*back) * slot_stride + size_t(ch) * h;
     for (int k = 0; k < h; ++k) buf[k] = old[k];
     if (tree) {
-        const __half *w = taps + 4 * ch;
+        const TapT *w = taps + 4 * ch;
+        const float w0 = ple_tap_f32(w[0]), w1 = ple_tap_f32(w[1]), w2 = ple_tap_f32(w[2]), w3 = ple_tap_f32(w[3]);
         for (int t = 0; t < tokens; ++t) {
             const size_t idx = size_t(t) * channels + ch;
             const float *parent = t ? state + size_t(tokens - 1 - tree[t].parent) * slot_stride + size_t(ch) * h : buf;
             float *dst = state + size_t(tokens - 1 - t) * slot_stride + size_t(ch) * h;
-            float value = __fmul_rn(parent[0], __half2float(w[0]));
-            value = __fadd_rn(value, __fmul_rn(parent[ngram], __half2float(w[1])));
-            value = __fadd_rn(value, __fmul_rn(parent[2*ngram], __half2float(w[2])));
-            value = __fadd_rn(value, __fmul_rn(normed[idx], __half2float(w[3])));
+            float value = __fmul_rn(parent[0], w0);
+            value = __fadd_rn(value, __fmul_rn(parent[ngram], w1));
+            value = __fadd_rn(value, __fmul_rn(parent[2*ngram], w2));
+            value = __fadd_rn(value, __fmul_rn(normed[idx], w3));
             for (int k = 1; k < h; ++k) dst[k-1] = parent[k];
             dst[h-1] = normed[idx];
             result[idx] = __fadd_rn(residual[idx], __fadd_rn(gated[idx], ple_exact_silu(value)));
@@ -136,8 +361,8 @@ __global__ void ple_state_conv4(const float *normed, float *state, int slot_stri
         float *dst = state + size_t(j) * slot_stride + size_t(ch) * h;
         for (int k = 0; k < h; ++k) dst[k] = buf[tokens - j + k];
     }
-    const __half *w = taps + 4 * ch;
-    const float w0 = __half2float(w[0]), w1 = __half2float(w[1]), w2 = __half2float(w[2]), w3 = __half2float(w[3]);
+    const TapT *w = taps + 4 * ch;
+    const float w0 = ple_tap_f32(w[0]), w1 = ple_tap_f32(w[1]), w2 = ple_tap_f32(w[2]), w3 = ple_tap_f32(w[3]);
     for (int t = 0; t < tokens; ++t) {
         float value = __fmul_rn(buf[t], w0);
         value = __fadd_rn(value, __fmul_rn(buf[t + ngram], w1));
@@ -147,16 +372,86 @@ __global__ void ple_state_conv4(const float *normed, float *state, int slot_stri
         result[idx] = __fadd_rn(residual[idx], __fadd_rn(gated[idx], ple_exact_silu(value)));
     }
 }
-__global__ void ple_conv_four(const float *history, const __half *taps, const float *gated,
+template <typename TapT>
+__global__ void ple_prefill_conv4_v4(const float *__restrict__ normed, const float *__restrict__ state,
+                                     int slot_stride, const int *__restrict__ snapshot,
+                                     const TapT *__restrict__ taps, const float *__restrict__ gated,
+                                     const float *__restrict__ residual, float *__restrict__ result,
+                                     int channels, int tokens, int ngram) {
+    const int c4 = blockIdx.x * blockDim.x + threadIdx.x;
+    const int t = blockIdx.y;
+    const int ch = c4 << 2;
+    if (ch >= channels || t >= tokens) return;
+    const int h = 3 * ngram;
+    const size_t ch4_stride = size_t(channels) >> 2;
+    const auto *normed4 = reinterpret_cast<const float4 *>(normed);
+    const auto *gated4 = reinterpret_cast<const float4 *>(gated);
+    const auto *res4 = reinterpret_cast<const float4 *>(residual);
+    auto *out4 = reinterpret_cast<float4 *>(result);
+
+    float4 x0, x1, x2;
+    const float4 x3 = normed4[size_t(t) * ch4_stride + c4];
+    if (t >= h) {
+        x0 = normed4[size_t(t - 3 * ngram) * ch4_stride + c4];
+        x1 = normed4[size_t(t - 2 * ngram) * ch4_stride + c4];
+        x2 = normed4[size_t(t - ngram) * ch4_stride + c4];
+    } else {
+        const float *prev = state + size_t(*snapshot) * size_t(slot_stride);
+        auto load_tap = [&](int off) -> float4 {
+            const int src_t = t + off - h;
+            if (src_t >= 0) return normed4[size_t(src_t) * ch4_stride + c4];
+            const int k = t + off;
+            return make_float4(prev[size_t(ch + 0) * h + k],
+                               prev[size_t(ch + 1) * h + k],
+                               prev[size_t(ch + 2) * h + k],
+                               prev[size_t(ch + 3) * h + k]);
+        };
+        x0 = load_tap(0);
+        x1 = load_tap(ngram);
+        x2 = load_tap(2 * ngram);
+    }
+
+    const float4 g = gated4[size_t(t) * ch4_stride + c4];
+    const float4 r = res4[size_t(t) * ch4_stride + c4];
+    const TapT *w0p = taps + 4 * (ch + 0);
+    const TapT *w1p = taps + 4 * (ch + 1);
+    const TapT *w2p = taps + 4 * (ch + 2);
+    const TapT *w3p = taps + 4 * (ch + 3);
+
+    auto eval_lane = [&](float a0, float a1, float a2, float a3, const TapT *wp, float gv, float rv) -> float {
+        float v = __fmul_rn(a0, ple_tap_f32(wp[0]));
+        v = __fadd_rn(v, __fmul_rn(a1, ple_tap_f32(wp[1])));
+        v = __fadd_rn(v, __fmul_rn(a2, ple_tap_f32(wp[2])));
+        v = __fadd_rn(v, __fmul_rn(a3, ple_tap_f32(wp[3])));
+        return __fadd_rn(rv, __fadd_rn(gv, ple_exact_silu(v)));
+    };
+
+    out4[size_t(t) * ch4_stride + c4] = make_float4(
+        eval_lane(x0.x, x1.x, x2.x, x3.x, w0p, g.x, r.x),
+        eval_lane(x0.y, x1.y, x2.y, x3.y, w1p, g.y, r.y),
+        eval_lane(x0.z, x1.z, x2.z, x3.z, w2p, g.z, r.z),
+        eval_lane(x0.w, x1.w, x2.w, x3.w, w3p, g.w, r.w));
+}
+__global__ void ple_prefill_save_state(const float *__restrict__ normed, float *__restrict__ state,
+                                       int slot_stride, int channels, int tokens, int h, int slots) {
+    const int ch = blockIdx.x * blockDim.x + threadIdx.x;
+    const int k = blockIdx.y;
+    const int j = blockIdx.z;
+    if (ch >= channels || k >= h || j >= slots) return;
+    const int src_t = tokens - j - h + k;
+    state[size_t(j) * slot_stride + size_t(ch) * h + k] = normed[size_t(src_t) * channels + ch];
+}
+template <typename TapT>
+__global__ void ple_conv_four(const float *history, const TapT *taps, const float *gated,
                               const float *residual, float *result, int channels, int stride, int dilation) {
     const int channel = blockIdx.x * blockDim.x + threadIdx.x, token = blockIdx.y;
     if (channel >= channels) return;
     const float *x = history + size_t(channel)*stride + token;
-    const __half *w = taps + 4*channel;
-    float value = __fmul_rn(x[0], __half2float(w[0]));
+    const TapT *w = taps + 4*channel;
+    float value = __fmul_rn(x[0], ple_tap_f32(w[0]));
 #pragma unroll
     for (int j=1; j<4; ++j)
-        value = __fadd_rn(value, __fmul_rn(x[j*dilation], __half2float(w[j])));
+        value = __fadd_rn(value, __fmul_rn(x[j*dilation], ple_tap_f32(w[j])));
     const size_t i = size_t(token)*channels+channel;
     result[i] = __fadd_rn(residual[i], __fadd_rn(gated[i], ple_exact_silu(value)));
 }
@@ -316,11 +611,12 @@ void launch_hc_norm(ggml_tensor *out, cudaStream_t stream, void *) {
 }
 template<bool Pack>
 __global__ void hc_branches(const float *projection, float *low, float *injection, block_q8_1 *packed,
-                            int rank, int branches) {
+                            int rank, int branches, int inj_split) {
     const int t = blockIdx.y, col = blockIdx.x * blockDim.x + threadIdx.x;
-    if (col >= rank + branches) return;
-    const float v = projection[t*(rank+branches)+col] * (1.f / branches);
+    if (col >= (inj_split == 0 ? rank : rank + branches)) return;
+    const int stride = rank + branches * inj_split;
     if (col < rank) {
+        const float v = projection[t*stride+col] * (1.f / branches);
         const float value = ggml_cuda_op_silu_single(v);
         low[t*rank+col] = value;
         if constexpr (Pack) {
@@ -330,19 +626,30 @@ __global__ void hc_branches(const float *projection, float *low, float *injectio
             b.qs[col%32] = maximum == 0.f ? 0 : int8_t(roundf(value/d));
             if (!(col%32)) b.ds = make_half2(d,sum);
         }
+    } else {
+        const int b_idx = col - rank;
+        float acc = 0.f;
+        const float *p = projection + t * stride + rank + b_idx * inj_split;
+        for (int k = 0; k < inj_split; ++k) acc += p[k];
+        const float v = acc * (1.f / branches);
+        injection[t*branches+b_idx] = 2.f * (1.f / (1.f + expf(-v)));
     }
-    else injection[t*branches+col-rank] = 2.f * (1.f / (1.f + expf(-v)));
 }
 void launch_hc_activate(ggml_tensor *out, cudaStream_t stream, void *) {
     const auto *x = out->src[0];
-    const int branches = out->op_params[6], rank = int(x->ne[0]) - branches;
+    const int branches = out->op_params[6];
+    const bool no_inject = (out->op_params[7] & (1 << 8)) != 0;
+    const int inj_split = no_inject ? 0 : ((((out->op_params[7] >> 1) & 0x7f) > 0) ? ((out->op_params[7] >> 1) & 0x7f) : 1);
+    const int rank = int(x->ne[0]) - branches * inj_split;
+    const int rows = int(x->ne[1]);
     auto *dst = static_cast<float *>(out->data);
-    const auto grid = dim3((x->ne[0]+127)/128,x->ne[1]);
-    auto *gates = dst + rank*x->ne[1];
-    if (out->op_params[7])
+    const int out_cols = no_inject ? rank : (rank + branches);
+    const auto grid = dim3((out_cols+127)/128,rows);
+    auto *gates = no_inject ? nullptr : (dst + size_t(rank)*rows);
+    if (out->op_params[7] & 1)
         hc_branches<true><<<grid,128,0,stream>>>(static_cast<const float *>(x->data),dst,gates,
-            reinterpret_cast<block_q8_1 *>(dst + ggml_nelements(x)),rank,branches);
-    else hc_branches<false><<<grid,128,0,stream>>>(static_cast<const float *>(x->data),dst,gates,nullptr,rank,branches);
+            reinterpret_cast<block_q8_1 *>(dst + size_t(out_cols) * rows),rank,branches,inj_split);
+    else hc_branches<false><<<grid,128,0,stream>>>(static_cast<const float *>(x->data),dst,gates,nullptr,rank,branches,inj_split);
 }
 __device__ __forceinline__ unsigned long long qsa_key(float value, int group) {
     return (static_cast<unsigned long long>(__float_as_uint(fmaxf(value, 0.f))) << 32) |
@@ -478,11 +785,19 @@ void launch_qsa_mask(ggml_tensor *out, cudaStream_t stream, void *) {
         count,int(out->ne[0]),out->op_params[6],out->op_params[7]);
 }
 __global__ void live_prefix(const float *scores, int *rows, int proposals, float threshold) {
+    if (threshold <= 0.f) {
+        *rows = proposals + 1;
+        return;
+    }
+    float chain = 1.f;
     int prefix = 0;
-    while (prefix < proposals && scores[prefix] >= threshold)
+    while (prefix < proposals) {
+        chain *= scores[prefix];
+        if (!(chain >= threshold)) break;
         ++prefix;
-    // Verify one low-confidence boundary token too. If correct it is free to commit.
-    *rows = min(proposals + 1, prefix + 2);
+    }
+    // Anchor + kept high-confidence chain (at least 2 rows when proposals >= 1 so 1st draft is always tried).
+    *rows = min(proposals + 1, max(proposals > 0 ? 2 : 1, prefix + 1));
 }
 void launch_prefix(ggml_tensor *out, cudaStream_t stream, void *) {
     auto *input = out->src[0];
@@ -658,18 +973,22 @@ ggml_tensor *hc_norm_q8(ggml_context *c, ggml_tensor *x, ggml_tensor *scale, flo
     return node;
 }
 ggml_tensor *hc_activate(ggml_context *c, ggml_tensor *x, int branches,
-                         ggml_tensor *&low, ggml_tensor *&injection, ggml_tensor **packed) {
-    const int64_t rank = x->ne[0] - branches, rows = x->ne[1];
+                         ggml_tensor *&low, ggml_tensor *&injection, ggml_tensor **packed, int inj_split) {
+    const bool no_inject = (inj_split == 0);
+    const int64_t rank = x->ne[0] - int64_t(branches) * inj_split, rows = x->ne[1];
+    const int64_t out_cols = no_inject ? rank : (rank + branches);
+    const int64_t out_elems = out_cols * rows;
     ggml_tensor *args[]{x};
     GGML_ASSERT(!packed || rank % 32 == 0);
     const int64_t bytes = packed ? rank / 32 * sizeof(block_q8_1) : 0;
-    auto *node = ggml_custom_4d(c, GGML_TYPE_F32, ggml_nelements(x) + bytes*rows/sizeof(float), 1, 1, 1, args, 1, require_cuda, 1, nullptr);
+    auto *node = ggml_custom_4d(c, GGML_TYPE_F32, out_elems + bytes*rows/sizeof(float), 1, 1, 1, args, 1, require_cuda, 1, nullptr);
     node->op_params[6] = branches;
-    node->op_params[7] = packed != nullptr;
+    node->op_params[7] = (packed != nullptr ? 1 : 0) | (no_inject ? (1 << 8) : (inj_split << 1));
     low = ggml_view_2d(c,node,rank,rows,rank*sizeof(float),0);
-    injection = ggml_view_2d(c,node,branches,rows,branches*sizeof(float),rank*rows*sizeof(float));
+    if (!no_inject)
+        injection = ggml_view_2d(c,node,branches,rows,branches*sizeof(float),rank*rows*sizeof(float));
     if (packed) {
-        *packed = ggml_view_2d(c,node,bytes/sizeof(float),rows,bytes,ggml_nelements(x)*sizeof(float));
+        *packed = ggml_view_2d(c,node,bytes/sizeof(float),rows,bytes,out_elems*sizeof(float));
         (*packed)->type = GGML_TYPE_I8;
         (*packed)->ne[0] = bytes;
         (*packed)->nb[0] = 1;
@@ -741,6 +1060,125 @@ ggml_tensor *round_quantize(ggml_context *c, ggml_tensor *x) {
     qwenedge_cuda_attach(node, launch_quant, nullptr);
     return node;
 }
+
+const PleDevMap *ple_direct_register_cuda(const void *host_ptr, size_t total_bytes) {
+    if (!host_ptr || total_bytes == 0) return nullptr;
+    int dev = 0, ro_ok = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&ro_ok, cudaDevAttrHostRegisterReadOnlySupported, dev) != cudaSuccess ||
+        !ro_ok) {
+        cudaGetLastError();
+        return nullptr;
+    }
+    struct Key {
+        int dev;
+        const void *ptr;
+        bool operator==(const Key &o) const { return dev == o.dev && ptr == o.ptr; }
+    };
+    struct Hash {
+        size_t operator()(const Key &k) const {
+            return std::hash<const void *>{}(k.ptr) ^ (size_t(k.dev) * 2654435761ull);
+        }
+    };
+    static std::mutex mu;
+    static std::unordered_map<Key, std::unique_ptr<PleDevMap>, Hash> cache;
+    std::lock_guard<std::mutex> lock(mu);
+    const Key key{dev, host_ptr};
+    if (auto it = cache.find(key); it != cache.end()) return it->second.get();
+
+    const long ps = sysconf(_SC_PAGESIZE);
+    if (ps <= 0) return nullptr;
+    const uintptr_t page = uintptr_t(ps);
+    const uintptr_t base_addr = reinterpret_cast<uintptr_t>(host_ptr);
+    const uintptr_t end_addr = base_addr + total_bytes;
+    constexpr uintptr_t kChunkMax = uintptr_t(4) << 30; // 4 GiB per cudaHostRegister span
+
+    auto map = std::make_unique<PleDevMap>();
+    std::vector<std::pair<void *, size_t>> pinned;
+    uintptr_t cur = (base_addr / page) * page;
+    while (cur < end_addr) {
+        if (map->n_chunks >= PleDevMap::kMaxChunks) {
+            for (auto &[p_addr, _] : pinned) cudaHostUnregister(p_addr);
+            cache.emplace(key, nullptr);
+            return nullptr;
+        }
+        uintptr_t nxt = std::min((end_addr + page - 1) / page * page, cur + kChunkMax);
+        void *addr = reinterpret_cast<void *>(cur);
+        const size_t span = size_t(nxt - cur);
+        if (cudaHostRegister(addr, span, cudaHostRegisterMapped | cudaHostRegisterReadOnly) != cudaSuccess) {
+            cudaGetLastError();
+            for (auto &[p_addr, _] : pinned) cudaHostUnregister(p_addr);
+            cache.emplace(key, nullptr);
+            return nullptr;
+        }
+        void *dev_ptr = nullptr;
+        if (cudaHostGetDevicePointer(&dev_ptr, addr, 0) != cudaSuccess) {
+            cudaGetLastError();
+            cudaHostUnregister(addr);
+            for (auto &[p_addr, _] : pinned) cudaHostUnregister(p_addr);
+            cache.emplace(key, nullptr);
+            return nullptr;
+        }
+        pinned.emplace_back(addr, span);
+        const int idx = map->n_chunks++;
+        const size_t lo = (cur > base_addr) ? size_t(cur - base_addr) : 0;
+        const size_t hi = std::min(total_bytes, size_t(nxt - base_addr));
+        map->chunk_start[idx] = lo;
+        map->chunk_end[idx] = hi;
+        map->dev_base[idx] = static_cast<const char *>(dev_ptr) + ((base_addr + lo) - cur);
+        cur = nxt;
+    }
+    const PleDevMap *ret = map.get();
+    cache.emplace(key, std::move(map));
+    return ret;
+}
+
+struct PleDirectCtx {
+    PleDevMap map;
+    PleHashParams hp;
+    int width;
+    int row_bytes;
+    int n_tokens;
+    ggml_type src_type;
+};
+
+ggml_tensor *ple_direct_gather_cuda(ggml_context *c, ggml_tensor *ids, ggml_tensor *prev_tokens,
+                                    ggml_tensor *dep, const PleDevMap *dev_map,
+                                    const PleHashParams &hp, int width, int row_bytes,
+                                    int n_tokens, ggml_type src_type) {
+    if (!dev_map || row_bytes > 576 || (width & 31) != 0) return nullptr;
+    ggml_tensor *inputs[]{ids, prev_tokens, dep};
+    auto *out = ggml_custom_4d(c, GGML_TYPE_F32, width, n_tokens * hp.n_heads, 1, 1,
+                               inputs, dep ? 3 : 2, require_cuda, 1, nullptr);
+    static std::mutex ctx_mu;
+    static std::vector<std::unique_ptr<PleDirectCtx>> ctx_pool;
+    PleDirectCtx *ctx = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(ctx_mu);
+        ctx_pool.push_back(std::make_unique<PleDirectCtx>(PleDirectCtx{*dev_map, hp, width, row_bytes, n_tokens, src_type}));
+        ctx = ctx_pool.back().get();
+    }
+    qwenedge_cuda_attach(out, [](ggml_tensor *dst, cudaStream_t stream, void *user) {
+        const auto *ctx = static_cast<const PleDirectCtx *>(user);
+        const dim3 grid(ctx->hp.n_heads, ctx->n_tokens);
+        if (ctx->src_type == GGML_TYPE_Q8_0) {
+            ple_direct_gather_kernel<true><<<grid, 32, 0, stream>>>(
+                static_cast<const int *>(dst->src[0]->data),
+                static_cast<const int *>(dst->src[1]->data),
+                ctx->map, ctx->hp, ctx->width, ctx->row_bytes,
+                static_cast<float *>(dst->data));
+        } else {
+            ple_direct_gather_kernel<false><<<grid, 32, 0, stream>>>(
+                static_cast<const int *>(dst->src[0]->data),
+                static_cast<const int *>(dst->src[1]->data),
+                ctx->map, ctx->hp, ctx->width, ctx->row_bytes,
+                static_cast<float *>(dst->data));
+        }
+    }, ctx);
+    ggml_set_name(out, "ple_direct_gather_cuda");
+    return out;
+}
+
 ggml_tensor *ple_mailbox_publish(ggml_context *c, ggml_tensor *ids, ggml_tensor *positions, PleMailbox *device_box) {
     ggml_tensor *inputs[]{ids, positions};
     auto *node = ggml_custom_4d(c, GGML_TYPE_I32, 1, 1, 1, 1, inputs, 2, require_cuda, 1, nullptr);
@@ -755,23 +1193,64 @@ ggml_tensor *ple_mailbox_publish(ggml_context *c, ggml_tensor *ids, ggml_tensor 
     return node;
 }
 ggml_tensor *ple_mailbox_unpack_iq4(ggml_context *c, ggml_tensor *dep0, ggml_tensor *dep1,
-                                    PleMailbox *device_box, const void *device_rows, int width, int total_rows) {
+                                    PleMailbox *device_box, const void *device_rows, int width, int total_rows,
+                                    ggml_type src_type) {
     ggml_tensor *inputs[]{dep0, dep1};
     auto *out = ggml_custom_4d(c, GGML_TYPE_F32, width, total_rows, 1, 1, inputs, 2, require_cuda, 1, nullptr);
     std::memcpy(out->op_params + 6, &device_rows, sizeof(device_rows));
+    out->op_params[14] = int32_t(src_type);
     qwenedge_cuda_attach(out, [](ggml_tensor *dst, cudaStream_t stream, void *ctx) {
         const void *rows = nullptr;
         std::memcpy(&rows, dst->op_params + 6, sizeof(rows));
         const int total_blocks = int(ggml_nelements(dst) / 32);
         auto *box = static_cast<PleMailbox *>(ctx);
         wait_ple_mailbox_ready<<<1, 1, 0, stream>>>(box);
-        unpack_ple_iq4_coalesced<<<(total_blocks + 31) / 32, 256, 0, stream>>>(
-            box, static_cast<const block_iq4_nl *>(rows),
-            static_cast<float *>(dst->data), total_blocks);
+        if (ggml_type(dst->op_params[14]) == GGML_TYPE_Q8_0) {
+            unpack_ple_q8_0_coalesced<<<(total_blocks + 31) / 32, 256, 0, stream>>>(
+                box, static_cast<const block_q8_0 *>(rows),
+                static_cast<float *>(dst->data), total_blocks);
+        } else {
+            unpack_ple_iq4_coalesced<<<(total_blocks + 31) / 32, 256, 0, stream>>>(
+                box, static_cast<const block_iq4_nl *>(rows),
+                static_cast<float *>(dst->data), total_blocks);
+        }
     }, device_box);
     ggml_set_name(out, "ple_mailbox_unpack");
     return out;
 }
+
+void ple_gate_norm_cuda(ggml_context *c, ggml_tensor *x, ggml_tensor *key, ggml_tensor *val,
+                        ggml_tensor *g_q, ggml_tensor *g_k, ggml_tensor *g_c, float eps,
+                        ggml_tensor *&gated_out, ggml_tensor *&normed_out) {
+    const int hidden = int(x->ne[0]), hc = int(x->ne[1]), n = int(x->ne[2]);
+    ggml_tensor *inputs[]{x, key, val, g_q, g_k, g_c};
+    auto *pack = ggml_custom_4d(c, GGML_TYPE_F32, hidden, hc, n, 2, inputs, 6, require_cuda, 1, nullptr);
+    pack->op_params[6] = hidden;
+    pack->op_params[7] = hc;
+    std::memcpy(pack->op_params + 14, &eps, sizeof(float));
+    qwenedge_cuda_attach(pack, [](ggml_tensor *dst, cudaStream_t stream, void *) {
+        const int hidden = dst->op_params[6];
+        const int hc = dst->op_params[7];
+        const int n = int(dst->ne[2]);
+        float eps = 1e-6f;
+        std::memcpy(&eps, dst->op_params + 14, sizeof(float));
+        float *gated_p = static_cast<float *>(dst->data);
+        float *normed_p = gated_p + size_t(hidden) * hc * n;
+        ple_gate_norm_kernel<<<dim3(hc, n), 256, 0, stream>>>(
+            static_cast<const float *>(dst->src[0]->data),
+            static_cast<const float *>(dst->src[1]->data),
+            static_cast<const float *>(dst->src[2]->data),
+            static_cast<const float *>(dst->src[3]->data),
+            static_cast<const float *>(dst->src[4]->data),
+            static_cast<const float *>(dst->src[5]->data),
+            gated_p, normed_p, hidden, hc, eps);
+    }, nullptr);
+    ggml_set_name(pack, "ple_gate_norm_cuda");
+    const size_t plane_bytes = size_t(hidden) * hc * n * sizeof(float);
+    gated_out  = ggml_view_3d(c, pack, hidden, hc, n, pack->nb[1], pack->nb[2], 0);
+    normed_out = ggml_view_3d(c, pack, hidden, hc, n, pack->nb[1], pack->nb[2], plane_bytes);
+}
+
 ggml_tensor *ple_state_convolution(ggml_context *c, ggml_tensor *normed, ggml_tensor *state,
                                    ggml_tensor *back, ggml_tensor *taps, ggml_tensor *gated,
                                    ggml_tensor *residual, int ngram, int slots, ggml_tensor *tree) {
@@ -783,15 +1262,20 @@ ggml_tensor *ple_state_convolution(ggml_context *c, ggml_tensor *normed, ggml_te
     qwenedge_cuda_attach(out, [](ggml_tensor *dst, cudaStream_t stream, void *) {
         const int channels = int(dst->ne[0] * dst->ne[1]), tokens = int(dst->ne[2]);
         auto *st = dst->src[1];
-        ple_state_conv4<<<(channels + 127) / 128, 128, 0, stream>>>(
-            static_cast<const float *>(dst->src[0]->data),
-            static_cast<float *>(st->data), int(st->nb[1] / sizeof(float)),
-            static_cast<const int *>(dst->src[2]->data),
-            static_cast<const __half *>(dst->src[3]->data),
-            static_cast<const float *>(dst->src[4]->data),
-            static_cast<const float *>(dst->src[5]->data),
-            static_cast<float *>(dst->data), channels, tokens, dst->op_params[6], dst->op_params[7],
-            dst->src[6] ? static_cast<const DFlashTreeRow *>(dst->src[6]->data) : nullptr);
+        auto run_state = [&]<typename TapT>() {
+            ple_state_conv4<TapT><<<(channels + 127) / 128, 128, 0, stream>>>(
+                static_cast<const float *>(dst->src[0]->data),
+                static_cast<float *>(st->data), int(st->nb[1] / sizeof(float)),
+                static_cast<const int *>(dst->src[2]->data),
+                static_cast<const TapT *>(dst->src[3]->data),
+                static_cast<const float *>(dst->src[4]->data),
+                static_cast<const float *>(dst->src[5]->data),
+                static_cast<float *>(dst->data), channels, tokens, dst->op_params[6], dst->op_params[7],
+                dst->src[6] ? static_cast<const DFlashTreeRow *>(dst->src[6]->data) : nullptr);
+        };
+        if (dst->src[3]->type == GGML_TYPE_F32) run_state.template operator()<float>();
+        else if (dst->src[3]->type == GGML_TYPE_BF16) run_state.template operator()<__nv_bfloat16>();
+        else run_state.template operator()<__half>();
     }, nullptr);
     ggml_set_name(out, "ple_state_conv4");
     return out;
@@ -801,9 +1285,16 @@ ggml_tensor *unpack_ple_rows(ggml_context *c, ggml_tensor *rows) {
     auto *out = ggml_custom_4d(c, GGML_TYPE_F32, rows->ne[0], rows->ne[1], 1, 1, inputs, 1,
         [](ggml_tensor *, int, int, void *) { GGML_ABORT("Packed PLE rows require CUDA"); }, 1, nullptr);
     qwenedge_cuda_attach(out, [](ggml_tensor *dst, cudaStream_t stream, void *) {
-        const int pairs = int(ggml_nelements(dst) / 2);
-        unpack_iq4_rows<<<(pairs + 127)/128,128,0,stream>>>(
-            static_cast<const block_iq4_nl *>(dst->src[0]->data), static_cast<float *>(dst->data), pairs);
+        if (dst->src[0]->type == GGML_TYPE_Q8_0) {
+            const int total_blocks = int(ggml_nelements(dst) / 32);
+            const int threads = total_blocks * 8;
+            unpack_q8_0_rows<<<(threads + 255) / 256, 256, 0, stream>>>(
+                static_cast<const block_q8_0 *>(dst->src[0]->data), static_cast<float *>(dst->data), total_blocks);
+        } else {
+            const int pairs = int(ggml_nelements(dst) / 2);
+            unpack_iq4_rows<<<(pairs + 127)/128,128,0,stream>>>(
+                static_cast<const block_iq4_nl *>(dst->src[0]->data), static_cast<float *>(dst->data), pairs);
+        }
     }, nullptr);
     return out;
 }
@@ -815,11 +1306,50 @@ ggml_tensor *ple_convolution(ggml_context *c, ggml_tensor *history, ggml_tensor 
     qwenedge_cuda_attach(out, [](ggml_tensor *dst, cudaStream_t stream, void *) {
         const int channels = int(dst->ne[0]*dst->ne[1]), tokens = int(dst->ne[2]);
         const int stride = int(dst->src[0]->ne[0]);
-        ple_conv_four<<<dim3((channels+127)/128,tokens),128,0,stream>>>(
-            static_cast<const float *>(dst->src[0]->data), static_cast<const __half *>(dst->src[1]->data),
-            static_cast<const float *>(dst->src[2]->data), static_cast<const float *>(dst->src[3]->data),
-            static_cast<float *>(dst->data),channels,stride,(stride-tokens)/3);
+        auto run_conv = [&]<typename TapT>() {
+            ple_conv_four<TapT><<<dim3((channels+127)/128,tokens),128,0,stream>>>(
+                static_cast<const float *>(dst->src[0]->data), static_cast<const TapT *>(dst->src[1]->data),
+                static_cast<const float *>(dst->src[2]->data), static_cast<const float *>(dst->src[3]->data),
+                static_cast<float *>(dst->data),channels,stride,(stride-tokens)/3);
+        };
+        if (dst->src[1]->type == GGML_TYPE_F32) run_conv.template operator()<float>();
+        else if (dst->src[1]->type == GGML_TYPE_BF16) run_conv.template operator()<__nv_bfloat16>();
+        else run_conv.template operator()<__half>();
     }, nullptr);
+    return out;
+}
+ggml_tensor *ple_prefill_convolution(ggml_context *c, ggml_tensor *normed, ggml_tensor *state,
+                                     ggml_tensor *snapshot, ggml_tensor *taps, ggml_tensor *gated,
+                                     ggml_tensor *residual, int ngram, int slots) {
+    ggml_tensor *inputs[]{normed, state, snapshot, taps, gated, residual};
+    auto *out = ggml_custom_4d(c, GGML_TYPE_F32, residual->ne[0], residual->ne[1], residual->ne[2], 1,
+                               inputs, 6, require_cuda, 1, nullptr);
+    out->op_params[6] = ngram;
+    out->op_params[7] = slots;
+    qwenedge_cuda_attach(out, [](ggml_tensor *dst, cudaStream_t stream, void *) {
+        const int channels = int(dst->ne[0] * dst->ne[1]), tokens = int(dst->ne[2]);
+        const int ngram = dst->op_params[6], slots = dst->op_params[7], h = 3 * ngram;
+        auto *st = dst->src[1];
+        const int slot_stride = int(st->nb[1] / sizeof(float));
+        const int ch4 = channels >> 2;
+        auto run_pf = [&]<typename TapT>() {
+            ple_prefill_conv4_v4<TapT><<<dim3((ch4 + 127) / 128, tokens), 128, 0, stream>>>(
+                static_cast<const float *>(dst->src[0]->data),
+                static_cast<const float *>(st->data), slot_stride,
+                static_cast<const int *>(dst->src[2]->data),
+                static_cast<const TapT *>(dst->src[3]->data),
+                static_cast<const float *>(dst->src[4]->data),
+                static_cast<const float *>(dst->src[5]->data),
+                static_cast<float *>(dst->data), channels, tokens, ngram);
+        };
+        if (dst->src[3]->type == GGML_TYPE_F32) run_pf.template operator()<float>();
+        else if (dst->src[3]->type == GGML_TYPE_BF16) run_pf.template operator()<__nv_bfloat16>();
+        else run_pf.template operator()<__half>();
+        ple_prefill_save_state<<<dim3((channels + 127) / 128, h, slots), 128, 0, stream>>>(
+            static_cast<const float *>(dst->src[0]->data),
+            static_cast<float *>(st->data), slot_stride, channels, tokens, h, slots);
+    }, nullptr);
+    ggml_set_name(out, "ple_prefill_conv4");
     return out;
 }
 bool supports_round_q8_product(const ggml_tensor *weight) {

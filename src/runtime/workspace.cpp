@@ -62,6 +62,39 @@ ExpertWorkspace Session::State::measure_expert_graphs(Experts *ex,
         return add_bytes(target_bytes, seed_bytes);
     };
     bytes.prefill = prefill_graph(rows);
+#ifdef QWENEDGE_HAS_CUDA
+    bool dynamic_offload = false;
+    if (model.architecture.routed && model.dimensions.experts > 0 && target->shape.layers > 0) {
+        const auto &rn = *model.architecture.routed;
+        const size_t per_layer = ggml_nbytes(model.get(model.layer_name(0, rn.gate))) +
+                                 ggml_nbytes(model.get(model.layer_name(0, rn.up))) +
+                                 ggml_nbytes(model.get(model.layer_name(0, rn.down)));
+        dynamic_offload = per_layer * size_t(target->shape.layers) + bytes.weights > expert_budget.limit;
+    }
+    if (devices.gpu && ex && o.context >= 65536 && rows >= 4096 &&
+        model.architecture.graph == BlockGraph::HyperConnection && dynamic_offload) {
+        // Reserve enough prefill arena headroom for G=8 (on >=28 GiB VRAM) or G=6 grouped prefill
+        // with mb=2 batched MoE, plus the temporary 1-layer contiguous KV prefill stage when KV is offloaded.
+        const size_t want_g = (expert_budget.limit >= (28ull << 30)) ? 8ull : 6ull;
+        const size_t per_chunk = size_t(model.dimensions.hidden) * 4 * size_t(rows) * 9 + (16ull << 20);
+        const size_t inner_dim = size_t(model.get(model.layer_name(0, model.architecture.routed->gate))->ne[1]);
+        const size_t gpu_buf_extra = 2ull * size_t(rows) * (size_t(model.dimensions.hidden) +
+                                     size_t(model.dimensions.used) * inner_dim) / 32 * ggml_type_size(GGML_TYPE_Q8_1);
+        size_t kv_stage_bytes = 0;
+        for (const auto &l : target->memory.layers) {
+            if (l.uses_mapped_kv && l.k_mapped_dev && l.v_mapped_dev &&
+                o.context > std::max(0, l.gpu_hot_cells - 32)) {
+                const size_t stage_cells = size_t(std::max(o.context, target->memory.capacity));
+                kv_stage_bytes = stage_cells * size_t(target->shape.kv_heads) *
+                    (qsa_cuda_k_head_bytes(target->shape.head_dim, l.kv_format) +
+                     qsa_cuda_v_head_bytes(target->shape.head_dim, l.kv_format));
+                break;
+            }
+        }
+        const size_t want_grouped = (360ull << 20) + want_g * per_chunk + gpu_buf_extra + kv_stage_bytes + (256ull << 20);
+        bytes.prefill = std::max(bytes.prefill, want_grouped);
+    }
+#endif
 #ifdef QWENEDGE_HAS_METAL
     const auto &batch = target->memory.metal_batch;
     if (batch.group_rows > rows) {
@@ -317,6 +350,11 @@ void Session::State::prepare_decode(int end, const RoundModes &modes, int resume
         target->release_prefill_plans();
         if (draft) draft->release_prefill_plans();
     }
+#ifdef QWENEDGE_HAS_CUDA
+    if (split && devices.gpu && !split->fully_resident()) {
+        split->expand_for_decode();
+    }
+#endif
 #ifdef QWENEDGE_HAS_METAL
     if (split && devices.gpu) {
         const int dec_feat_rows = std::max(width + 1, 16);

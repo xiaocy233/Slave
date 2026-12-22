@@ -100,7 +100,6 @@ CpuPool::CpuPool(std::size_t workers, int default_spins, int numa_node)
     : wait_spins_(std::clamp(default_spins, 0, 262144)),
       pin_cores_(discover_numa_physical_cores(numa_node)) {
     if (workers == 0) throw std::invalid_argument("CPU pool needs at least one worker");
-    signals_ = std::make_unique<Signal[]>(workers - 1);
     threads_.reserve(workers - 1);
     try {
         for (std::size_t i = 1; i < workers; ++i) threads_.emplace_back([this, i] { worker(i); });
@@ -111,11 +110,9 @@ CpuPool::CpuPool(std::size_t workers, int default_spins, int numa_node)
 }
 CpuPool::~CpuPool() { stop(); }
 void CpuPool::stop() {
-    stopping_.store(true);
-    for (std::size_t i = 0; i < threads_.size(); ++i) {
-        signals_[i].ticket.fetch_add(1, std::memory_order_seq_cst);
-        signals_[i].ticket.notify_one();
-    }
+    stopping_.store(true, std::memory_order_seq_cst);
+    dispatch_.fetch_add(1ull << 16, std::memory_order_seq_cst);
+    dispatch_.notify_all();
     for (auto& thread : threads_) thread.join();
 }
 void CpuPool::run(std::size_t count, Task task, void* context) {
@@ -134,13 +131,11 @@ void CpuPool::run(std::size_t count, Task task, void* context) {
     remaining_.store(participants - 1, std::memory_order_relaxed);
     done_sleeping_.store(false, std::memory_order_relaxed);
     error_ = {};
-    // A worker receives a new ticket only after it completed the previous
-    // one. Unused workers need no notification and never read this group.
-    for (std::size_t i = 0; i + 1 < participants; ++i) {
-        auto &signal = signals_[i];
-        signal.ticket.fetch_add(1, std::memory_order_seq_cst);
-        if (signal.sleeping.load(std::memory_order_seq_cst))
-            signal.ticket.notify_one();
+    if (participants > 1) {
+        const uint64_t next_dispatch = ((++epoch_seq_) << 16) | (uint64_t(participants) & 0xffffull);
+        dispatch_.store(next_dispatch, std::memory_order_seq_cst);
+        if (sleeping_workers_.load(std::memory_order_seq_cst) != 0)
+            dispatch_.notify_all();
     }
     auto failure = execute(task, context, count, 0);
     while (auto pending = remaining_.load(std::memory_order_acquire))
@@ -171,13 +166,34 @@ void CpuPool::worker(std::size_t index) {
         pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
     }
 #endif
-    auto &signal = signals_[index - 1];
-    auto &ticket = signal.ticket;
-    unsigned seen = 0;
+    uint64_t last_raw = 0;
     while (true) {
-        wait_ticket(ticket, seen, wait_spins_, &signal.sleeping);
-        seen = ticket.load(std::memory_order_acquire);
-        if (stopping_.load(std::memory_order_relaxed)) return;
+        uint64_t cur = last_raw;
+        bool woke = false;
+        for (int sp = 0; sp < wait_spins_; ++sp) {
+            cur = dispatch_.load(std::memory_order_acquire);
+            if (cur != last_raw) { woke = true; break; }
+#if defined(_M_X64) || defined(__x86_64__) || defined(__i386__)
+            _mm_pause();
+#elif defined(__aarch64__) || defined(_M_ARM64)
+            asm volatile("yield" ::: "memory");
+#else
+            std::atomic_signal_fence(std::memory_order_acq_rel);
+#endif
+        }
+        if (!woke) {
+            sleeping_workers_.fetch_add(1, std::memory_order_seq_cst);
+            cur = dispatch_.load(std::memory_order_seq_cst);
+            if (cur == last_raw) {
+                dispatch_.wait(last_raw, std::memory_order_acquire);
+                cur = dispatch_.load(std::memory_order_acquire);
+            }
+            sleeping_workers_.fetch_sub(1, std::memory_order_relaxed);
+        }
+        last_raw = cur;
+        if (stopping_.load(std::memory_order_acquire)) return;
+        const std::size_t participants = static_cast<std::size_t>(cur & 0xffffull);
+        if (index >= participants) continue;
         auto failure = execute(task_, context_, count_, index);
         if (failure) {
             std::lock_guard lock(error_mutex_);

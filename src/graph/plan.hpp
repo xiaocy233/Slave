@@ -45,7 +45,19 @@ class Plan {
     int chunk_index = 0, chunk_count = 1;
 #endif
 #ifdef QWENEDGE_HAS_CUDA
+    struct PendingHcPost {
+        Tensor *residual = nullptr;
+        Tensor *branch = nullptr;
+        Tensor *gate = nullptr;
+        Tensor *shared = nullptr;
+        Tensor *shared_gate = nullptr;
+    };
+    PendingHcPost pending_hc_post{};
+    Tensor *flush_hc_post(Tensor *x, ggml_type dst_type = GGML_TYPE_F32);
     Tensor *cuda_grouped_prefill(Tensor *, Tensor *);
+    const DraftContext *joined_draft = nullptr;
+    bool joined_inject_done = false;
+    Tensor *try_cuda_dflash_inject(const DraftContext &draft, const std::vector<Tensor *> &views, bool async_side);
 #endif
 #ifdef QWENEDGE_HAS_METAL
     std::shared_ptr<void> indirect;
@@ -78,7 +90,7 @@ class Plan {
     Tensor *snapshot_index();
     Tensor *ids = nullptr, *positions = nullptr, *snapshot = nullptr, *mask = nullptr, *swa_mask = nullptr,
            *picks = nullptr, *confidence = nullptr, *seed_rows = nullptr;
-    Tensor *hash_rows = nullptr, *ple_input = nullptr, *ple_table = nullptr, *prefill_scratch = nullptr;
+    Tensor *hash_rows = nullptr, *ple_input = nullptr, *ple_table = nullptr, *prefill_scratch = nullptr, *ple_prev = nullptr;
     Buffer ple_staging;
     std::shared_ptr<PleGraphLookup> ple_graph_lookup;
     std::vector<int> ple_indices;
@@ -92,6 +104,10 @@ class Plan {
     Tensor *pending_router_words = nullptr, *pending_router_weights = nullptr;
 #endif
     std::unordered_map<Tensor *, Tensor *> ggml_q8;
+    std::unordered_map<Tensor *, Tensor *> int8_x;
+    struct FusedRoute { Tensor *logits; Tensor *ids; Tensor *weights; };
+    std::unordered_map<Tensor *, FusedRoute> fused_routes;
+    std::unordered_map<Tensor *, Tensor *> bf16_x;
     std::map<std::pair<Tensor *, Tensor *>, Tensor *> joint_outputs;
     std::vector<ggml_fp16_t> mask_values;
     Tensor *input(ggml_type, int, int = 1);

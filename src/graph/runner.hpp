@@ -53,6 +53,7 @@ class Runner {
     bool has_plan(Pass pass, int rows) const { return plans.contains({pass, rows}); }
     void set_experts(Experts *ex) { split = ex; }
     size_t measure_graph(Pass, int rows, Experts *ex = nullptr, Runner *proposal = nullptr);
+    void prewarm_plan(Pass p, int rows, bool recycle_to_pool = false);
     void commit_mtp(Runner &draft, int accepted_rows);
     void commit_tree(int pos, std::span<const int> path, Runner *draft = nullptr);
     Runner(Devices &, Weights &, Weights &, const qwenedge_callbacks &, const RunnerConfig &);

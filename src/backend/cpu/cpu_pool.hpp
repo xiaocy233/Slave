@@ -1,6 +1,7 @@
 #pragma once
 #include <atomic>
 #include <cstddef>
+#include <cstdint>
 #include <exception>
 #include <memory>
 #include <mutex>
@@ -25,18 +26,17 @@ private:
     void worker(std::size_t index);
     std::exception_ptr execute(Task task, void *context, std::size_t count, std::size_t first);
     void stop();
-    struct alignas(64) Signal {
-        std::atomic<unsigned> ticket{0};
-        std::atomic<bool> sleeping{false};
-    };
-    std::unique_ptr<Signal[]> signals_;
+    // Packs (epoch << 16) | participants so worker wake + participation check is atomic and ABA-free.
+    alignas(64) std::atomic<uint64_t> dispatch_{0};
+    alignas(64) std::atomic<unsigned> sleeping_workers_{0};
+    uint64_t epoch_seq_{0};
     std::atomic_flag submitting_{};
     std::mutex error_mutex_;
     std::vector<std::thread> threads_;
     Task task_ = nullptr;
     void* context_ = nullptr;
-    std::atomic<std::size_t> next_{0};
-    std::atomic<std::size_t> remaining_{0};
+    alignas(64) std::atomic<std::size_t> next_{0};
+    alignas(64) std::atomic<std::size_t> remaining_{0};
     std::atomic<bool> done_sleeping_{false};
     std::size_t count_ = 0;
     const int wait_spins_;

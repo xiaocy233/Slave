@@ -133,10 +133,16 @@ Plan::Plan(Devices &d, const Weights &m, const Weights &t, const Shape &shape, M
                        (p == Pass::Verify || p == Pass::VerifyKnown);
 #endif
         const int base = 2 * n + 1 + (pack_records ? 3 : 0);
-        control = input(GGML_TYPE_I32, base + (cuda_control && tree_verification ? 3 * n : 0));
+        const bool need_ple_prev = cuda_control && !tree_verification && pass == Pass::Verify &&
+                                   shape.ple_layer >= 0 && shape.ngram >= 2 && shape.ngram <= 9;
+        const int extra = (cuda_control && tree_verification ? 3 * n : 0) + (need_ple_prev ? 8 : 0);
+        control = input(GGML_TYPE_I32, base + extra);
         if (cuda_control && tree_verification) {
             tree_rows = ggml_view_1d(c, control, 2 * n, base * sizeof(int));
             physical_positions = ggml_view_1d(c, control, n, (base + 2 * n) * sizeof(int));
+        }
+        if (need_ple_prev) {
+            ple_prev = ggml_view_1d(c, control, 8, base * sizeof(int));
         }
         ggml_backend_sched_set_tensor_backend(sched, control, devices.fast());
         positions = ggml_view_1d(c, control, n, 0);
@@ -193,7 +199,7 @@ Plan::Plan(Devices &d, const Weights &m, const Weights &t, const Shape &shape, M
         proposal.build_model();
 #if defined(QWENEDGE_HAS_CUDA) || defined(QWENEDGE_HAS_METAL)
         if (proposal.confidence) {
-            active_rows = round_live(c, proposal.confidence, draft->model.architecture.dflash2() ? 0.f : 0.15f);
+            active_rows = round_live(c, proposal.confidence, draft->model.architecture.dflash2() ? 0.16f : 0.15f);
             ggml_backend_sched_set_tensor_backend(sched, active_rows, devices.fast());
         }
 #endif
@@ -201,7 +207,14 @@ Plan::Plan(Devices &d, const Weights &m, const Weights &t, const Shape &shape, M
         auto *anchor = ggml_view_1d(c, ids, 1, 0);
         ids = ggml_concat(c, anchor, draft_ids, 0);
         captured_features.resize(s.layers);
+#ifdef QWENEDGE_HAS_CUDA
+        if (devices.gpu && !mem.host_buffer && draft->model.architecture.dflash2() && n <= 8)
+            joined_draft = draft;
+#endif
         build_model();
+#ifdef QWENEDGE_HAS_CUDA
+        if (!joined_inject_done)
+#endif
         {
             Plan injection(*this, *draft);
             injection.pass = Pass::Inject;

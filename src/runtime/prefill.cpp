@@ -1,6 +1,9 @@
 #include "session_state.hpp"
 #include "prefill_schedule.hpp"
 #include <climits>
+#ifdef QWENEDGE_HAS_CUDA
+#include <cuda_runtime.h>
+#endif
 
 namespace qwenedge {
 using namespace native;
@@ -42,6 +45,7 @@ int Session::State::prefill(int prompt, int limit, const RoundModes &modes) {
         split->place(cb, 0);
     }
     int next = -1;
+    int prev_chunk_len = 0;
     const int serial_prefill = serial_prefill_rows(bool(split), modes.q4_graph, true);
     const int total_new_rows = prompt - position;
 #if defined(QWENEDGE_HAS_CUDA) || defined(QWENEDGE_HAS_METAL)
@@ -54,6 +58,9 @@ int Session::State::prefill(int prompt, int limit, const RoundModes &modes) {
             auto *e = ex;
             ex = nullptr;
             if (dev) ggml_backend_synchronize(dev);
+#ifdef QWENEDGE_HAS_CUDA
+            qsa_cuda_release_prefill_layer_stage();
+#endif
             e->end_prefill();
         }
     } dual_guard;
@@ -64,10 +71,26 @@ int Session::State::prefill(int prompt, int limit, const RoundModes &modes) {
         split->shrink_for_prefill();
         if (kv_ssd && kv_ssd->metal()) kv_ssd->shrink_metal_hot_for_prefill(devices);
 #else
-        target->release_prefill_plans();
-        if (draft) draft->release_prefill_plans();
+        if (!split->fully_resident()) {
+            target->release_prefill_plans();
+            if (draft) draft->release_prefill_plans();
+        }
         if (split->shrink_for_prefill()) {
             release_plans();
+        }
+#endif
+#ifdef QWENEDGE_HAS_CUDA
+        for (const auto &l : target->memory.layers) {
+            if (l.uses_mapped_kv && l.k_mapped_dev && l.v_mapped_dev &&
+                prompt > std::max(0, l.gpu_hot_cells - 32)) {
+                const size_t stage_cells = size_t(std::max(prompt, target->memory.capacity));
+                const size_t k_b = stage_cells * size_t(target->shape.kv_heads) *
+                                   qsa_cuda_k_head_bytes(target->shape.head_dim, l.kv_format);
+                const size_t v_b = stage_cells * size_t(target->shape.kv_heads) *
+                                   qsa_cuda_v_head_bytes(target->shape.head_dim, l.kv_format);
+                qsa_cuda_reserve_prefill_layer_stage(k_b, v_b);
+                break;
+            }
         }
 #endif
         split->begin_prefill(total_new_rows);
@@ -93,7 +116,7 @@ int Session::State::prefill(int prompt, int limit, const RoundModes &modes) {
     constexpr bool short_prefix = false;
 #ifdef QWENEDGE_HAS_CUDA
     if (dual_guard.ex && devices.gpu && model.architecture.graph == BlockGraph::HyperConnection &&
-        !target->memory.final_hidden && o.prefill_rows == 2048 &&
+        !target->memory.final_hidden && (o.prefill_rows == 2048 || o.prefill_rows == 4096) &&
         dual_guard.ex->supports_cuda_grouped_prefill()) {
         group_rows = dual_guard.ex->cuda_grouped_chunks() * o.prefill_rows; // 8,192 or 16,384 tokens/group!
     }
@@ -111,7 +134,12 @@ int Session::State::prefill(int prompt, int limit, const RoundModes &modes) {
         .chunk_rows = o.prefill_rows,
         .group_rows = group_rows,
         .minimum_tail = grouped_q8 ? kDualPrefillThreshold : std::max(kDualPrefillThreshold, suffix),
-        .dense_prefix = bool(kv_ssd) || (group_rows != 0 && !grouped_q8),
+        .dense_prefix =
+#ifdef QWENEDGE_HAS_CUDA
+            false,
+#else
+            bool(kv_ssd) || (group_rows != 0 && !grouped_q8),
+#endif
         .short_prefix = short_prefix,
         .draft_suffix = grouped_q8 ? suffix : 0,
         .head_remainder = cuda_head_rem};
@@ -147,14 +175,18 @@ int Session::State::prefill(int prompt, int limit, const RoundModes &modes) {
         }
         const bool last_chunk = position + int(chunk.size()) == prompt;
         const bool discard_stage = serial_prefill && int(chunk.size()) >= serial_prefill;
-        if (position > 0 && int(chunk.size()) < o.prefill_rows) {
+        if (position > 0 && int(chunk.size()) < o.prefill_rows && int(chunk.size()) != prev_chunk_len) {
             target->recycle_prefill_plans();
         }
+        prev_chunk_len = int(chunk.size());
 #ifdef QWENEDGE_HAS_CUDA
         if (sampling_buffer)
             sampler.prepare_target(device_sampler.input, std::span<const int>(history).first(next_pos), {}, 0);
 #endif
         if (split) split->set_prefill_tokens(chunk);
+#ifdef QWENEDGE_HAS_CUDA
+        qsa_cuda_set_prefill_group_pos(position);
+#endif
         next = target->run(Pass::Prefill, position, rollback, chunk).at(0);
         if (last_chunk && o.sampling.needs_logits()) next = sample_row(0, next);
         report_memory("prefill-target");
@@ -163,11 +195,23 @@ int Session::State::prefill(int prompt, int limit, const RoundModes &modes) {
         const bool will_seed_dflash =
             draft && drafter && drafter->architecture.dflash2() &&
             next_pos > prompt - (draft->shape.window - 1);
-        if (discard_stage || (will_seed_dflash && devices.gpu))
+        bool need_release_before_seed = discard_stage;
+        if (!need_release_before_seed && will_seed_dflash && devices.gpu) {
+#ifdef QWENEDGE_HAS_CUDA
+            size_t free_b = 0, total_b = 0;
+            if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess || free_b < (512ULL << 20))
+                need_release_before_seed = true;
+#else
+            need_release_before_seed = true;
+#endif
+        }
+        if (need_release_before_seed)
             target->release_prefill_plans();
         if (draft) {
             const int last_len = grouped_q8 ? chunk_len
-                               : (cuda_head_rem && chunk_len > step ? step : group.last_chunk());
+                               : (cuda_head_rem && chunk_len > step
+                                  ? (group.absorb_tiny_tail() ? group.last_chunk() : step)
+                                  : group.last_chunk());
             seed_draft(prompt, next_pos - last_len, chunk.last(last_len), discard_stage);
         }
         report_memory("prefill");
@@ -177,8 +221,22 @@ int Session::State::prefill(int prompt, int limit, const RoundModes &modes) {
     target->set_prefill_window_hint(0);
     if (draft) draft->set_prefill_window_hint(0);
     if (devices.gpu) {
-        target->release_prefill_plans();
-        if (draft) draft->release_prefill_plans();
+        bool release_end = true;
+#ifdef QWENEDGE_HAS_CUDA
+        {
+            const bool dynamic_expand = split && !split->fully_resident();
+            if (!dynamic_expand) {
+                size_t free_b = 0, total_b = 0;
+                const size_t min_free = split ? (1024ULL << 20) : (512ULL << 20);
+                if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && free_b >= min_free)
+                    release_end = false;
+            }
+        }
+#endif
+        if (release_end) {
+            target->release_prefill_plans();
+            if (draft) draft->release_prefill_plans();
+        }
     }
 #if defined(QWENEDGE_HAS_CUDA) || defined(QWENEDGE_HAS_METAL)
     dual_guard.finish();

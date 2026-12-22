@@ -22,6 +22,13 @@ void Runner::warmup(Devices &devices, Weights &model, const Shape &shape, int ro
 Runner::~Runner() {
     release_plans();
 }
+void Runner::prewarm_plan(Pass p, int rows, bool recycle_to_pool) {
+    if (rows <= 0 || rows > memory.capacity) return;
+    (void)acquire_plan(p, 0, rows, nullptr);
+    if (recycle_to_pool && p == Pass::Prefill) {
+        recycle_prefill_plans();
+    }
+}
 size_t Runner::measure_graph(Pass pass, int rows, Experts *ex, Runner *proposal) {
     std::optional<DraftContext> ctx;
     if (proposal) ctx.emplace(DraftContext{proposal->model, proposal->shape, proposal->memory});

@@ -42,13 +42,22 @@ std::vector<uint8_t> KvBudget::plan(const Weights &w, int context, bool gpu, boo
             ++gpu_layers;
             continue;
         }
-        if (tree || type == QsaKvFormat::Q8)
-            throw std::invalid_argument("Insufficient --kv-gpu-mb for GPU-only tree or Q8 KV");
 #ifdef QWENEDGE_HAS_CUDA
-        // On CUDA, FP16 QSA layers overflowing GPU budget without SSD can spill to GPU-accessible
-        // zero-sync pinned host RAM instead of falling back to slow CPU attention.
-        if (!ssd && !cpu && qsa && type == QsaKvFormat::F16 && !w.architecture.feature_draft() &&
+        // On CUDA, QSA layers (FP16/Q8/K8V4) overflowing GPU budget without SSD can spill to
+        // GPU-accessible zero-sync pinned host RAM instead of falling back to slow CPU attention.
+        if (!tree && !ssd && !cpu && qsa && !w.architecture.feature_draft() &&
             s.head_dim == 256 && (s.heads == 8 * s.kv_heads || s.heads == 12 * s.kv_heads)) {
+            host_bytes += row * kv_capacity(w, s, context, true);
+            ++host_layers;
+            if (host_mb >= 0 && host_bytes > (size_t(host_mb) << 20))
+                throw std::invalid_argument("Insufficient --kv-gpu-mb / --kv-host-mb for QSA KV at this --ctx");
+            continue;
+        }
+#endif
+        if (tree || type != QsaKvFormat::F16)
+            throw std::invalid_argument("Insufficient --kv-gpu-mb for GPU-only tree or quantized KV");
+#if 0
+        if (false) {
             host_bytes += row * kv_capacity(w, s, context, true);
             ++host_layers;
             if (host_mb >= 0 && host_bytes > (size_t(host_mb) << 20))
@@ -81,12 +90,12 @@ Memory::Memory(Devices &d, const Weights &w, const Shape &s, const qwenedge_call
     bool use_mapped_qsa_kv = false;
     int mapped_gpu_hot_cells = 0;
     if (d.gpu && !kv_ssd && !any_host && !cfg.tree_verification &&
-        cfg.kv_format == QsaKvFormat::F16 && !w.architecture.feature_draft() &&
+        !w.architecture.feature_draft() &&
         s.head_dim == 256 && (s.heads == 8 * s.kv_heads || s.heads == 12 * s.kv_heads)) {
         size_t total_qsa_kv_bytes = 0;
         int qsa_layer_count = 0;
         int qsa_rows = 0;
-        const size_t qsa_cell_bytes = size_t(2) * size_t(s.kv_heads) * size_t(s.head_dim) * sizeof(uint16_t);
+        const size_t qsa_cell_bytes = qsa_kv_row_bytes(s.head_dim, s.kv_heads, cfg.kv_format);
         for (int li = 0; li < s.layers; ++li) {
             if (!s.recurrent[li] && s.qsa_ratio(li) > 0) {
                 const int rows = kv_capacity(w, s, cap, true);
@@ -242,18 +251,24 @@ Memory::Memory(Devices &d, const Weights &w, const Shape &s, const qwenedge_call
                 l.pooled_index_keys = ggml_new_tensor_2d(a, GGML_TYPE_F16, s.index_dim, max_groups);
             } else {
                 const int rows = kv_capacity(w, s, cap, d.gpu && !on_cpu);
-                const bool q8 = cfg.kv_format == QsaKvFormat::Q8 && ratio > 0;
-                if (q8 && (!d.gpu || on_cpu || s.head_dim != 256 || s.heads != 8 * s.kv_heads))
-                    throw std::invalid_argument("Q8 QSA KV requires GPU attention with head dimension 256 and GQA 8");
 #ifdef QWENEDGE_HAS_CUDA
-                if (use_mapped_qsa_kv && !on_cpu && ratio > 0 && !q8) {
+                const QsaKvFormat layer_fmt = (ratio > 0 && d.gpu && !on_cpu) ? cfg.kv_format : QsaKvFormat::F16;
+                const bool cuda_quant = layer_fmt != QsaKvFormat::F16;
+                if (cuda_quant && (s.head_dim != 256 || (s.heads != 8 * s.kv_heads && s.heads != 12 * s.kv_heads)))
+                    throw std::invalid_argument("Quantized QSA KV on CUDA requires head dimension 256 and GQA 8 or 12");
+                l.kv_format = layer_fmt;
+                const size_t k_row_b = size_t(s.kv_heads) * qsa_cuda_k_head_bytes(s.head_dim, layer_fmt);
+                const size_t v_row_b = size_t(s.kv_heads) * qsa_cuda_v_head_bytes(s.head_dim, layer_fmt);
+                if (use_mapped_qsa_kv && !on_cpu && ratio > 0) {
                     l.uses_mapped_kv = true;
-                    l.mapped_kv_bytes = size_t(s.kv_heads) * size_t(s.head_dim) * sizeof(uint16_t) * size_t(rows);
+                    l.mapped_k_bytes = k_row_b * size_t(rows);
+                    l.mapped_v_bytes = v_row_b * size_t(rows);
+                    l.mapped_kv_bytes = l.mapped_k_bytes;
                     if (!cfg.measure_only) {
-                        qsa_cuda_alloc_mapped(&l.k_mapped_host, &l.k_mapped_dev, l.mapped_kv_bytes);
-                        qsa_cuda_alloc_mapped(&l.v_mapped_host, &l.v_mapped_dev, l.mapped_kv_bytes);
-                        std::memset(l.k_mapped_host, 0, l.mapped_kv_bytes);
-                        std::memset(l.v_mapped_host, 0, l.mapped_kv_bytes);
+                        qsa_cuda_alloc_mapped(&l.k_mapped_host, &l.k_mapped_dev, l.mapped_k_bytes);
+                        qsa_cuda_alloc_mapped(&l.v_mapped_host, &l.v_mapped_dev, l.mapped_v_bytes);
+                        std::memset(l.k_mapped_host, 0, l.mapped_k_bytes);
+                        std::memset(l.v_mapped_host, 0, l.mapped_v_bytes);
                     } else {
                         l.k_mapped_dev = &l;
                         l.v_mapped_dev = &l;
@@ -261,14 +276,28 @@ Memory::Memory(Devices &d, const Weights &w, const Shape &s, const qwenedge_call
                     if (mapped_gpu_hot_cells > 0) {
                         const int hot_cells = std::min(rows, mapped_gpu_hot_cells);
                         if (hot_cells >= 64) {
-                            l.k_gpu_hot = ggml_new_tensor_2d(fast_arena.get(), GGML_TYPE_F16,
-                                                             s.kv_heads * s.head_dim, hot_cells);
-                            l.v_gpu_hot = ggml_dup_tensor(fast_arena.get(), l.k_gpu_hot);
+                            if (cuda_quant) {
+                                l.k_gpu_hot = ggml_new_tensor_2d(fast_arena.get(), GGML_TYPE_I8, int64_t(k_row_b), hot_cells);
+                                l.v_gpu_hot = ggml_new_tensor_2d(fast_arena.get(), GGML_TYPE_I8, int64_t(v_row_b), hot_cells);
+                            } else {
+                                l.k_gpu_hot = ggml_new_tensor_2d(fast_arena.get(), GGML_TYPE_F16,
+                                                                 s.kv_heads * s.head_dim, hot_cells);
+                                l.v_gpu_hot = ggml_dup_tensor(fast_arena.get(), l.k_gpu_hot);
+                            }
                             l.gpu_hot_cells = hot_cells;
                         }
                     }
-                } else
-#endif
+                } else if (cuda_quant) {
+                    l.k = ggml_new_tensor_2d(a, GGML_TYPE_I8, int64_t(k_row_b), rows);
+                    l.v = ggml_new_tensor_2d(a, GGML_TYPE_I8, int64_t(v_row_b), rows);
+                } else {
+                    l.k = ggml_new_tensor_2d(a, GGML_TYPE_F16, s.kv_heads * s.head_dim, rows);
+                    l.v = ggml_dup_tensor(a, l.k);
+                }
+#else
+                const bool q8 = cfg.kv_format == QsaKvFormat::Q8 && ratio > 0;
+                if (q8 && (!d.gpu || on_cpu || s.head_dim != 256 || s.heads != 8 * s.kv_heads))
+                    throw std::invalid_argument("Q8 QSA KV requires GPU attention with head dimension 256 and GQA 8");
                 {
                     l.k = ggml_new_tensor_2d(a, q8 ? GGML_TYPE_I8 : GGML_TYPE_F16,
                                            s.kv_heads * s.head_dim, rows);
@@ -276,6 +305,7 @@ Memory::Memory(Devices &d, const Weights &w, const Shape &s, const qwenedge_call
                     if (q8)
                         l.qsa_scales = ggml_new_tensor_2d(a, GGML_TYPE_F32, 2 * s.kv_heads, rows);
                 }
+#endif
                 if (!s.ratios.empty() && (cap > s.index_budget || cfg.growing) && ratio > 0) {
 #if defined(QWENEDGE_HAS_CUDA) || defined(QWENEDGE_HAS_METAL)
                     if (d.gpu && !any_host) {
@@ -305,7 +335,7 @@ Memory::Memory(Devices &d, const Weights &w, const Shape &s, const qwenedge_call
 #endif
     }
     int feature_rows = std::min(std::max(cfg.prefill_rows, slots), cap);
-#ifdef QWENEDGE_HAS_METAL
+#if defined(QWENEDGE_HAS_METAL) || defined(QWENEDGE_HAS_CUDA)
     // DFlash2 consumes at most window - 1 prompt rows and all live verification rows.
     if (d.gpu && !is_draft && !any_host && w.architecture.graph == BlockGraph::HyperConnection)
         feature_rows = std::min(feature_rows, std::max(dflash2_window, slots));
@@ -370,6 +400,7 @@ Memory::Memory(Devices &d, const Weights &w, const Shape &s, const qwenedge_call
 Memory::~Memory() {
 #ifdef QWENEDGE_HAS_CUDA
     for (auto &l : layers) {
+        if (l.k_gpu_hot && l.k_gpu_hot->data) qsa_cuda_free_lru_for_hot(l.k_gpu_hot->data);
         if (l.k_mapped_host) qsa_cuda_free_pinned(l.k_mapped_host);
         if (l.v_mapped_host) qsa_cuda_free_pinned(l.v_mapped_host);
     }
@@ -403,19 +434,23 @@ void Memory::copy_to(Memory &dst, int live_positions) const {
 #ifdef QWENEDGE_HAS_CUDA
         if (old.uses_mapped_kv || next.uses_mapped_kv) {
             if (live_positions > 0) {
-                const size_t row_bytes = old.uses_mapped_kv
-                    ? (old.mapped_kv_bytes / size_t(std::max(capacity, 1)))
+                const size_t k_row_b = old.uses_mapped_kv
+                    ? (old.mapped_k_bytes / size_t(std::max(capacity, 1)))
                     : size_t(old.k->nb[1]);
-                const size_t nbytes = row_bytes * size_t(live_positions);
+                const size_t v_row_b = old.uses_mapped_kv
+                    ? (old.mapped_v_bytes / size_t(std::max(capacity, 1)))
+                    : size_t(old.v->nb[1]);
+                const size_t k_nbytes = k_row_b * size_t(live_positions);
+                const size_t v_nbytes = v_row_b * size_t(live_positions);
                 if (old.uses_mapped_kv && next.uses_mapped_kv) {
-                    std::memcpy(next.k_mapped_host, old.k_mapped_host, nbytes);
-                    std::memcpy(next.v_mapped_host, old.v_mapped_host, nbytes);
+                    std::memcpy(next.k_mapped_host, old.k_mapped_host, k_nbytes);
+                    std::memcpy(next.v_mapped_host, old.v_mapped_host, v_nbytes);
                 } else if (old.uses_mapped_kv && next.k) {
-                    ggml_backend_tensor_set(next.k, old.k_mapped_host, 0, nbytes);
-                    ggml_backend_tensor_set(next.v, old.v_mapped_host, 0, nbytes);
+                    ggml_backend_tensor_set(next.k, old.k_mapped_host, 0, k_nbytes);
+                    ggml_backend_tensor_set(next.v, old.v_mapped_host, 0, v_nbytes);
                 } else if (old.k && next.uses_mapped_kv) {
-                    ggml_backend_tensor_get(old.k, next.k_mapped_host, 0, nbytes);
-                    ggml_backend_tensor_get(old.v, next.v_mapped_host, 0, nbytes);
+                    ggml_backend_tensor_get(old.k, next.k_mapped_host, 0, k_nbytes);
+                    ggml_backend_tensor_get(old.v, next.v_mapped_host, 0, v_nbytes);
                 }
                 if (next.uses_mapped_kv && next.gpu_hot_cells > 0 && next.k_gpu_hot && next.v_gpu_hot) {
                     const int hot_n = next.gpu_hot_cells;
@@ -425,16 +460,16 @@ void Memory::copy_to(Memory &dst, int live_positions) const {
                     const int cnt1 = std::min(total, hot_n - first_slot);
                     const auto *kh = static_cast<const uint8_t *>(next.k_mapped_host);
                     const auto *vh = static_cast<const uint8_t *>(next.v_mapped_host);
-                    ggml_backend_tensor_set(next.k_gpu_hot, kh + size_t(start) * row_bytes,
-                                            size_t(first_slot) * row_bytes, size_t(cnt1) * row_bytes);
-                    ggml_backend_tensor_set(next.v_gpu_hot, vh + size_t(start) * row_bytes,
-                                            size_t(first_slot) * row_bytes, size_t(cnt1) * row_bytes);
+                    ggml_backend_tensor_set(next.k_gpu_hot, kh + size_t(start) * k_row_b,
+                                            size_t(first_slot) * k_row_b, size_t(cnt1) * k_row_b);
+                    ggml_backend_tensor_set(next.v_gpu_hot, vh + size_t(start) * v_row_b,
+                                            size_t(first_slot) * v_row_b, size_t(cnt1) * v_row_b);
                     const int cnt2 = total - cnt1;
                     if (cnt2 > 0) {
-                        ggml_backend_tensor_set(next.k_gpu_hot, kh + size_t(start + cnt1) * row_bytes,
-                                                0, size_t(cnt2) * row_bytes);
-                        ggml_backend_tensor_set(next.v_gpu_hot, vh + size_t(start + cnt1) * row_bytes,
-                                                0, size_t(cnt2) * row_bytes);
+                        ggml_backend_tensor_set(next.k_gpu_hot, kh + size_t(start + cnt1) * k_row_b,
+                                                0, size_t(cnt2) * k_row_b);
+                        ggml_backend_tensor_set(next.v_gpu_hot, vh + size_t(start + cnt1) * v_row_b,
+                                                0, size_t(cnt2) * v_row_b);
                     }
                 }
             }

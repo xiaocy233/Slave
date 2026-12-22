@@ -28,6 +28,7 @@ struct GenerationOptions {
     int tokens = 32, context = 512, threads = 8, width = -1, gpu_layers = -1, resident = -1;
     int pin_layers = -1, prefetch = 8, cpu_expert_cap = -1;
     int prefill_rows = 2048;
+    bool prefill_rows_explicit = false;
     bool require_metal_batch = false; // CLI wide batches, independent of the C API's row limits
     int expert_threads = 0;
     int mtp_vocab_tiles = -1;

@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""Convert a local BF16 DFlash2 release to QwenEdge GGUF without copying the target head."""
+"""Convert a local BF16 DFlash2 release (35B next_layer_mix or Flash-Next hc_mean) to QwenEdge GGUF."""
 import argparse
 import hashlib
 import json
@@ -26,7 +26,6 @@ def pack_af4(values):
         edge = np.where(negative, lo, hi)
         step = np.maximum((hi - lo) / 15, np.float32(1e-7))
         step = np.where(negative, step, -step)
-        # Match the Metal packer's C++ round (ties away from zero).
         def nearest(v):
             return np.copysign(np.floor(np.abs(v) + 0.5), v)
         q0 = nearest(edge / step)
@@ -57,38 +56,53 @@ def main():
     cfg = json.loads((a.checkpoint / 'config.json').read_text())
     flash = cfg['dflash_config']
     assert cfg['architectures'] == ['DFlash2DraftModel']
-    assert cfg['hidden_size'] == 2048 and cfg['head_dim'] == 128
-    assert cfg['num_attention_heads'] == 16 and cfg['num_key_value_heads'] == 2
+    assert cfg['head_dim'] == 128
     assert flash['conv_kernel_size'] == 2 and flash['conv_group_size'] == 16
     assert flash['selector_rank'] == 256 and flash['selector_top_k'] == 16
     assert flash.get('output_multiplier', 1) == 1
-    assert flash['target_layer_ids'] == [19, 23, 27, 31, 35]
-    assert cfg['is_causal'] and cfg['sliding_window'] == 2048
+    assert cfg['sliding_window'] == 2048
+
+    is_causal = bool(cfg.get('is_causal', False))
+    hc_mean = not is_causal
+    arch = 'dflash' if hc_mean else 'dflash2'
+    rope_theta = cfg.get('rope_theta') or cfg.get('rope_parameters', {}).get('rope_theta', 10000.0)
+    target_layers = [int(t) + 1 for t in flash['target_layer_ids']] if hc_mean else list(flash['target_layer_ids'])
+
     a.output.parent.mkdir(parents=True, exist_ok=True)
     temporary = a.output.with_name(a.output.name + '.partial')
     if temporary.exists():
         p.error('Incomplete conversion exists: ' + str(temporary))
-    w = gguf.GGUFWriter(str(temporary), 'dflash2', use_temp_file=True)
+    w = gguf.GGUFWriter(str(temporary), arch, use_temp_file=True)
     w.add_custom_alignment(128)
     revision = 2 if a.quant == 'af4' else 1
-    w.add_uint32('dflash2.converter_revision', revision)
-    w.add_string('dflash2.projection_dtype', a.quant)
+    w.add_uint32(arch + '.converter_revision', revision)
+    w.add_string(arch + '.projection_dtype', a.quant)
     w.add_string('general.name', a.checkpoint.name)
-    w.add_string('dflash2.target_architecture', 'qwen4exp')
-    w.add_string('dflash2.target_capture', 'next_layer_mix')
+    w.add_string(arch + '.target_architecture', 'qwen4exp')
+    w.add_string(arch + '.target_capture', 'hc_mean' if hc_mean else 'next_layer_mix')
     ints = {'block_count': cfg['num_hidden_layers'], 'embedding_length': cfg['hidden_size'],
             'vocab_size': cfg['vocab_size'], 'attention.head_count': cfg['num_attention_heads'],
             'attention.head_count_kv': cfg['num_key_value_heads'], 'attention.key_length': cfg['head_dim'],
-            'rope.dimension_count': cfg['head_dim'], 'attention.sliding_window': cfg['sliding_window'],
-            'attention.causal': int(cfg['is_causal']), 'block_size': flash['block_size'],
+            'attention.value_length': cfg['head_dim'], 'rope.dimension_count': cfg['head_dim'],
+            'attention.sliding_window': cfg['sliding_window'],
+            'block_size': flash['block_size'], 'conv_kernel_size': flash['conv_kernel_size'],
+            'conv_group_size': flash['conv_group_size'],
             'selector_rank': flash['selector_rank'], 'selector_top_k': flash['selector_top_k']}
-    for k, v in ints.items(): w.add_uint32('dflash2.' + k, v)
-    w.add_float32('dflash2.attention.layer_norm_rms_epsilon', cfg['rms_norm_eps'])
-    w.add_float32('dflash2.rope.freq_base', cfg['rope_theta'])
-    w.add_float32('dflash2.logit_softcap', flash.get('final_logit_softcapping') or 0)
-    w.add_array('dflash2.target_layers', flash['target_layer_ids'])
-    w.add_array('dflash2.attention.sliding_window_pattern', [1] * cfg['num_hidden_layers'])
+    if 'intermediate_size' in cfg:
+        ints['feed_forward_length'] = cfg['intermediate_size']
+    for k, v in ints.items():
+        w.add_uint32(arch + '.' + k, v)
+    if hc_mean:
+        w.add_bool(arch + '.attention.causal', is_causal)
+    else:
+        w.add_uint32(arch + '.attention.causal', int(is_causal))
+    w.add_float32(arch + '.attention.layer_norm_rms_epsilon', cfg['rms_norm_eps'])
+    w.add_float32(arch + '.rope.freq_base', float(rope_theta))
+    w.add_float32(arch + '.logit_softcap', flash.get('final_logit_softcapping') or 0)
+    w.add_array(arch + '.target_layers', target_layers)
+    w.add_array(arch + '.attention.sliding_window_pattern', [1] * cfg['num_hidden_layers'])
     w.add_uint32('tokenizer.ggml.mask_token_id', flash['mask_token_id'])
+
     source = a.checkpoint / 'model.safetensors'
     with source.open('rb') as f:
         size = struct.unpack('<Q', f.read(8))[0]
@@ -97,7 +111,8 @@ def main():
         tensors = []
         def add(src, dst, projection=False, codebook=False):
             entry = header[src]
-            if entry['dtype'] != 'BF16': raise ValueError('Expected BF16: ' + src)
+            if entry['dtype'] != 'BF16':
+                raise ValueError('Expected BF16: ' + src)
             begin, end = entry['data_offsets']
             bits = np.frombuffer(data, '<u2', (end - begin) // 2,
                                  8 + size + begin).reshape(entry['shape'])
@@ -108,7 +123,8 @@ def main():
                 w.add_tensor(dst, value, raw_dtype=gguf.GGMLQuantizationType.BF16)
             else:
                 value = (bits.astype(np.uint32) << 16).view(np.float32)
-                if not np.isfinite(value).all(): raise ValueError('Nonfinite source tensor: ' + src)
+                if not np.isfinite(value).all():
+                    raise ValueError('Nonfinite source tensor: ' + src)
                 if projection and a.quant == 'af4':
                     w.add_tensor(dst, pack_af4(value))
                 elif projection and a.quant == 'q8_0':
@@ -122,10 +138,15 @@ def main():
             src, dst = f'layers.{i}.', f'blk.{i}.'
             add(src + 'input_layernorm.weight', dst + 'attn_norm.weight')
             add(src + 'post_attention_layernorm.weight', dst + 'ffn_norm.weight')
-            for part in ('attention', 'mlp'):
-                add(src + part + '_conv.base_kernel', dst + part + '_conv.base_kernel')
-                add(src + part + '_conv.kernel_projection.weight', dst + part + '_conv.weight', True)
-            # Adjacent Q/K/V and gate/up enable QwenEdge's fused projection aliases.
+            if hc_mean:
+                add(src + 'attention_conv.base_kernel', dst + 'attn_conv_base')
+                add(src + 'attention_conv.kernel_projection.weight', dst + 'attn_conv_proj.weight', True)
+                add(src + 'mlp_conv.base_kernel', dst + 'ffn_conv_base')
+                add(src + 'mlp_conv.kernel_projection.weight', dst + 'ffn_conv_proj.weight', True)
+            else:
+                for part in ('attention', 'mlp'):
+                    add(src + part + '_conv.base_kernel', dst + part + '_conv.base_kernel')
+                    add(src + part + '_conv.kernel_projection.weight', dst + part + '_conv.weight', True)
             for key in ('q', 'k', 'v'):
                 add(src + f'self_attn.{key}_proj.weight', dst + f'attn_{key}.weight', True)
             for key in ('q', 'k'):
@@ -136,9 +157,14 @@ def main():
         add('fc.weight', 'fc.weight', True)
         add('hidden_norm.weight', 'enc.output_norm.weight')
         add('norm.weight', 'output_norm.weight')
-        add('candidate_selector.hidden_projection.weight', 'selector.weight', True)
-        add('candidate_selector.predecessor_codebook', 'selector.predecessor', codebook=True)
-        add('candidate_selector.successor_codebook', 'selector.successor', codebook=True)
+        if hc_mean:
+            add('candidate_selector.hidden_projection.weight', 'selector_hidden.weight', True)
+            add('candidate_selector.predecessor_codebook', 'selector_predecessor.weight', codebook=True)
+            add('candidate_selector.successor_codebook', 'selector_successor.weight', codebook=True)
+        else:
+            add('candidate_selector.hidden_projection.weight', 'selector.weight', True)
+            add('candidate_selector.predecessor_codebook', 'selector.predecessor', codebook=True)
+            add('candidate_selector.successor_codebook', 'selector.successor', codebook=True)
         if 'mask_embedding' in header:
             add('mask_embedding', 'mask_embd.weight')
         w.write_header_to_file()
@@ -146,8 +172,6 @@ def main():
         w.write_tensors_to_file(progress=True)
         w.close()
         data.close()
-    # Check the completed file before publishing it: alignment metadata must
-    # describe the writer's actual padding, including the final BF16 codebook.
     reader = gguf.GGUFReader(str(temporary))
     size_bytes = temporary.stat().st_size
     for tensor in reader.tensors:
@@ -156,9 +180,11 @@ def main():
     del tensor
     del reader
     temporary.rename(a.output)
-    manifest = dict(converter_revision=revision, alignment=128, source=str(source.resolve()), source_bytes=source.stat().st_size,
+    manifest = dict(converter_revision=revision, alignment=128, source=str(source.resolve()),
+                    source_bytes=source.stat().st_size,
                     config_sha256=hashlib.sha256((a.checkpoint / 'config.json').read_bytes()).hexdigest(),
-                    quant=a.quant, target_architecture='qwen4exp', capture='next_layer_mix', tensors=tensors)
+                    quant=a.quant, target_architecture='qwen4exp',
+                    capture='hc_mean' if hc_mean else 'next_layer_mix', tensors=tensors)
     a.output.with_suffix(a.output.suffix + '.json').write_text(json.dumps(manifest, indent=2))
     print(a.output)
 

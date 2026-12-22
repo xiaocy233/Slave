@@ -283,10 +283,21 @@ Tensor *Plan::qsa_select(int i, Tensor *x, Tensor *index_dep) {
 #endif
 #ifdef QWENEDGE_HAS_CUDA
         if (devices.gpu && !mem.host_buffer && s.index_budget >= r) {
+            if (tree_verification) {
+                if (r != 4 || !index_dep) throw std::runtime_error("CUDA tree requires pooled QSA with ratio four");
+                auto *q3 = ggml_reshape_3d(c, q_flat, d, heads, rows);
+                total = cuda_tree_index_scores(c, total, q3, index_dep, mem.layers[i].index_keys,
+                    weight(i, "indexer.k_norm.weight"), pos_tile, tree_rows, s.rot, s.eps, s.base);
+                ggml_backend_sched_set_tensor_backend(sched, total, devices.fast());
+            }
             if (!ggml_is_contiguous(total))
                 total = ggml_cont(c, total);
             auto *sel = qsa_cuda_select_cells(c, total, pos_tile, index_dep, r, top);
             ggml_backend_sched_set_tensor_backend(sched, sel, devices.fast());
+            if (tree_verification) {
+                sel = cuda_tree_cells(c, sel, pos_tile, tree_rows);
+                ggml_backend_sched_set_tensor_backend(sched, sel, devices.fast());
+            }
             return sel;
         }
 #endif
@@ -315,7 +326,7 @@ Tensor *Plan::qsa_select(int i, Tensor *x, Tensor *index_dep) {
     };
 
 #ifdef QWENEDGE_HAS_CUDA
-    if (devices.gpu && !mem.host_buffer && s.index_budget >= r &&
+    if (devices.gpu && !mem.host_buffer && !tree_verification && s.index_budget >= r &&
         pooled->type == GGML_TYPE_F16 && q->type == GGML_TYPE_F32 &&
         d == 128 && heads == 4 && groups > 0) {
         auto *q2 = ggml_reshape_2d(c, q, d, heads * n);
@@ -369,8 +380,14 @@ Tensor *Plan::qsa_select(int i, Tensor *x, Tensor *index_dep) {
 
 
 std::pair<Tensor *, Tensor *> Plan::project_qsa_kv(int i, Tensor *x) {
+#ifdef QWENEDGE_HAS_CUDA
+    auto *kp = project(i, "attn_k.weight", x, false);
+    auto *k = rope(norm(ggml_view_3d(c, kp, s.head_dim, s.kv_heads, n, s.head_dim * kp->nb[0], kp->nb[1], 0),
+                        weight(i, "attn_k_norm.weight")));
+#else
     auto *k = rope(norm(ggml_reshape_3d(c, project(i, "attn_k.weight", x), s.head_dim, s.kv_heads, n),
                         weight(i, "attn_k_norm.weight")));
+#endif
     auto *v = ggml_reshape_3d(c, project(i, "attn_v.weight", x), s.head_dim, s.kv_heads, n);
     return {k, v};
 }
@@ -383,7 +400,7 @@ Tensor *Plan::attention_qsa(int i, Tensor *x) {
     bool packed_gate = false;
 #ifdef QWENEDGE_HAS_CUDA
     if (s.hc > 1 && devices.gpu && pass == Pass::Verify && n <= 8)
-        packed_gate = gated && weight(i, "attn_output.weight")->type == GGML_TYPE_Q8_0;
+        packed_gate = gated && weight(i, "attn_output.weight")->type == GGML_TYPE_Q8_0 && !dense_int8_eligible(weight(i, "attn_output.weight"));
 #endif
 
     // Compute QSA index update + sparse selection first so decode mailbox overlaps host/SSD I/O with QKV math.
@@ -421,7 +438,12 @@ Tensor *Plan::attention_qsa(int i, Tensor *x) {
         expand(pub_node);
     }
 
-    auto *full = project(i, "attn_q.weight", x, !packed_gate);
+    const bool q_need_cont = !packed_gate
+#ifdef QWENEDGE_HAS_CUDA
+        && false
+#endif
+        ;
+    auto *full = project(i, "attn_q.weight", x, q_need_cont);
     const size_t stride = s.head_dim * full->nb[0] * (gated ? 2 : 1);
     auto *q = ggml_view_3d(c, full, s.head_dim, s.heads, n, stride, full->nb[1], 0);
     q = rope(norm(q, weight(i, "attn_q_norm.weight")));
@@ -589,8 +611,36 @@ Tensor *Plan::attention_qsa(int i, Tensor *x) {
     }
 #endif
     if (gated) {
-        auto *g = ggml_view_3d(c, full, s.head_dim, s.heads, n, stride, full->nb[1], stride / 2);
-        a = ggml_mul(c, a, ggml_sigmoid(c, ggml_cont_2d(c, g, s.head_dim * s.heads, n)));
+#ifdef QWENEDGE_HAS_CUDA
+        if (devices.gpu && !mem.host_buffer && a->type == GGML_TYPE_F32 && ggml_is_contiguous(a) &&
+            full->type == GGML_TYPE_F32 && full->nb[0] == sizeof(float) &&
+            (s.head_dim % 4) == 0 && (full->nb[1] % 16) == 0 && stride == size_t(s.head_dim) * 2 * sizeof(float)) {
+            if (pass == Pass::Prefill && n >= 32 && !model.architecture.dflash2()) {
+                auto *w_out = weight(i, "attn_output.weight");
+                if (w_out && dense_int8_eligible(w_out) && w_out->ne[0] == s.head_dim * s.heads) {
+                    bool ready = model.int8_repacked.count(w_out->data) > 0;
+                    if (!ready && dense_int8_repack_inplace(w_out)) {
+                        model.int8_repacked.insert(w_out->data);
+                        ready = true;
+                    }
+                    if (ready) {
+                        auto *q = dense_int8_attn_gate_quantize(c, a, full, s.head_dim, s.heads);
+                        ggml_backend_sched_set_tensor_backend(sched, q, devices.fast());
+                        const bool f16_o = (s.hc == 4 && (s.hidden == 2048 || s.hidden == 2560));
+                        auto *out = dense_int8_product(c, w_out, q, true, f16_o);
+                        ggml_backend_sched_set_tensor_backend(sched, out, devices.fast());
+                        return out;
+                    }
+                }
+            }
+            a = cuda_attn_gate_mul_vec4(c, a, full, s.head_dim, s.heads);
+            ggml_backend_sched_set_tensor_backend(sched, a, devices.fast());
+        } else
+#endif
+        {
+            auto *g = ggml_view_3d(c, full, s.head_dim, s.heads, n, stride, full->nb[1], stride / 2);
+            a = ggml_mul(c, a, ggml_sigmoid(c, ggml_cont_2d(c, g, s.head_dim * s.heads, n)));
+        }
     }
     auto *out = project(i, "attn_output.weight", a);
 #ifdef QWENEDGE_HAS_METAL

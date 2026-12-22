@@ -178,8 +178,8 @@ void Session::State::decode(Output &output, int output_end, const RoundModes &mo
 #ifdef QWENEDGE_HAS_CUDA
     FullSuffixIndex full_suffix;
     AdaptiveJoinedWidth adaptive_width;
-    const bool cuda_adaptive = modes.joined_round && dflash_suffix && o.width < 0 && width >= 4 && !o.sampling.needs_logits();
     const bool is_moe_offload = split && split->resident_slots() < model.dimensions.experts;
+    const bool cuda_adaptive = modes.joined_round && dflash_suffix && o.width < 0 && width >= 4 && !o.sampling.needs_logits() && !is_moe_offload;
     adaptive_width.init(cuda_adaptive, is_moe_offload, width);
 #endif
     if (split) split->decode_io(drafter && drafter->architecture.dflash2());
@@ -253,8 +253,14 @@ void Session::State::decode(Output &output, int output_end, const RoundModes &mo
             block.resize(1 + kept);
         } else if (!confidence.empty() && min_confidence > 0.0f) {
             if (confidence.size() < block.size() - 1) throw std::runtime_error("Incomplete draft confidence vector");
-            size_t end = 1 + draft_prefix(std::span<const float>(confidence).first(block.size() - 1), min_confidence);
-            block.resize(end);
+            const size_t max_k = block.size() - 1;
+            size_t kept = draft_prefix(std::span<const float>(confidence).first(max_k), min_confidence);
+#ifdef QWENEDGE_HAS_CUDA
+            // Snap adaptive prefix to odd discrete buckets {0, 1, 3, 5, 7} so CUDA captures <= 5 target graphs.
+            if (devices.gpu && !cb.keep && width >= 5 && drafter && drafter->architecture.dflash2() && kept >= 2)
+                kept = std::min(max_k, kept | size_t{1});
+#endif
+            block.resize(1 + kept);
         }
         if (!live) live = int(block.size());
         result.verified += live - 1;

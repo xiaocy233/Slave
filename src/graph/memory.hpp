@@ -24,10 +24,12 @@ struct LayerState {
     Tensor *updates = nullptr;
 #endif
 #ifdef QWENEDGE_HAS_CUDA
+    QsaKvFormat kv_format = QsaKvFormat::F16;
     bool uses_mapped_kv = false;
     void *k_mapped_host = nullptr, *k_mapped_dev = nullptr;
     void *v_mapped_host = nullptr, *v_mapped_dev = nullptr;
     size_t mapped_kv_bytes = 0;
+    size_t mapped_k_bytes = 0, mapped_v_bytes = 0;
     Tensor *k_gpu_hot = nullptr, *v_gpu_hot = nullptr;
     int gpu_hot_cells = 0;
 #endif
