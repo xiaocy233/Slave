@@ -29,7 +29,7 @@ void MetalExperts::parallel_copy_bytes(void *dst, const void *src, size_t bytes)
 
 void MetalExperts::prepare_pool_remap(PoolMapping *mapping, Tensor *res, const Tensor *w, int new_s) {
     if (mapping && !mapping->data && res && new_s > res->ne[2])
-        mapping->adopt(res->data, ggml_nbytes(res), size_t(1024) * w->nb[2]);
+        mapping->adopt(res->data, ggml_nbytes(res), size_t(4096) * w->nb[2]);
 }
 
 void MetalExperts::resize_pool_matrix(Arena &ar, Buffer &buf, Tensor *&res, const Tensor *w, int new_s, int copy_s,
@@ -112,12 +112,15 @@ size_t MetalExperts::decode_expand_budget(size_t extra_state_bytes) const {
                                         ? proven_rem
                                         : add_bytes(metal_available(saved_gpu, page), cur_pool_bytes));
     }
-    const size_t reserve_decode = add_bytes(add_bytes(decode_graph_bytes, extra_state_bytes), size_t{18} << 20);
+    const size_t psi_reserve = (psi_bridge && psi_bridge->loaded()) ? (size_t{1} << 20) : 0;
+    const size_t reserve_decode = add_bytes(add_bytes(decode_graph_bytes, extra_state_bytes), (size_t{10} << 20) + psi_reserve);
     return avail > reserve_decode ? (avail - reserve_decode) : 0;
 }
 
 bool MetalExperts::expand_for_decode(size_t extra_state_bytes) {
-    for(auto&sp:slot_pools)sp->recycling.reset();
+    edf_pause_and_drain();
+    for(auto&sp:slot_pools){sp->recycling.reset(); sp->slot_prob.fill(0); sp->slot_prob_epoch.fill(0);}
+    ensure_psi_metal();
 
     if (manual_slots || slot_pools.empty() || !saved_gpu || cap <= 0 || cap >= total)
         return false;
@@ -133,7 +136,7 @@ bool MetalExperts::expand_for_decode(size_t extra_state_bytes) {
         const auto &l0_p = *layers[sp.member_layers.front()];
         const size_t sb = l0_p.gate.weight->nb[2] + l0_p.up.weight->nb[2] + l0_p.down.weight->nb[2];
         per_slot_all_pools += sp.member_layers.size() * sb;
-        max_cap = std::min(max_cap, size_t{1024} / sp.member_layers.size());
+        max_cap = std::min(max_cap, size_t{4096} / sp.member_layers.size());
     }
     const size_t pre_pool_budget = decode_expand_budget(extra_state_bytes);
     const bool need_l0_reclaim = per_slot_all_pools > 0 && pre_pool_budget < max_cap * per_slot_all_pools;
@@ -270,7 +273,7 @@ bool MetalExperts::expand_for_decode(size_t extra_state_bytes) {
 
     // Latency-bandwidth-weighted prefill-tail water-filling across slot pools:
     // balances fixed NVMe IOPS latency (0.80) and expert byte size (0.20) per RAM byte.
-    constexpr size_t rem_guard = size_t{6} << 20;
+    constexpr size_t rem_guard = size_t{2} << 20;
     constexpr double kFixedIopsFrac = 0.80;
     int added_slots = 0;
     if (pool_budget > used_bytes + rem_guard && sb_min < SIZE_MAX) {
@@ -282,7 +285,7 @@ bool MetalExperts::expand_for_decode(size_t extra_state_bytes) {
             for (size_t pi = 0; pi < slot_pools.size(); ++pi) {
                 const auto &sp = *slot_pools[pi];
                 const int n_mem = int(sp.member_layers.size());
-                const int lim = std::min(1024, n_mem * total);
+                const int lim = std::min(4096, n_mem * total);
                 if (pool_new_s[pi] >= lim || pool_sb[pi] > rem) continue;
                 const double mult = kFixedIopsFrac * (double(sb_min) / double(pool_sb[pi])) + (1.0 - kFixedIopsFrac);
                 for (int li : sp.member_layers) {
@@ -480,6 +483,8 @@ bool MetalExperts::expand_for_decode(size_t extra_state_bytes) {
 }
 
 bool MetalExperts::shrink_for_prefill() {
+    edf_pause_and_drain();
+    release_psi_metal();
 
     if (pool_resize_failed) throw std::runtime_error("Metal expert pool resize failed; recreate the session");
     const bool has_extra_pool = std::any_of(slot_pools.begin(), slot_pools.end(), [&](const auto &sp) {
@@ -535,7 +540,8 @@ bool MetalExperts::shrink_for_prefill() {
 }
 
 int MetalExperts::pause_for_prefill(int trim_slots) {
-    for(auto&sp:slot_pools)sp->recycling.reset();
+    edf_pause_and_drain();
+    for(auto&sp:slot_pools){sp->recycling.reset(); sp->slot_prob.fill(0); sp->slot_prob_epoch.fill(0);}
     const int floor = manual_slots ? 32 : base_cap;
     int max_pool_cap = cap;
     for (const auto &sp : slot_pools) {

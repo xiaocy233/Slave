@@ -1,6 +1,7 @@
 #include "kv/archive.hpp"
 #include "backend/metal/dispatch.h"
 #include "metal/auto_plan.hpp"
+#include "nvme_fence.hpp"
 #include "ggml-alloc.h"
 #include <algorithm>
 #include <numeric>
@@ -167,6 +168,7 @@ struct QsaSsdStore::Metal {
                 }
                 try_help_demand(seen_dem_gen);
                 if (do_pref) {
+                    NvmeUrgentGuard kv_pref_guard;
                     for (;;) {
                         if (abort.load(std::memory_order_acquire)) break;
                         const size_t j = next_run.fetch_add(1, std::memory_order_relaxed);
@@ -468,8 +470,8 @@ struct QsaSsdStore::Metal {
             pslot_ptr[pref_pages[k]] = int32_t(k);
         pref_has_data = true;
         pref_buf.reserve(pref_pages.size() * l.stride);
-        constexpr uint32_t pref_gap = 2u;
-        constexpr uint32_t max_span = 32u;
+        const uint32_t pref_gap = (l.stride <= 4096) ? 12u : 2u;
+        const uint32_t max_span = (l.stride <= 4096) ? 128u : 32u;
         pref_page_run.resize(pref_pages.size());
         for (size_t k = 0; k < pref_pages.size(); ++k) {
             const uint32_t pg = pref_pages[k];
@@ -492,8 +494,9 @@ struct QsaSsdStore::Metal {
             pref_cruns.push_back({pg, 1, uint32_t(k), 1, true, pg_val});
         }
         // Fractional knapsack ordering: maximize expected cold hits per IOPS inside the prefetch deadline.
-        auto run_density = [](const CoalescedRun &r) -> float {
-            return r.val / (1.0f + 0.08f * float(r.count));
+        const float byte_wt = (l.stride <= 4096) ? 0.015f : 0.08f;
+        auto run_density = [byte_wt](const CoalescedRun &r) -> float {
+            return r.val / (1.0f + byte_wt * float(r.count));
         };
         std::sort(pref_cruns.begin(), pref_cruns.end(),
                   [&](const CoalescedRun &a, const CoalescedRun &b) {
@@ -752,8 +755,8 @@ struct QsaSsdStore::Metal {
         }
         // Coalesce disk pages up to 2-page gaps even when CLOCK assigns
         // non-contiguous hot slots, reducing small random NVMe preads with minimal read bloat.
-        constexpr uint32_t max_gap = 2u;
-        constexpr uint32_t max_span = 32u;
+        const uint32_t max_gap = (l.stride <= 4096) ? 12u : 2u;
+        const uint32_t max_span = (l.stride <= 4096) ? 128u : 32u;
         for (size_t k = 0; k < miss_slots.size(); ++k) {
             const auto &ms = miss_slots[k];
             if (!cruns.empty()) {
@@ -880,13 +883,16 @@ struct QsaSsdStore::Metal {
                     }
                 }
             };
-            if (async_pref && wide) {
-                async_pref->run_demand(n_work + size_t(map_in_pool), do_task);
-            } else {
-                auto &pool = large ? large_readers : sparse_readers;
-                if (wide && !pool) pool = std::make_unique<IoPool>(large ? 32 : 16, /*direct_wake=*/large);
-                auto &readers = wide ? *pool : store.io_pool;
-                readers.run(n_work + size_t(map_in_pool), do_task);
+            {
+                NvmeUrgentGuard kv_dem_guard(!cruns.empty());
+                if (async_pref && wide) {
+                    async_pref->run_demand(n_work + size_t(map_in_pool), do_task);
+                } else {
+                    auto &pool = large ? large_readers : sparse_readers;
+                    if (wide && !pool) pool = std::make_unique<IoPool>(large ? 32 : 16, /*direct_wake=*/large);
+                    auto &readers = wide ? *pool : store.io_pool;
+                    readers.run(n_work + size_t(map_in_pool), do_task);
+                }
             }
         } else if (async_pref) {
             async_pref->abort_now();
@@ -934,6 +940,8 @@ struct QsaSsdStore::Metal {
                         }
                         wait(i);
                         resolve(*order[i]);
+                        if (verifying) {
+                        }
                         sm_kv_ready(sync.get(), i);
                     }
                     if (async_pref) {

@@ -182,7 +182,7 @@ class SpecIoController {
         }
     }
 
-    size_t choose_prefix(std::span<const float> conf, int max_k, bool streaming_moe = false) const noexcept {
+    size_t choose_prefix(std::span<const float> conf, int max_k, bool streaming_moe = false, bool kv_overflows = false) const noexcept {
         const int cap_k = std::min(max_k, 7);
         const int n_conf = std::min<int>(int(conf.size()), cap_k);
         if (n_conf <= 0) return 0;
@@ -191,7 +191,7 @@ class SpecIoController {
             // Deterministic renewal-reward ratio maximization for streaming MoE:
             //   argmax_{k in {0,1,2,3,4,5,7}} (1 + sum_{d=1..k} surv[d]) / (1 + k * alpha)
             // Uses fine-grained calibration isolating DFlash2's 0.985 confidence cliff.
-            constexpr double streaming_alpha = 0.16;
+            const double streaming_alpha = kv_overflows ? 0.075 : 0.05;
             double surv[8]{1.0};
             for (int d = 0; d < n_conf; ++d) {
                 surv[d + 1] = surv[d] * fine_calibrated_prob(conf[d]);

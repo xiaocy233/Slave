@@ -120,7 +120,9 @@ void MetalExperts::stage_loop() {
 }
 
 void MetalExperts::begin_prefill(int total_new_rows) {
-    for(auto&sp:slot_pools)sp->recycling.reset();
+    edf_pause_and_drain();
+    psi_round_valid = false;
+    for(auto&sp:slot_pools){sp->recycling.reset(); sp->slot_prob.fill(0);}
     end_prefill();
     for (auto &l : layers) {
         std::fill(l->prefill_hits.begin(), l->prefill_hits.end(), 0);

@@ -390,6 +390,8 @@ int gguf_command(int argc, char **argv) {
             o.kv_host_mb = kv_budget_value(v, 262144);
         else if (key == "--tune-profile")
             o.tune_profile = v;
+        else if (key == "--psi-weights")
+            o.psi_weights = v;
         else
             throw std::invalid_argument("Unknown option " + std::string(key));
     }

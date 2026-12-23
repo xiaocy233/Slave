@@ -20,8 +20,8 @@ TreeHistory::TreeHistory(const Vocab &vocab) {
 }
 
 Runner *Session::State::tree_commit_draft() const {
-#ifdef QWENEDGE_HAS_CUDA
-    return draft.get();
+#if defined(QWENEDGE_HAS_CUDA) || defined(QWENEDGE_HAS_METAL)
+    return (draft && !draft->memory.host_buffer) ? draft.get() : nullptr;
 #else
     return nullptr;
 #endif
@@ -85,12 +85,31 @@ bool Session::State::verify_tree(Output &output, int end, int k, Clock::time_poi
     const int physical = int(layout.size);
     block.assign(layout.tokens, layout.tokens + physical);
     if (split) split->live_rows(physical);
+    if (split && physical > 0)
+        split->prefetch_for_tokens(std::span<const int>(block).first(size_t(physical)), 2);
+#ifdef QWENEDGE_HAS_METAL
+    const bool psi_tree_on = split && split->has_psi_bridge() &&
+                             split->resident_slots() < model.dimensions.experts &&
+                             draft && draft->memory.psi_c_anchor && draft->memory.psi_z[0];
+    if (psi_tree_on) {
+        const Tensor *emb_w = model.host_token_embedding ? model.host_token_embedding : model.get("token_embd.weight");
+        const int prev_tok = history.size() >= 2 ? history[history.size() - 2] : anchor;
+        const float *z_ptrs[5]{};
+        for (int zi = 0; zi < 5; ++zi)
+            z_ptrs[zi] = static_cast<const float *>(draft->memory.psi_z[zi]->data);
+        const auto *c_anc = static_cast<const ggml_fp16_t *>(draft->memory.psi_c_anchor->data);
+        split->psi_launch_async(emb_w, std::span<const int>(block).first(size_t(physical)), prev_tok, z_ptrs, c_anc);
+    }
+#endif
     autotune.prepare_round(result.rounds, physical);
 
 #ifdef QWENEDGE_HAS_CUDA
     if (sampling_buffer) sampler.prepare_target(device_sampler.input, history, block, 0, &layout);
 #endif
     auto picks = target->run(Pass::VerifyTree, position, rollback, block);
+#ifdef QWENEDGE_HAS_METAL
+    if (psi_tree_on) split->psi_end_round();
+#endif
 
     result.proposed += real_size - 1;
     result.verified += real_size - 1;
@@ -110,6 +129,12 @@ bool Session::State::verify_tree(Output &output, int end, int k, Clock::time_poi
         path.push_back(child);
     }
 
+    if (split && !path.empty()) {
+        int acc_toks[8];
+        const size_t n_acc = std::min<size_t>(path.size(), 8);
+        for (size_t i = 0; i < n_acc; ++i) acc_toks[i] = block[path[i]];
+        split->commit_verified_tokens(std::span<const int>(acc_toks, n_acc));
+    }
     target->commit_tree(position, path, tree_commit_draft());
 #ifdef QWENEDGE_HAS_METAL
     if (kv_ssd) kv_ssd->commit_verified(position, int(path.size()), path);

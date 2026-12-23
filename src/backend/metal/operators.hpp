@@ -58,7 +58,7 @@ ggml_tensor *metal_gdn_tree_gate(ggml_context *c,ggml_tensor *mixed,ggml_tensor 
 ggml_tensor *metal_gdn_tree_conv_gate(ggml_context *, ggml_tensor *);
 ggml_tensor *metal_restore_gdn(ggml_context *, ggml_tensor *bank, ggml_tensor *updates, ggml_tensor *control, int slots);
 ggml_tensor *metal_mtp_pick(ggml_context *, ggml_tensor *head, ggml_tensor *hidden);
-ggml_tensor *metal_select_tiles(ggml_context *, ggml_tensor *partial, int num_tiles, int rows, int top_k);
+ggml_tensor *metal_select_tiles(ggml_context *, ggml_tensor *partial, ggml_tensor *tile_ema, int num_tiles, int rows, int top_k, bool reset_ema);
 ggml_tensor *metal_mtp_subset_pick(ggml_context *, ggml_tensor *head, ggml_tensor *hidden, ggml_tensor *tiles);
 ggml_tensor *metal_route_top8(ggml_context *, ggml_tensor *logits, ggml_tensor *&ids, ggml_tensor *&weights,
                               ggml_tensor *&jobs);

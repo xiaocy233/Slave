@@ -105,8 +105,9 @@ void Plan::hybrid() {
 #ifdef QWENEDGE_HAS_METAL
             if (mem.proposal_tiles && (pass == Pass::Verify || pass == Pass::Prefill)) {
                 const int num_tiles = int((logits->ne[0] + 255) / 256);
-                if (auto *sel = metal_select_tiles(c, partial, num_tiles, int(logits->ne[1]),
-                                                   int(mem.proposal_tiles->ne[0]))) {
+                if (auto *sel = metal_select_tiles(c, partial, mem.proposal_tile_ema,
+                                               num_tiles, int(logits->ne[1]),
+                                               int(mem.proposal_tiles->ne[0]), pass == Pass::Prefill)) {
                     ggml_backend_sched_set_tensor_backend(sched, sel, devices.fast());
                     expand(ggml_cpy(c, sel, mem.proposal_tiles));
                 }

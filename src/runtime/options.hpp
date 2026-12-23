@@ -23,7 +23,7 @@ struct SamplingOptions {
 
 struct GenerationOptions {
     SamplingOptions sampling;
-    std::string model, draft, prompt, kv_ssd_dir, tune_profile;
+    std::string model, draft, prompt, kv_ssd_dir, tune_profile, psi_weights;
     std::string reasoning_effort, tools_json;
     int tokens = 32, context = 512, threads = 8, width = -1, gpu_layers = -1, resident = -1;
     int pin_layers = -1, prefetch = 8, cpu_expert_cap = -1;

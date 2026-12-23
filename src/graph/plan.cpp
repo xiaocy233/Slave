@@ -187,7 +187,7 @@ Plan::Plan(Devices &d, const Weights &m, const Weights &t, const Shape &shape, M
         // requests. Do not start or join the expert service for a commit.
         split=nullptr;
         commit_tree();
-#ifdef QWENEDGE_HAS_CUDA
+#if defined(QWENEDGE_HAS_CUDA) || defined(QWENEDGE_HAS_METAL)
         if (draft) {
             // Commit writes the accepted feature prefix in path order. Append
             // the KV injection to this graph, sharing the logical positions.
@@ -224,7 +224,11 @@ Plan::Plan(Devices &d, const Weights &m, const Weights &t, const Shape &shape, M
 #endif
 #if defined(QWENEDGE_HAS_CUDA) || defined(QWENEDGE_HAS_METAL)
         if (proposal.confidence) {
+#ifdef QWENEDGE_HAS_METAL
+            active_rows = round_live(c, proposal.confidence, draft->model.architecture.dflash2() ? 0.f : 0.15f);
+#else
             active_rows = round_live(c, proposal.confidence, draft->model.architecture.dflash2() ? 0.16f : 0.15f);
+#endif
             ggml_backend_sched_set_tensor_backend(sched, active_rows, devices.fast());
         }
 #endif

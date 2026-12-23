@@ -79,7 +79,7 @@ class SuffixPolicy {
             next_probe_ = round + (round % 16 == 15 ? 2 : 1);
         } else {
             next_probe_ = round + backoff_;
-            backoff_ = std::min(256, backoff_ * 2);
+            backoff_ = std::min(16, backoff_ * 2);
         }
     }
 };

@@ -136,11 +136,23 @@ ExpertWorkspace Session::State::measure_expert_graphs(Experts *ex,
         if (tree_dflash) {
             // Short tails use smaller trees. Only the final anchor can
             // reach normal verification without a proposal.
-            bytes.decode += target->measure_graph(Pass::VerifyTree, n, ex);
-            bytes.decode += target->measure_graph(Pass::CommitTree, n, nullptr, tree_commit_draft());
-            // A single final anchor can still be injected on the next turn.
-            if (!tree_commit_draft() || n == 1) cached_seed += draft_bytes(Pass::Inject, n);
-            if (n == 1) bytes.decode += target->measure_graph(Pass::Verify, 1, ex);
+            const size_t vt_bytes = target->measure_graph(Pass::VerifyTree, n, ex);
+            const size_t ct_bytes = target->measure_graph(Pass::CommitTree, n, nullptr, tree_commit_draft());
+            if (metal_shared_decode && n <= 8) {
+                verify_shared_max = std::max(verify_shared_max, std::max(vt_bytes, ct_bytes));
+            } else {
+                bytes.decode += vt_bytes + ct_bytes;
+            }
+            if (!tree_commit_draft() || n == 1) {
+                const size_t s_bytes = draft_bytes(Pass::Inject, n);
+                if (metal_shared_decode && n <= 8) seed_shared_max = std::max(seed_shared_max, s_bytes);
+                else cached_seed += s_bytes;
+            }
+            if (n == 1) {
+                const size_t v1 = target->measure_graph(Pass::Verify, 1, ex);
+                if (metal_shared_decode) verify_shared_max = std::max(verify_shared_max, v1);
+                else bytes.decode += v1;
+            }
             continue;
         }
         if (modes.split_proposal && n > 1) {

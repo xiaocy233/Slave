@@ -190,6 +190,12 @@ void Plan::dflash2() {
         input = dflash_conv(c, normed, dynamic, base, x, false);
         branch = ffn(i, input);
         x = dflash_conv(c, branch, dynamic, base, x, true);
+        if (mem.psi_z[0] && i < 5 && n <= 8 && (pass == Pass::Propose || pass == Pass::ProposeScored)) {
+            auto *dst = ggml_view_2d(c, mem.psi_z[i], s.hidden, n, mem.psi_z[i]->nb[1], 0);
+            auto *cp = ggml_cpy(c, x, dst);
+            ggml_backend_sched_set_tensor_backend(sched, cp, devices.fast());
+            expand(cp);
+        }
     }
     x = norm(x, model.get("output_norm.weight"));
     x = ggml_view_2d(c, x, s.hidden, n - 1, x->nb[1], x->nb[1]);

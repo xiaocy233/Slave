@@ -332,6 +332,7 @@ MetalExperts::MetalExperts(const Weights &m, ggml_backend_t gpu, int slots, int 
 }
 
 MetalExperts::~MetalExperts() {
+    edf_shutdown();
     {
         std::lock_guard lock(coord_mtx);
         stopping = true;

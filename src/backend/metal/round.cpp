@@ -540,12 +540,16 @@ ggml_tensor *metal_mtp_pick(ggml_context *c, ggml_tensor *head, ggml_tensor *hid
     best->op_params[7] = tile;
     return node(c, best, SM_TOP_REDUCE, GGML_TYPE_I32, 1, 1, tiles, 1, 0, false);
 }
-ggml_tensor *metal_select_tiles(ggml_context *c, ggml_tensor *partial, int num_tiles, int rows, int top_k) {
+ggml_tensor *metal_select_tiles(ggml_context *c, ggml_tensor *partial, ggml_tensor *tile_ema,
+                                int num_tiles, int rows, int top_k, bool reset_ema) {
     if (num_tiles < 1 || num_tiles > 2048 || top_k < 1 || top_k > num_tiles)
         return nullptr;
-    auto *t = op(c, SM_SELECT_TILES, GGML_TYPE_I32, top_k, 1, 1, {partial});
+    auto *t = tile_ema
+        ? op(c, SM_SELECT_TILES, GGML_TYPE_I32, top_k, 1, 1, {partial, tile_ema})
+        : op(c, SM_SELECT_TILES, GGML_TYPE_I32, top_k, 1, 1, {partial});
     t->op_params[7] = num_tiles;
     t->op_params[8] = rows;
+    t->op_params[9] = (reset_ema ? 1 : 0) | (tile_ema ? 2 : 0);
     return t;
 }
 ggml_tensor *metal_mtp_subset_pick(ggml_context *c, ggml_tensor *head, ggml_tensor *hidden, ggml_tensor *tiles) {

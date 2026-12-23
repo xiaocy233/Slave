@@ -196,6 +196,12 @@ void Plan::inject(bool compacted) {
     if (!joined)
         throw std::runtime_error("Empty DFlash feature list");
     auto *fused = norm(mm(model.get("fc.weight"), joined), model.get("enc.output_norm.weight"));
+    if (mem.psi_c_anchor && n >= 1) {
+        auto *last_row = ggml_view_1d(c, fused, s.hidden, size_t(n - 1) * fused->nb[1]);
+        auto *cp = ggml_cpy(c, last_row, mem.psi_c_anchor);
+        ggml_backend_sched_set_tensor_backend(sched, cp, devices.fast());
+        expand(cp);
+    }
     for (int i = 0; i < s.layers; ++i) {
         auto project_kv = [&](const char *name) {
             return ggml_reshape_3d(c, project(i, name, fused), s.head_dim, s.kv_heads, n);

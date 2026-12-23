@@ -1875,11 +1875,16 @@ extern "C" void qwenedge_metal_encode(ggml_metal_encoder_t encoder, const ggml_t
     }
     if (op == SM_SELECT_TILES) {
         uint32_t n_tiles = uint32_t(t->op_params[7]);
-        uint32_t args[4] = {n_tiles, uint32_t(t->op_params[8]), uint32_t(t->ne[0]), 0};
+        uint32_t flags = uint32_t(t->op_params[9]);
+        uint32_t args[4] = {n_tiles, uint32_t(t->op_params[8]), uint32_t(t->ne[0]), flags};
         [enc setBuffer:(id<MTLBuffer>)b[0].metal offset:b[0].offs atIndex:0];
         [enc setBuffer:(id<MTLBuffer>)b[1].metal offset:b[1].offs atIndex:1];
-        [enc setBytes:args length:sizeof(args) atIndex:2];
-        [enc dispatchThreadgroups:MTLSizeMake((n_tiles + 63) / 64, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        if (t->src[1])
+            [enc setBuffer:(id<MTLBuffer>)b[2].metal offset:b[2].offs atIndex:2];
+        else
+            [enc setBuffer:(id<MTLBuffer>)b[0].metal offset:b[0].offs atIndex:2];
+        [enc setBytes:args length:sizeof(args) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         return;
     }
     if (op == SM_MTP_SUBSET) {

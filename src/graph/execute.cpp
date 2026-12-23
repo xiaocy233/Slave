@@ -337,8 +337,17 @@ std::vector<int> Plan::run(int pos, int back, std::span<const int> tokens, std::
             mem.kv_ssd->start_metal(pos, n, kv_banks[0], kv_banks[1], kv_selection_width,
                                     pass == Pass::Verify, kv_grouped, kv_scale_banks[0], kv_scale_banks[1]);
 #endif
-        const auto status = async_seed ? ggml_backend_sched_graph_compute_async(sched, graph)
-                                       : ggml_backend_sched_graph_compute(sched, graph);
+        const bool kick_psi = (pass == Pass::Verify && n <= 8 && split && split->has_psi_bridge() && !async_seed);
+        ggml_status status;
+        if (kick_psi) {
+            status = ggml_backend_sched_graph_compute_async(sched, graph);
+            if (kick_psi) split->psi_kick_async();
+            if (status == GGML_STATUS_SUCCESS && !async_seed)
+                ggml_backend_sched_synchronize(sched);
+        } else {
+            status = async_seed ? ggml_backend_sched_graph_compute_async(sched, graph)
+                                : ggml_backend_sched_graph_compute(sched, graph);
+        }
 #ifdef QWENEDGE_HAS_METAL
         if (kv_event)
             mem.kv_ssd->finish_metal(status != GGML_STATUS_SUCCESS || sm_backend_failed(devices.fast()));

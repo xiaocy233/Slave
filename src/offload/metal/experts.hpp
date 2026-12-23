@@ -1,6 +1,8 @@
 #pragma once
 #include "layout.hpp"
 #include "storage.hpp"
+#include "psi_bridge.hpp"
+#include "all_layer_tok_sketch.hpp"
 
 namespace qwenedge::native::metal {
 
@@ -166,6 +168,8 @@ class MetalExperts final : public Experts {
     };
     static void load_demand_matrix(void *opaque, size_t task);
     static void load_demand_expert_v2(void *opaque, size_t task);
+    static void load_demand_expert_v2_part3(void *opaque, size_t task);
+    static void load_demand_expert_v2_part6(void *opaque, size_t task);
 
     struct ScratchLoadCtx {
         MetalExperts &self;
@@ -232,9 +236,9 @@ class MetalExperts final : public Experts {
 
     // Zero-GPU Token-ID -> L0..L7 cold-expert predictor (bounded 4-occurrence ring per unique token).
     static constexpr int kTokPrefMinLayer = 0;
-    static constexpr int kTokPrefMaxLayer = 7;
+    static constexpr int kTokPrefMaxLayer = 39;
     static constexpr int kTokPrefLayers = kTokPrefMaxLayer - kTokPrefMinLayer + 1;
-    static constexpr size_t kTokPrefMaxTracked = 65536;
+    static constexpr size_t kTokPrefMaxTracked = 32768;
     struct TokRing {
         uint8_t ring[4][8]{};
         uint8_t len = 0;
@@ -255,10 +259,72 @@ class MetalExperts final : public Experts {
     } tok_pref;
     void tok_observe_prefill(int layer, const int *ids, int live);
     void tok_observe_decode(int layer, const int *ids, int live);
+    void apply_exact_tok_ring_boost(const int *blk, int live, float *s_cal_live, int l0_begin, int l0_end, float gain_scale = 1.0f) const;
 
     void handle_job(const sm_dispatched_job &dj);
 
     void coord_loop();
+
+    // PsiBridgeV3 + 3-matrix preemptible EDF prefetcher + S3/Belady state
+    std::unique_ptr<PsiBridgeV3> psi_bridge;
+    PsiMetalEngineOpaque *psi_metal_eng = nullptr;
+    void ensure_psi_metal();
+    void release_psi_metal();
+    qwenedge::psi_acc::CompactAllLayerTokSketch tok_sketch;
+    std::vector<float> psi_r_fast, psi_r_slow, psi_pf_prior, psi_m_res, psi_p_union, psi_p_fut;
+    std::vector<float> psi_s_final; // [8, 39 * 256]
+    std::array<uint8_t, 8 * 39 * 8> round_top8{};
+    std::vector<uint8_t> pf_chunk_top8; // [ubatch * 39 * 8]
+    int pf_chunk_len = 0;
+    int32_t pf_prev_tok1 = -1, pf_prev_tok2 = -1;
+    int psi_req_pos = 0;
+    std::array<int, 4> psi_req_hist_tail{-1, -1, -1, -1}; // history[pos-4..pos-1]
+    bool psi_pf_initialized = false;
+    std::vector<uint8_t> psi_cur_routed;
+    std::atomic<bool> psi_round_valid{false};
+    std::atomic<uint32_t> psi_round_gen{1};
+    std::atomic<int> cur_verify_layer{-1};
+    std::unique_ptr<CpuPool> psi_pool;
+    std::thread psi_worker;
+    std::mutex psi_mtx;
+    std::condition_variable psi_cv;
+    bool psi_staged = false;
+    bool psi_pending = false;
+    bool psi_busy = false;
+    bool psi_stopping = false;
+    const Tensor *psi_req_emb = nullptr;
+    std::array<int, 8> psi_req_block{};
+    int psi_req_live = 0;
+    int psi_req_prev_tok = 0;
+    std::array<const float *, 5> psi_req_z{};
+    const ggml_fp16_t *psi_req_c_anc = nullptr;
+    void psi_worker_loop();
+    void psi_wait_idle();
+    std::mutex pool_meta_mtx;
+
+    struct EdfItem {
+        int layer = 0;
+        int expert = 0;
+        float score = 0.0f;
+        bool is_inter_round = false;
+        uint8_t dispatched = 0;
+    };
+    std::vector<EdfItem> edf_queue;
+    size_t edf_head = 0;
+    uint64_t edf_epoch = 0;
+    std::mutex edf_mtx;
+    std::condition_variable edf_cv;
+    std::condition_variable edf_idle_cv;
+    std::atomic<bool> edf_abort{false};
+    std::atomic<int> edf_active_workers{0};
+    bool edf_stopping = false;
+    bool edf_started = false;
+    std::array<std::thread, 2> edf_threads;
+
+    void edf_pause_and_drain();
+    void edf_shutdown();
+    void edf_worker_loop();
+    void edf_notify_layer_progress();
 
   public:
     ExpertWorkspace measure_layout(const std::vector<ExpertMatrices> &weights, const MetalSlotLayout &layout,
@@ -335,12 +401,26 @@ class MetalExperts final : public Experts {
     void set_prefill_tokens(std::span<const int> tokens) override;
     void prefetch_for_tokens(std::span<const int> tokens, int max_loads) override;
     void commit_verified_tokens(std::span<const int> accepted_tokens) override;
+    bool load_psi_bridge(const std::string &path) override;
+    void set_kv_overflow(bool ovf) override { kv_overflow_active.store(ovf, std::memory_order_relaxed); }
+    void psi_invalidate_round() override;
+    std::atomic<bool> kv_overflow_active{false};
+    bool has_psi_bridge() const override { return psi_bridge && psi_bridge->loaded(); }
+    void psi_launch_async(const Tensor *emb_weight, std::span<const int> live_tokens, int prev_token,
+                          const float *const z_f32[5], const ggml_fp16_t *c_anchor_f16,
+                          int pos = 0, std::span<const int> history = {}) override;
+    void psi_kick_async() override;
+    void psi_eval_token_only_round(std::span<const int> block_tokens, int prev_token,
+                                   int pos, std::span<const int> history) override;
+    void psi_end_round(int keep = 0, std::span<const int> history = {}) override;
+    bool launch_psi_idle_prefetch(int cur_layer);
 
     void check() const override;
 
     void stats(qwenedge_result &r) const override;
 
     void warm_hot_layer_async(int max_vic = 5, bool free_only = false, int min_layer = 0);
+    void warm_free_slots_global(int max_loads);
 
     void place(const qwenedge_callbacks &cb, int round) override;
 };

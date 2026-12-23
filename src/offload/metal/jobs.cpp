@@ -1,4 +1,6 @@
 #include "experts.hpp"
+#include "../nvme_fence.hpp"
+#include <chrono>
 
 namespace qwenedge::native::metal {
 
@@ -41,6 +43,16 @@ void MetalExperts::load_demand_expert_v2(void *opaque, size_t task) {
     auto &ctx = *static_cast<DemandLoadCtx *>(opaque);
     const auto &tr = ctx.layer.demand_transfers[task];
     ctx.layer.load_expert_v2(ctx.files, tr.expert, tr.slot);
+}
+void MetalExperts::load_demand_expert_v2_part3(void *opaque, size_t task) {
+    auto &ctx = *static_cast<DemandLoadCtx *>(opaque);
+    const auto &tr = ctx.layer.demand_transfers[task / 3];
+    ctx.layer.load_expert_v2_part(ctx.files, tr.expert, tr.slot, int(task % 3));
+}
+void MetalExperts::load_demand_expert_v2_part6(void *opaque, size_t task) {
+    auto &ctx = *static_cast<DemandLoadCtx *>(opaque);
+    const auto &tr = ctx.layer.demand_transfers[task / 6];
+    ctx.layer.load_expert_v2_part6(ctx.files, tr.expert, tr.slot, int(task % 6));
 }
 
 void MetalExperts::load_scratch_matrix(void *opaque, size_t task) {
@@ -156,9 +168,10 @@ void MetalExperts::launch_pending_preattn(int forbid_layer, bool zero_demand) {
     // Single-expert pre-attention prefetch keeps NVMe contention low and avoids prefetch-wait stalls:
     // zero-demand layers accept any top-1 cold expert (m1=0.00), non-zero layers use m1=0.03,
     // and QSA targets keep a stricter m1=0.12 margin to protect synchronous KV SSD reads.
-    const bool target_is_qsa = (layers.size() % 4 == 0) && ((l.index % 4) == 3);
-    constexpr int eff_max = 1;
-    float eff_m1 = target_is_qsa ? 0.12f : (zero_demand ? 0.00f : 0.03f);
+    const bool is_qsa_target = (layers.size() % 4 == 0) && ((l.index % 4) == 3);
+    const bool kv_ovf = kv_overflow_active.load(std::memory_order_relaxed);
+    const int eff_max = (!kv_ovf && zero_demand && !is_qsa_target && prefetcher && prefetcher->is_idle()) ? 2 : 1;
+    float eff_m1 = zero_demand ? 0.00f : 0.03f;
     if (l.pa_ema_sent >= 10.0f) {
         const float prec = l.pa_ema_hits / l.pa_ema_sent;
         if (prec < 0.25f) {
@@ -176,6 +189,8 @@ void MetalExperts::launch_pending_preattn(int forbid_layer, bool zero_demand) {
             if (l.pa_last_cnt < 4) l.pa_last_exps[l.pa_last_cnt++] = tr.expert;
         }
         prefetcher->submit(l);
+    } else if (psi_bridge && psi_bridge->loaded() && prefetcher->is_idle()) {
+        launch_psi_idle_prefetch(l.index);
     }
 }
 
@@ -214,6 +229,8 @@ void MetalExperts::handle_job(const sm_dispatched_job &dj) {
     float *cpu_sum = dj.work_buf + tokens + 3 * assignments + 4;
 
     if (two_stage) {
+        if (l.index == 1 && prefetcher) prefetcher->abort_batch();
+        if (!l.prefetch_transfers.empty() && !l.prefetch_busy_fast.load(std::memory_order_acquire)) l.finish_prefetch_gpu_map();
         const int max_deferred_misses = rows * 8;
         bool stage1_hit[64];
         int raw_stage1_misses = 0;
@@ -228,6 +245,7 @@ void MetalExperts::handle_job(const sm_dispatched_job &dj) {
                 ++raw_stage1_misses;
         }
 
+        if (raw_stage1_misses > 0 && prefetcher && !l.prefetch_busy_fast.load(std::memory_order_acquire)) prefetcher->abort_batch();
         if (l.pa_last_cnt > 0) {
             int pa_hits = 0;
             for (int p = 0; p < l.pa_last_cnt; ++p) {
@@ -250,44 +268,96 @@ void MetalExperts::handle_job(const sm_dispatched_job &dj) {
         int in_flight_ids[32];
         int n_in_flight = 0;
         if (pref_in_flight) {
-            for (const auto &tr : l.prefetch_transfers)
-                if (n_in_flight < 32) in_flight_ids[n_in_flight++] = tr.slot;
+            bool any_aborted = false;
+            for (const auto &tr : l.prefetch_transfers) {
+                if (tr.aborted) { any_aborted = true; break; }
+            }
+            if (any_aborted) {
+                l.finish_prefetch_gpu_map();
+                pref_in_flight = false;
+            } else {
+                for (const auto &tr : l.prefetch_transfers)
+                    if (n_in_flight < 32) in_flight_ids[n_in_flight++] = tr.slot;
+            }
         } else if (!l.prefetch_transfers.empty()) {
             l.finish_prefetch_gpu_map();
         }
 
-        DeferredStats dstats{};
-        plan_layer_cache(l, ids, active_map_rows, live, /*predict=*/false,
-                         prefetch_budget, l.demand_transfers,
-                         n_in_flight ? in_flight_ids : nullptr, n_in_flight, -1, &dstats);
+        const bool psi_on = (psi_bridge && psi_bridge->loaded());
+        if (psi_on) {
+            cur_verify_layer.store(l.index, std::memory_order_release);
+            edf_notify_layer_progress();
+            if (l.index >= 1 && l.index < 40 && !psi_cur_routed.empty()) {
+                const int l0 = l.index - 1;
+                uint8_t *rp = psi_cur_routed.data() + size_t(l0) * 256;
+                for (int j = 0; j < n_assign; ++j) rp[ids[j]] = 1;
+                const int nr = std::min(live, 8);
+                for (int r = 0; r < nr; ++r) {
+                    uint8_t *dst = round_top8.data() + (size_t(r) * 39 + size_t(l0)) * 8;
+                    for (int k = 0; k < 8; ++k) dst[k] = uint8_t(ids[r * 8 + k]);
+                }
+            }
+        }
 
+        DeferredStats dstats{};
         int miss_slots[64];
         uint32_t miss_masks[64];
         int num_miss = 0;
         bool need_prefetch_wait = false;
         int wait_exps[32], wait_slots[32];
         int n_wait_exps = 0;
-        if (raw_stage1_misses > 0) {
-            for (int r = 0; r < active_map_rows; ++r) {
-                for (int k = 0; k < 8; ++k) {
-                    const int j = r * 8 + k;
-                    if (stage1_hit[j]) continue;
+        int edf_wait_slots[32], edf_wait_exps[32];
+        int n_edf_wait = 0;
+        {
+            std::unique_lock meta_lk(pool_meta_mtx, std::defer_lock);
+            if (false) meta_lk.lock();
+            if (l.pool_ref) {
+                SlotPool &sp = *l.pool_ref;
+                for (int j = 0; j < n_assign; ++j) {
                     const int eid = ids[j];
-                    const int slot = l.lookup[eid];
-                    dj.routed_out[j] = slot;
-                    if (slot >= 0) {
-                        if (n_in_flight > 0 && has_slot(in_flight_ids, n_in_flight, slot)) {
-                            need_prefetch_wait = true;
+                    const int sl = l.lookup[eid];
+                    if (sl >= 0) {
+                        if (sp.slot_prob[sl]) sp.slot_prob[sl] = 0;
+                        if (sp.slot_inflight[sl].load(std::memory_order_acquire)) {
+                            sp.slot_urgent[sl].store(1, std::memory_order_release);
                             bool dup = false;
-                            for (int wi = 0; wi < n_wait_exps; ++wi)
-                                if (wait_exps[wi] == eid) { dup = true; break; }
-                            if (!dup && n_wait_exps < 32) {
-                                wait_exps[n_wait_exps] = eid;
-                                wait_slots[n_wait_exps] = slot;
-                                ++n_wait_exps;
+                            for (int wi = 0; wi < n_edf_wait; ++wi)
+                                if (edf_wait_slots[wi] == sl) { dup = true; break; }
+                            if (!dup && n_edf_wait < 32) {
+                                edf_wait_slots[n_edf_wait] = sl;
+                                edf_wait_exps[n_edf_wait] = eid;
+                                ++n_edf_wait;
                             }
                         }
-                        pack_dedup_job(num_miss, miss_slots, miss_masks, slot, r, k, rows);
+                    }
+                }
+            }
+            plan_layer_cache(l, ids, active_map_rows, live, /*predict=*/false,
+                             prefetch_budget, l.demand_transfers,
+                             n_in_flight ? in_flight_ids : nullptr, n_in_flight, -1, &dstats);
+
+            if (raw_stage1_misses > 0) {
+                for (int r = 0; r < active_map_rows; ++r) {
+                    for (int k = 0; k < 8; ++k) {
+                        const int j = r * 8 + k;
+                        if (stage1_hit[j]) continue;
+                        const int eid = ids[j];
+                        const int slot = l.lookup[eid];
+                        dj.routed_out[j] = slot;
+                        if (slot >= 0) {
+                            if (n_in_flight > 0 && has_slot(in_flight_ids, n_in_flight, slot)) {
+                                need_prefetch_wait = true;
+                                bool dup = false;
+                                for (int wi = 0; wi < n_wait_exps; ++wi)
+                                    if (wait_exps[wi] == eid) { dup = true; break; }
+                                if (!dup && n_wait_exps < 32) {
+                                    wait_exps[n_wait_exps] = eid;
+                                    wait_slots[n_wait_exps] = slot;
+                                    ++n_wait_exps;
+                                }
+                            }
+                            pack_dedup_job(num_miss, miss_slots, miss_masks, slot, r, k, rows);
+                        }
                     }
                 }
             }
@@ -305,28 +375,62 @@ void MetalExperts::handle_job(const sm_dispatched_job &dj) {
         // so background expert reads do not contend with synchronous QSA KV SSD reads.
         const bool next_qsa = (layers.size() % 4 == 0) && (((l.index + 1) % 4) == 3);
         const bool allow_legacy_next = !next_qsa;
-        if (!pref_in_flight && l.demand_transfers.empty()) {
+        if (!pref_in_flight && n_edf_wait == 0 && l.demand_transfers.empty()) {
             last_demand_layer = l.index;
             last_demand_zero = true;
             if (!l.prefetch_transfers.empty())
                 l.finish_prefetch_gpu_map();
+            sm_storage_signal_done(storage.get(), dj.seq);
             if (pending_preattn.layer) {
                 launch_pending_preattn(l.index, /*zero_demand=*/true);
-            } else if (dj.pred_mode && allow_legacy_next && prefetcher && prefetcher->can_submit()) {
+            } else if (!psi_on && dj.pred_mode && allow_legacy_next && prefetcher && prefetcher->can_submit()) {
                 if (Layer *nx = plan_next_prefetch(l, pred_ids, live, 4))
                     prefetcher->submit(*nx);
             }
-            sm_storage_signal_done(storage.get(), dj.seq);
+
+            if (l.index == int(layers.size()) - 1) {
+                warm_free_slots_global(kv_overflow_active.load(std::memory_order_relaxed) ? 8 : 20);
+            }
         } else {
-            if (!l.demand_transfers.empty()) {
+            bool had_dem = !l.demand_transfers.empty();
+            if (had_dem) {
+                NvmeUrgentGuard urgent_guard;
                 const size_t ntr = l.demand_transfers.size();
                 DemandLoadCtx dctx{shard_files, l};
                 if (l.v2_shard >= 0) {
-                    pool.run(ntr, load_demand_expert_v2, &dctx);
+                    if (ntr <= 3)
+                        pool.run(ntr * 3, load_demand_expert_v2_part3, &dctx);
+                    else
+                        pool.run(ntr, load_demand_expert_v2, &dctx);
                 } else {
                     pool.run(ntr * 3, load_demand_matrix, &dctx);
                 }
-                l.finish_demand_gpu_map();
+                if (psi_on) {
+                    std::lock_guard mlk(pool_meta_mtx);
+                    l.finish_demand_gpu_map();
+                } else {
+                    l.finish_demand_gpu_map();
+                }
+            }
+            if (n_edf_wait > 0 && l.pool_ref) {
+                SlotPool &sp = *l.pool_ref;
+                for (int wi = 0; wi < n_edf_wait; ++wi) {
+                    const int sl = edf_wait_slots[wi];
+                    while (sp.slot_inflight[sl].load(std::memory_order_acquire)) {
+#if defined(__aarch64__)
+                        asm volatile("yield" ::: "memory");
+#else
+                        std::this_thread::yield();
+#endif
+                    }
+                }
+                std::lock_guard mlk(pool_meta_mtx);
+                if (l.gpu_lookup) {
+                    for (int wi = 0; wi < n_edf_wait; ++wi) {
+                        if (l.lookup[edf_wait_exps[wi]] == edf_wait_slots[wi])
+                            __atomic_store_n(&l.gpu_lookup[edf_wait_exps[wi]], edf_wait_slots[wi], __ATOMIC_RELEASE);
+                    }
+                }
             }
             if (pref_in_flight && need_prefetch_wait) {
                 if (l.v2_shard >= 0 && l.gpu_lookup) {
@@ -351,16 +455,22 @@ void MetalExperts::handle_job(const sm_dispatched_job &dj) {
                 l.finish_prefetch_gpu_map();
             }
             sm_storage_signal_done(storage.get(), dj.seq);
+            if (l.index == int(layers.size()) - 1) {
+                warm_free_slots_global(kv_overflow_active.load(std::memory_order_relaxed) ? 8 : 20);
+            }
+            const bool zero_dem = !had_dem;
             last_demand_layer = l.index;
-            last_demand_zero = l.demand_transfers.empty();
+            last_demand_zero = zero_dem;
+
             if (pending_preattn.layer) {
-                launch_pending_preattn(l.index, /*zero_demand=*/l.demand_transfers.empty());
-            } else if (dj.pred_mode && allow_legacy_next && prefetcher && prefetcher->can_submit()) {
+                launch_pending_preattn(l.index, /*zero_demand=*/zero_dem);
+            } else if (!psi_on && dj.pred_mode && allow_legacy_next && prefetcher && prefetcher->can_submit()) {
                 if (!l.is_prefetch_busy() && !l.prefetch_transfers.empty())
                     l.finish_prefetch_gpu_map();
                 if (Layer *nx = plan_next_prefetch(l, pred_ids, live, 4))
                     prefetcher->submit(*nx);
             }
+
         }
         return;
     }
@@ -410,7 +520,7 @@ void MetalExperts::handle_job(const sm_dispatched_job &dj) {
         const bool recent_seed = seed && group_chunks > 1 && total == kSeedExperts &&
                                  top == 8 && cpu_cap == 0 && live >= kSeedRows;
         if (seed && !recent_seed) {
-            bool used_in_chunk[1024]{};
+            bool used_in_chunk[4096]{};
             for (int r = 0; r < active_map_rows; ++r) {
                 for (int k = 0; k < top; ++k) {
                     const int id = ids[r * top + k];
@@ -426,10 +536,10 @@ void MetalExperts::handle_job(const sm_dispatched_job &dj) {
             SlotPool &sp = *l.pool_ref;
             struct ResCand { int slot; int expert; uint32_t hits; };
             struct ColdCand { int expert; int cold_slot; uint32_t hits; };
-            ResCand res_cands[1024];
+            ResCand res_cands[4096];
             ColdCand cold_cands[1024];
             int n_res = 0, n_cold = 0;
-            for (int s = 0; s < sp.slots_count && n_res < 1024; ++s) {
+            for (int s = 0; s < sp.slots_count && n_res < 4096; ++s) {
                 if (sp.owners[s].layer == l.index) {
                     const int e = sp.owners[s].expert;
                     if (e >= 0 && e < total)

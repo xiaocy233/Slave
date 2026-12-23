@@ -69,6 +69,7 @@ struct RunnerConfig {
     std::span<const int> taps{};
     bool capture_final = false;
     bool capture_decode = false;
+    bool capture_psi = false;
     bool capture_hc_mean = false;
     bool tree_verification = false;
     const Memory *source = nullptr;
@@ -109,7 +110,10 @@ struct Memory {
     bool capture_hc_mean = false;
     std::vector<float> logits;
     Tensor *final_hidden = nullptr, *pending = nullptr, *chain = nullptr;
+    Tensor *psi_c_anchor = nullptr;
+    std::array<Tensor *, 5> psi_z{};
     Tensor *proposal_tiles = nullptr;
+    Tensor *proposal_tile_ema = nullptr;
 #ifdef QWENEDGE_HAS_CUDA
     Tensor *tree_tile_peaks = nullptr;
     DeviceSampler *sampler = nullptr;

@@ -339,9 +339,8 @@ Weights *Session::State::load_draft(std::vector<int> &taps) {
             throw std::invalid_argument("DFlash2 tree requires --draft-tokens in [1, 7]");
         if (cb.keep) throw std::invalid_argument("DFlash tree does not support a prefix-only draft callback");
         if (!o.kv_ssd_dir.empty() &&
-            (backend != Backend::Metal || model.architecture.graph != BlockGraph::HyperConnection ||
-             o.kv_format != QsaKvFormat::F16))
-            throw std::invalid_argument("DFlash tree with SSD KV requires Metal QSA FP16");
+            (backend != Backend::Metal || model.architecture.graph != BlockGraph::HyperConnection))
+            throw std::invalid_argument("DFlash tree with SSD KV requires Metal QSA");
         tree_dflash = true;
     }
     mask = draft_weights->number("tokenizer.ggml.mask_token_id");
@@ -713,7 +712,7 @@ void Session::State::configure_vocabulary(const Weights *draft_weights) {
         if (head_ok && v->ne[1] >= 49152 &&
             v->ne[1] % model.mtp_tile_width == 0 && head_gpu) {
 #ifdef QWENEDGE_HAS_METAL
-            const int default_tiles = is_dflash2 ? 128 : 288;
+            const int default_tiles = is_dflash2 ? 224 : 288;
             model.mtp_vocab_tiles = std::min<int>(default_tiles, int(v->ne[1] / model.mtp_tile_width));
 #else
             // On CUDA greedy Q8_0 heads (K=2048/2560), DFlash2 uses the exact 2-pass Q80P full-vocab
@@ -935,6 +934,7 @@ Session::State::State(const GenerationOptions &options, const qwenedge_callbacks
                                   .kv_gpu_mb = o.kv_gpu_mb,
                                   .kv_host_mb = o.kv_host_mb,
                                   .capture_decode = main.capture_decode,
+                                  .capture_psi = !o.psi_weights.empty(),
                                   .source = &target->memory};
             draft = std::make_unique<Runner>(devices, *draft_weights, model, cb, proposal);
         }
@@ -972,6 +972,10 @@ Session::State::State(const GenerationOptions &options, const qwenedge_callbacks
             } else {
                 target->set_experts(split.get());
             }
+        }
+        if (split && !o.psi_weights.empty()) {
+            if (!split->load_psi_bridge(o.psi_weights))
+                throw std::runtime_error("Failed to load --psi-weights: " + o.psi_weights);
         }
 #endif
     };

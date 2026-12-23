@@ -87,6 +87,16 @@ class Experts {
     virtual void set_prefill_tokens(std::span<const int>) {}
     virtual void prefetch_for_tokens(std::span<const int>, int /*max_loads*/) {}
     virtual void commit_verified_tokens(std::span<const int>) {}
+    virtual bool load_psi_bridge(const std::string &) { return false; }
+    virtual void set_kv_overflow(bool) {}
+    virtual void psi_invalidate_round() {}
+    virtual bool has_psi_bridge() const { return false; }
+    virtual void psi_launch_async(const Tensor *, std::span<const int>, int,
+                                  const float *const [5], const ggml_fp16_t *,
+                                  int /*pos*/ = 0, std::span<const int> /*history*/ = {}) {}
+    virtual void psi_kick_async() {}
+    virtual void psi_eval_token_only_round(std::span<const int>, int, int, std::span<const int>) { psi_invalidate_round(); }
+    virtual void psi_end_round(int /*keep*/ = 0, std::span<const int> /*history*/ = {}) {}
     virtual void decode_io(bool) {}
     virtual bool supports_autotune() const { return false; }
     virtual void set_tuning_policy(int prefetch, int cpu_cap, bool fixed_policy, bool tunable_graph) {

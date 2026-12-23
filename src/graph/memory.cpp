@@ -376,13 +376,22 @@ Memory::Memory(Devices &d, const Weights &w, const Shape &s, const qwenedge_call
         final_hidden =
             ggml_new_tensor_2d(fast_arena.get(), GGML_TYPE_F32, s.hidden * s.hc,
                               std::min(std::max(cfg.prefill_rows, slots), cap));
-    if (!is_draft && (cfg.capture_final || !cfg.taps.empty()) && w.mtp_vocab_tiles)
+    if (!is_draft && (cfg.capture_final || !cfg.taps.empty()) && w.mtp_vocab_tiles) {
         proposal_tiles = ggml_new_tensor_1d(fast_arena.get(), GGML_TYPE_I32, w.mtp_vocab_tiles);
+#ifdef QWENEDGE_HAS_METAL
+        proposal_tile_ema = ggml_new_tensor_1d(fast_arena.get(), GGML_TYPE_F32, 2048);
+#endif
+    }
 #ifdef QWENEDGE_HAS_CUDA
     if (cfg.tree_verification && proposal_tiles)
         tree_tile_peaks = ggml_new_tensor_2d(fast_arena.get(), GGML_TYPE_F32,
                                               w.output_weight()->ne[1] / w.mtp_tile_width, slots);
 #endif
+    if (cfg.capture_psi && is_draft && s.layers == 5) {
+        psi_c_anchor = ggml_new_tensor_1d(fast_arena.get(), GGML_TYPE_F16, s.hidden);
+        for (int li = 0; li < 5; ++li)
+            psi_z[li] = ggml_new_tensor_2d(fast_arena.get(), GGML_TYPE_F32, s.hidden, 8);
+    }
     if (s.first_layer) {
         pending = ggml_new_tensor_1d(fast_arena.get(), GGML_TYPE_F32, s.hidden * s.hc);
         chain = ggml_dup_tensor(fast_arena.get(), pending);

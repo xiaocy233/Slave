@@ -64,7 +64,7 @@ MetalSlotLayout slot_layout(const std::vector<ExpertMatrices> &weights, int cap,
         }
     }
     if (use_pools) {
-        constexpr int max_pool_slots = 1024;
+        constexpr int max_pool_slots = 4096;
         // Group dynamic layers with identical matrix geometry, then stripe across model depth
         // so high-entropy early layers share ARC pools with low-entropy middle/deep layers.
         std::vector<std::vector<int>> buckets;
@@ -91,7 +91,7 @@ MetalSlotLayout slot_layout(const std::vector<ExpertMatrices> &weights, int cap,
             const int max_by_slots = std::max(1, max_pool_slots / std::max(1, s));
             // Keep 4-layer pools when initial slots > 80 so expand_for_decode retains full 256-slot headroom
             // (1024 / 4 = 256); use 8-layer strided pools on tighter budgets where decode cap <= 128.
-            const int target_group = s <= 112 ? 8 : 4;
+            constexpr int target_group = 64;
             const int gsz = std::min(target_group, max_by_slots);
             const int npools = std::max(1, (int(b.size()) + gsz - 1) / gsz);
             const size_t base = layout.pools.size();

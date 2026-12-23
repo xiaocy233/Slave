@@ -180,7 +180,12 @@ void Session::State::decode(Output &output, int output_end, const RoundModes &mo
     SuffixPolicy suffix_policy;
     native::SpecIoController spec_ctrl;
     native::PromptSuffixIndex prompt_sidx;
-    if (spec_io_on) prompt_sidx.build(history);
+    native::FullSuffixIndex full_sidx;
+    const bool use_full_suf = spec_io_on;
+    if (spec_io_on) {
+        if (use_full_suf) full_sidx.sync(history);
+        else prompt_sidx.build(history);
+    }
 #ifdef QWENEDGE_HAS_CUDA
     FullSuffixIndex full_suffix;
     JoinedLiveController live_ctrl;
@@ -221,9 +226,14 @@ void Session::State::decode(Output &output, int output_end, const RoundModes &mo
         const int k = std::min(depth, remaining);
 #else
         const int ceiling = std::min(width, o.context - position - 1);
-        if (spec_io_on) prompt_sidx.extend(history);
+        if (spec_io_on) {
+            if (use_full_suf) full_sidx.sync(history);
+            else prompt_sidx.extend(history);
+        }
         std::vector<int> continuation;
-        if (spec_io_on && suffix_policy.use(result.rounds) && remaining > 0) {
+        if (use_full_suf && remaining > 0) {
+            continuation = full_sidx.query(history, ceiling);
+        } else if (spec_io_on && suffix_policy.use(result.rounds) && remaining > 0) {
             continuation = prompt_sidx.lookup_skip(history, ceiling);
         } else if (dflash_suffix && suffix_policy.use(result.rounds) && remaining > 0) {
             continuation = consensus_suffix(history, ceiling);
@@ -254,11 +264,29 @@ void Session::State::decode(Output &output, int output_end, const RoundModes &mo
             size_t kept = cb.keep(cb.user, position, block.data() + 1, block.size() - 1);
             if (kept >= block.size()) throw std::runtime_error("Draft policy returned an invalid prefix");
             block.resize(kept + 1);
+        } else if (reuse && split) {
+            const int prev_tok = history.size() >= 2 ? history[history.size() - 2] : anchor;
+            split->psi_eval_token_only_round(block, prev_tok, position, history);
         } else if (spec_io_on && !reuse && !confidence.empty()) {
             const int max_k = int(block.size()) - 1;
             const bool streaming_moe = split && split->resident_slots() < model.dimensions.experts;
-            const size_t kept = spec_ctrl.choose_prefix(std::span<const float>(confidence).first(max_k), max_k, streaming_moe);
+            const bool kv_ovf = kv_ssd && kv_ssd->metal() && position > 32768;
+            if (split) split->set_kv_overflow(kv_ovf);
+            size_t kept = spec_ctrl.choose_prefix(std::span<const float>(confidence).first(max_k), max_k, streaming_moe, kv_ovf);
             block.resize(1 + kept);
+#ifdef QWENEDGE_HAS_METAL
+            const bool psi_active = split && split->has_psi_bridge() && streaming_moe &&
+                                    draft && draft->memory.psi_c_anchor && draft->memory.psi_z[0];
+            if (psi_active) {
+                const Tensor *emb_w = model.host_token_embedding ? model.host_token_embedding : model.get("token_embd.weight");
+                const int prev_tok = history.size() >= 2 ? history[history.size() - 2] : anchor;
+                const float *z_ptrs[5]{};
+                for (int zi = 0; zi < 5; ++zi)
+                    z_ptrs[zi] = static_cast<const float *>(draft->memory.psi_z[zi]->data);
+                const auto *c_anc = static_cast<const ggml_fp16_t *>(draft->memory.psi_c_anchor->data);
+                split->psi_launch_async(emb_w, block, prev_tok, z_ptrs, c_anc, position, history);
+            }
+#endif
         } else if (!confidence.empty() && min_confidence > 0.0f) {
             if (confidence.size() < block.size() - 1) throw std::runtime_error("Incomplete draft confidence vector");
             const size_t max_k = block.size() - 1;
@@ -277,8 +305,9 @@ void Session::State::decode(Output &output, int output_end, const RoundModes &mo
         if (fixed) block.resize(std::min(width + 1, o.context - position), anchor);
         if (split) split->live_rows(live);
         // Prefetch one cold expert for the verified batch in the window before layer 0 runs.
-        if (split && live > 0)
+        if (split && live > 0) {
             split->prefetch_for_tokens(std::span<const int>(block).first(size_t(live)), 1);
+        }
         const int physical = int(block.size());
         if (picks.empty()) {
             autotune.prepare_round(result.rounds, physical);
@@ -321,6 +350,7 @@ void Session::State::decode(Output &output, int output_end, const RoundModes &mo
             live_ctrl.observe(live, keep - 1, base_exp_acc, round_us);
 #endif
         if (split && keep > 0) split->commit_verified_tokens(std::span<const int>(block).first(size_t(keep)));
+        if (split && split->has_psi_bridge()) split->psi_end_round(keep, history);
         position += keep;
         if (seeded_mtp) target->commit_mtp(*draft, keep);
         deferred_rows = draft && !injected && !seeded_mtp ? keep : 0;

@@ -84,8 +84,9 @@ Tensor *Plan::qwen4_pick(Tensor *x) {
         ggml_backend_sched_set_tensor_backend(sched, result, devices.fast());
         if (mem.proposal_tiles && (pass == Pass::Verify || pass == Pass::Prefill)) {
             const int num_tiles = int((logits->ne[0] + 255) / 256);
-            if (auto *sel = metal_select_tiles(c, partial, num_tiles, int(logits->ne[1]),
-                                               int(mem.proposal_tiles->ne[0]))) {
+            if (auto *sel = metal_select_tiles(c, partial, mem.proposal_tile_ema,
+                                               num_tiles, int(logits->ne[1]),
+                                               int(mem.proposal_tiles->ne[0]), pass == Pass::Prefill)) {
                 ggml_backend_sched_set_tensor_backend(sched, sel, devices.fast());
                 expand(ggml_cpy(c, sel, mem.proposal_tiles));
             }
@@ -768,7 +769,7 @@ Tensor *Plan::qwen4_layer(int i, Tensor *x, Tensor *ple_emb, Tensor *ple_pending
     next_norm = nullptr;
 #ifdef QWENEDGE_HAS_METAL
     auto emit_kv_pref = [&](int target_ql, Tensor *x_src, bool defer_hide) {
-        if (pass != Pass::Verify || tree_verification ||
+        if (pass != Pass::Verify ||
             !mem.metal_batch.fp16_kernels || !mem.kv_ssd || !devices.gpu || mem.host_buffer ||
             window <= s.index_budget || n > 8 || s.hc <= 1 ||
             target_ql < 0 || target_ql >= s.layers || s.recurrent[target_ql])
@@ -810,7 +811,7 @@ Tensor *Plan::qwen4_layer(int i, Tensor *x, Tensor *ple_emb, Tensor *ple_pending
     const bool can_hide_in_ffn =
         split && split->supports_direct_routed(i, n) && devices.gpu && !mem.host_buffer && n <= 8 && !active_rows;
     // Skip layer 0 -> layer 1 pre-attention (layer 0 is resident with zero FFN stall).
-    if (pass == Pass::Verify && i > 0 && emit_deferred_next &&
+    if (pass == Pass::Verify && emit_deferred_next &&
         split && split->predicts(i + 1) && n <= 8 && s.hc > 1 && devices.gpu && !mem.host_buffer) {
         auto *f_next = mix(x, i + 1, "hc_ffn", nullptr, nullptr);
         auto *next_logits = project(i + 1, "ffn_gate_inp.weight", f_next, false);

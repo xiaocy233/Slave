@@ -148,8 +148,8 @@ kernel void sm_expert_preattn(device float *out_buf, device const float *pred,
         v[j] = prow[lane * 8 + j];
     uint my_id = 0;
     float my_val = -INFINITY;
-    float cut8 = -INFINITY;
-    for (ushort k = 0; k < 8; ++k) {
+    float cut9 = -INFINITY;
+    for (ushort k = 0; k < 9; ++k) {
         float best_p = -INFINITY;
         uint best_i = 0xffffffffu;
         for (ushort j = 0; j < 8; ++j) {
@@ -161,17 +161,19 @@ kernel void sm_expert_preattn(device float *out_buf, device const float *pred,
         }
         float peak = simd_max(best_p);
         uint winner = simd_min(best_p == peak ? best_i : 0xffffffffu);
-        if (lane == k) {
+        if (k < 8 && lane == k) {
             my_id = winner;
             my_val = peak;
         }
-        if (k == 7) cut8 = peak;
-        for (ushort j = 0; j < 8; ++j)
-            if (lane * 8 + j == winner) v[j] = -INFINITY;
+        if (k == 8) cut9 = peak;
+        if (k < 8) {
+            for (ushort j = 0; j < 8; ++j)
+                if (lane * 8 + j == winner) v[j] = -INFINITY;
+        }
     }
     if (lane < 8) {
         ((device int *)out_buf)[size_t(sg) * 8 + lane] = int(my_id);
-        out_buf[64 + size_t(sg) * 8 + lane] = my_val - cut8;
+        out_buf[64 + size_t(sg) * 8 + lane] = my_val - cut9;
     }
 }
 kernel void sm_expert_begin(device float *work, device const float *x, device const int *ids,
@@ -636,39 +638,56 @@ kernel void sm_features(device float *out, device const float *f0, device const 
     out[(i.z*strides[1]+i.y)*strides[0]+i.x]=features[i.y][i.z*strides[2+i.y]+i.x];
 }
 
-kernel void sm_select_tiles(device int *out, device const Tile *partial, constant uint4 &a,
-                            uint gid [[thread_position_in_grid]], uint ltid [[thread_index_in_threadgroup]]) {
-    uint num_tiles = a.x, rows = a.y, top = a.z;
-    float v = -INFINITY;
-    if (gid < num_tiles) {
-        for (uint r = 0; r < rows; ++r)
-            v = max(v, partial[r * num_tiles + gid].peak);
-    }
-    threadgroup float sh[256];
-    uint better = 0;
-    for (uint base = 0; base < num_tiles; base += 256) {
-        for (uint k = ltid; k < 256; k += 64) {
-            uint j = base + k;
-            float p = -INFINITY;
-            if (j < num_tiles) {
-                for (uint r = 0; r < rows; ++r)
-                    p = max(p, partial[r * num_tiles + j].peak);
-            }
-            sh[k] = p;
-        }
+kernel void sm_select_tiles(device int *out, device const Tile *partial, device float *tile_ema,
+                            constant uint4 &a,
+                            uint ltid [[thread_index_in_threadgroup]],
+                            uint simd [[simdgroup_index_in_threadgroup]],
+                            uint lane [[thread_index_in_simdgroup]]) {
+    uint num_tiles = a.x, rows = a.y, top = a.z, flags = a.w;
+    bool reset_ema = (flags & 1u) != 0u;
+    bool use_ema   = (flags & 2u) != 0u;
+    threadgroup float sh_v[2048];
+    threadgroup float sh_rmax[8];
+
+    for (uint j = ltid; j < num_tiles; j += 256) sh_v[j] = -INFINITY;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint r = 0; r < rows; ++r) {
+        float lmax = -INFINITY;
+        for (uint j = ltid; j < num_tiles; j += 256)
+            lmax = max(lmax, partial[r * num_tiles + j].peak);
+        lmax = simd_max(lmax);
+        if (lane == 0) sh_rmax[simd] = lmax;
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (gid < num_tiles) {
-            uint lim = min(256u, num_tiles - base);
-            for (uint k = 0; k < lim; ++k) {
-                float u = sh[k];
-                uint j = base + k;
-                better += (u > v) || (u == v && j < gid);
-            }
+        float rm = sh_rmax[0];
+        for (uint s = 1; s < 8; ++s) rm = max(rm, sh_rmax[s]);
+        for (uint j = ltid; j < num_tiles; j += 256) {
+            float gap = partial[r * num_tiles + j].peak - rm;
+            sh_v[j] = max(sh_v[j], gap);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    if (gid < num_tiles && better < top)
-        out[better] = int(gid);
+
+    if (use_ema) {
+        for (uint j = ltid; j < num_tiles; j += 256) {
+            float cur = sh_v[j];
+            float prev = reset_ema ? -1e9f : tile_ema[j];
+            float v = max(prev - 1.25f, cur);
+            tile_ema[j] = v;
+            sh_v[j] = v;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    for (uint gid = ltid; gid < num_tiles; gid += 256) {
+        float v = sh_v[gid];
+        uint better = 0;
+        for (uint j = 0; j < num_tiles; ++j) {
+            float u = sh_v[j];
+            better += (u > v) || (u == v && j < gid);
+        }
+        if (better < top) out[better] = int(gid);
+    }
 }
 
 kernel void sm_mtp_subset_q6k(device Tile *out, device const MtpQ6Block *weights, device const float *hidden,

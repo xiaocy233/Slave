@@ -128,6 +128,7 @@ foreach(name IN ITEMS ggml-metal-common.cpp ggml-metal-device.m ggml-metal-conte
         case SM_QSA_SPARSE_ATTN:  return i == 4;
         case SM_MOE_GU_PREFILL:   return i == 3;
         case SM_MOE_DN_PREFILL:   return i == 1;
+        case SM_SELECT_TILES:     return i == 1;
         default:              return false;
     }
 }
@@ -260,7 +261,7 @@ string(REGEX REPLACE "#(pragma once|include \"(common|dequantize)[.]h\")" "" mpp
 file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/qwenedge-metal-mpp-shader.h"
      CONTENT "static const char qwenedge_mpp_shader[] = R\"MSL(${mpp_shader})MSL\";" @ONLY)
 set_property(TARGET ggml-metal PROPERTY SOURCES "${metal_sources}")
-target_sources(ggml-metal PRIVATE "${metal_ext}/encode.mm" "${metal_ext}/replay.mm")
+target_sources(ggml-metal PRIVATE "${metal_ext}/encode.mm" "${metal_ext}/replay.mm" "${metal_ext}/psi_metal.mm")
 find_library(QWENEDGE_IOKIT_FRAMEWORK IOKit REQUIRED)
 target_link_libraries(ggml-metal PRIVATE "${QWENEDGE_IOKIT_FRAMEWORK}")
 target_include_directories(ggml-metal PRIVATE "${metal_dir}" "${metal_ext}" "${CMAKE_CURRENT_BINARY_DIR}")
@@ -276,6 +277,8 @@ target_sources(qwenedge_inference PRIVATE
     src/offload/metal/cache.cpp
     src/offload/metal/jobs.cpp
     src/offload/metal/bindings.cpp
+    src/offload/metal/psi_bridge.cpp
+    src/offload/metal/psi_edf.cpp
     src/offload/metal_kv_store.cpp
     src/offload/slot_recycler.cpp
     src/model/expert_planes.cpp
