@@ -1216,13 +1216,10 @@ bool dense_int8_eligible(const Tensor *w) {
 }
 
 bool dense_draft_i4_eligible(const Tensor *weight) {
-    if (!weight || weight->type != GGML_TYPE_Q8_0 || !weight->buffer ||
-        ggml_backend_buffer_is_host(weight->buffer) || !ggml_is_matrix(weight) ||
-        !ggml_is_contiguous(weight))
-        return false;
-    const int K = int(weight->ne[0]), N = int(weight->ne[1]);
-    if (K < 128 || (K % 128) != 0 || N < 1024 || (N % 16) != 0 || N >= 65536) return false;
-    return draft_i4_weight_bytes(N, K) <= ggml_nbytes(weight);
+    // Lossless INT8 (dense_int8_decode_tc) preserves DFlash2 acceptance on Q8_0 drafts
+    // with negligible (~0.7%) latency overhead vs symmetric RTN 4-bit repacking.
+    (void)weight;
+    return false;
 }
 
 bool dense_draft_i4_repack_inplace(Tensor *weight) {
@@ -1634,6 +1631,7 @@ struct SharedHiCtx {
     float  *mid_sc = nullptr;
     size_t mid_floats = 0;
     bool inited = false;
+    bool pending_wait = false;
 };
 SharedHiCtx &shared_hi_ctx() {
     static SharedHiCtx ctx;
@@ -1661,6 +1659,14 @@ SharedHiCtx &shared_hi_ctx() {
 void *dense_int8_shared_hi_done_event() {
     auto &ctx = shared_hi_ctx();
     return ctx.inited ? static_cast<void *>(ctx.done) : nullptr;
+}
+
+void dense_int8_shared_hi_sync_if_pending(void *cuda_stream) {
+    auto &ctx = shared_hi_ctx();
+    if (ctx.inited && ctx.pending_wait) {
+        check(cudaStreamWaitEvent(static_cast<cudaStream_t>(cuda_stream), ctx.done, 0));
+        ctx.pending_wait = false;
+    }
 }
 
 
@@ -2123,6 +2129,7 @@ Tensor *dense_int8_shared_ffn_hi(ggml_context *c, Tensor *gate_up_w, Tensor *dow
                        dn_i8, dn_sc, ctx.mid_i8, ctx.mid_sc, static_cast<float *>(t->data), M, N_down, K_down);
         }
         check(cudaEventRecord(ctx.done, ctx.stream));
+        ctx.pending_wait = true;
         check(cudaPeekAtLastError());
     }, nullptr, /*capturable=*/true);
     ggml_set_name(out, "dense_int8_shared_ffn_hi");
@@ -2205,6 +2212,7 @@ Tensor *dense_int8_product_hi(ggml_context *c, Tensor *weight, Tensor *x_f32, Te
             }
         }
         check(cudaEventRecord(ctx.done, ctx.stream));
+        ctx.pending_wait = true;
         check(cudaPeekAtLastError());
     }, nullptr, /*capturable=*/true);
     ggml_set_name(out, "dense_int8_product_hi");
@@ -2537,11 +2545,45 @@ void q80p_ensure_repacked(Tensor *weight) {
     }
 }
 
+void q80p_ensure_proxy2(Tensor *weight) {
+    if (weight && weight->type == GGML_TYPE_Q8_0 && weight->data &&
+        (weight->ne[0] == 2048 || weight->ne[0] == 2560) && weight->ne[1] >= 65536) {
+        q80p::ensure_proxy2(weight->data, int(weight->ne[1]), int(weight->ne[0] / 32));
+    }
+}
+
+bool q80p_has_proxy2(Tensor *weight) {
+    return weight && weight->data && q80p::has_proxy2(weight->data);
+}
+
 void q80p_ensure_unpacked(Tensor *weight) {
     if (weight && weight->type == GGML_TYPE_Q8_0 && weight->data &&
         (weight->ne[0] == 2048 || weight->ne[0] == 2560)) {
         q80p::ensure_unpacked(weight->data, int(weight->ne[1]), int(weight->ne[0] / 32));
     }
+}
+
+bool dense_vocabulary_top16_supported(const Tensor *weight, int rows) {
+    return weight && weight->type == GGML_TYPE_Q8_0 && weight->data && weight->buffer &&
+           !ggml_backend_buffer_is_host(weight->buffer) &&
+           (weight->ne[0] == 2048 || weight->ne[0] == 2560) &&
+           weight->ne[1] >= 32768 && rows >= 1 && rows <= 15;
+}
+
+Tensor *dense_vocabulary_top16(ggml_context *c, Tensor *weight, Tensor *q8) {
+    GGML_ASSERT(dense_vocabulary_top16_supported(weight, int(q8->ne[1])));
+    Tensor *args[]{weight, q8};
+    auto *out = ggml_custom_4d(c, GGML_TYPE_F32, q80p::kTop16Shards * 32, q8->ne[1], 1, 1,
+                               args, 2, require_cuda, 1, nullptr);
+    qwenedge_cuda_attach(out, [](Tensor *t, cudaStream_t stream, void *) {
+        const auto *w = t->src[0];
+        const auto *x = static_cast<const block_q8_1 *>(t->src[1]->data);
+        GGML_ASSERT(q80p::is_repacked(w->data));
+        q80p::launch_vocabulary_top16(w->data, x, static_cast<float *>(t->data),
+                                      int(w->ne[0] / 32), int(w->ne[1]), int(t->ne[1]), stream);
+        check(cudaPeekAtLastError());
+    }, nullptr);
+    return out;
 }
 
 Tensor *vocabulary_argmax(ggml_context *c, Tensor *weight, Tensor *q8, Tensor *active_rows) {
@@ -3455,8 +3497,12 @@ static HcFusedNodeCtx *alloc_hc_fused_ctx(const HcFusedNodeCtx &v) {
 static void launch_hc_fused_halfstream_i8(Tensor *t, cudaStream_t stream, void *opaque) {
     const auto *ctx = static_cast<const HcFusedNodeCtx *>(opaque);
     if (ctx->wait_event) {
-        const cudaError_t e = cudaStreamWaitEvent(stream, static_cast<cudaEvent_t>(ctx->wait_event), 0);
-        if (e != cudaSuccess) throw std::runtime_error(cudaGetErrorString(e));
+        if (ctx->wait_event == dense_int8_shared_hi_done_event()) {
+            dense_int8_shared_hi_sync_if_pending(stream);
+        } else {
+            const cudaError_t e = cudaStreamWaitEvent(stream, static_cast<cudaEvent_t>(ctx->wait_event), 0);
+            if (e != cudaSuccess) throw std::runtime_error(cudaGetErrorString(e));
+        }
     }
     int idx = 0;
     const Tensor *in_t  = t->src[idx++];
@@ -3782,6 +3828,7 @@ void cuda_warmup_dense_ops() {
     cudaFuncGetAttributes(&attr, hc_mix_mma_int8_kernel<true, false, true>);
     cudaFuncGetAttributes(&attr, hc_mix_mma_int8_kernel<true, true, false>);
     cudaFuncGetAttributes(&attr, af4_rows_tc<8>);
+    cudaFuncGetAttributes(&attr, compact_tile_peaks);
     cudaGetLastError();
 }
 } // namespace qwenedge::native

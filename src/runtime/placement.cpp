@@ -46,7 +46,14 @@ size_t estimate_metal_full_residency_bytes(const GenerationOptions &o, const nat
             const int ratio = s.qsa_ratio(i);
             state += qsa_kv_row_bytes(s.head_dim, s.kv_heads, ratio > 0 ? o.kv_format : QsaKvFormat::F16) * size_t(ctx);
             if (ratio > 0 && s.index_dim > 0) {
+#ifdef QWENEDGE_HAS_CUDA
+                const size_t idx_eb = (ratio == 4 && s.index_dim == 128 && s.index_heads == 4 && s.head_dim == 256 &&
+                                       o.dflash_strategy != DFlashStrategy::Tree && qsa_cuda_fp8_index_supported())
+                    ? sizeof(uint8_t) : sizeof(uint16_t);
+                state += size_t(ctx / ratio + 64) * size_t(s.index_dim) * idx_eb + 64 * size_t(s.index_dim) * sizeof(uint16_t);
+#else
                 state += (size_t(ctx / ratio + 64) + 64) * size_t(s.index_dim) * sizeof(uint16_t);
+#endif
             }
         }
     }

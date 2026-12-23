@@ -2,6 +2,8 @@
 #ifdef QWENEDGE_HAS_CUDA
 #include "backend/cuda/prefill_ops.hpp"
 #include "backend/cuda/linear/dense.hpp"
+#include "backend/cuda/gdn_conv.hpp"
+#include "backend/cuda/moe/router.hpp"
 #endif
 #include "placement.hpp"
 #include "ggml-cpu.h"
@@ -395,7 +397,13 @@ MetalAutoPlan Session::State::resolve_metal_auto_plan(const Weights *draft_weigh
                     const int ratio = s.qsa_ratio(i);
                     if (ratio > 0 && s.index_dim > 0) {
                         const uint64_t max_groups = (uint64_t(o.context) + uint64_t(ratio) - 1) / uint64_t(ratio);
+#ifdef QWENEDGE_HAS_CUDA
+                        const uint64_t idx_eb = (ratio == 4 && s.index_dim == 128 && s.index_heads == 4 && s.head_dim == 256 &&
+                                                 !tree_dflash && qsa_cuda_fp8_index_supported()) ? 1ull : 2ull;
+                        state_est += uint64_t(s.index_dim) * (max_groups * idx_eb + 4160ull * 2ull);
+#else
                         state_est += uint64_t(s.index_dim) * (max_groups + 4160ull) * 2ull;
+#endif
                     }
                 }
             }
@@ -571,6 +579,7 @@ KvBudget Session::State::plan_kv(const Weights *draft_weights) {
                 (target_shape.heads == 8 * target_shape.kv_heads || target_shape.heads == 12 * target_shape.kv_heads);
 
             const CudaKvExpertPlan kv_plan = solve_cuda_kv_expert_plan(plan_in);
+            cuda_moe_offload = (plan_in.experts_per_layer > 0 && kv_plan.estimated_gpu_experts < plan_in.experts_per_layer);
             o.kv_gpu_mb = kv_plan.resolved_kv_gpu_mb;
             if (o.kv_host_mb == QWENEDGE_KV_BUDGET_AUTO) {
                 int resolved_host = kv_plan.resolved_kv_host_mb;
@@ -705,10 +714,18 @@ void Session::State::configure_vocabulary(const Weights *draft_weights) {
             v->ne[1] % model.mtp_tile_width == 0 && head_gpu) {
 #ifdef QWENEDGE_HAS_METAL
             const int default_tiles = is_dflash2 ? 128 : 288;
-#else
-            constexpr int default_tiles = 256;
-#endif
             model.mtp_vocab_tiles = std::min<int>(default_tiles, int(v->ne[1] / model.mtp_tile_width));
+#else
+            // On CUDA greedy Q8_0 heads (K=2048/2560), DFlash2 uses the exact 2-pass Q80P full-vocab
+            // top-16 kernel directly, avoiding target tile screening and logit writeback.
+            const bool fused_q80p_dflash =
+                is_dflash2 && !mtp && !o.sampling.needs_logits() &&
+                v->type == GGML_TYPE_Q8_0 && (v->ne[0] == 2048 || v->ne[0] == 2560) && v->ne[1] >= 49152;
+            if (!fused_q80p_dflash) {
+                constexpr int default_tiles = 256;
+                model.mtp_vocab_tiles = std::min<int>(default_tiles, int(v->ne[1] / model.mtp_tile_width));
+            }
+#endif
         }
 #endif
     }
@@ -997,6 +1014,9 @@ Session::State::State(const GenerationOptions &options, const qwenedge_callbacks
         if (codebooks.device && !drafter->place_dflash_codebooks_on_device(devices))
             std::fputs("DFlash device allocation failed, using mapped codebooks.\n", stderr);
     }
+    if (devices.gpu && (!split || split->fully_resident()) && !o.sampling.needs_logits()) {
+        if (auto *head = model.output_weight()) native::q80p_ensure_proxy2(head);
+    }
     model.wait_host_ple();
 #endif
     if (o.debug) {
@@ -1020,8 +1040,10 @@ Session::State::State(const GenerationOptions &options, const qwenedge_callbacks
 #ifdef QWENEDGE_HAS_CUDA
     if (devices.gpu) {
         native::cuda_warmup_prefill_ops();
-        native::qsa_cuda_warmup_prefill();
+        native::qsa_cuda_warmup_prefill(o.prefill_rows > 0 ? o.prefill_rows : 4096);
         native::cuda_warmup_dense_ops();
+        native::cuda_warmup_gdn_ops();
+        native::cuda_warmup_router_ops();
     }
 #endif
     report_memory("ready");

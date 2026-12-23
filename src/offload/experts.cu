@@ -1473,12 +1473,10 @@ struct Split final : Experts {
             const unsigned long all_mask = detect_online_numa_mask();
             if (multi_socket && cap < total && all_mask && (all_mask & (all_mask - 1)) != 0) {
                 interleave_mask = all_mask;
-                unsigned long m_copy = all_mask;
-                // MPOL_INTERLEAVE (3): stripe host expert memory across all sockets for 2x DDR5 BW.
-                (void)syscall(__NR_set_mempolicy, 3, &m_copy, 64ul);
-            } else if (gpu_node >= 0 && gpu_node < 64) {
+            }
+            if (gpu_node >= 0 && gpu_node < 64) {
                 unsigned long nodemask = 1ul << gpu_node;
-                // MPOL_PREFERRED (1): prefer GPU-local NUMA node for pinned host allocations.
+                // Keep pinned GPU DMA/zero-copy control & staging buffers on the GPU local NUMA node.
                 (void)syscall(__NR_set_mempolicy, 1, &nodemask, 64ul);
             }
         }
@@ -3193,9 +3191,10 @@ struct Split final : Experts {
             std::atomic<int> gate_parts[2]{};
         };
         Counters group[64];
-        std::atomic<int> next_gate{0}, unfinished;
-        std::atomic<uint64_t> ready{0};
-        std::atomic<bool> failed{false};
+        alignas(64) std::atomic<int> next_gate{0};
+        alignas(64) std::atomic<int> unfinished;
+        alignas(64) std::atomic<uint64_t> ready{0};
+        alignas(64) std::atomic<bool> failed{false};
 
         CpuPipeline(Work source, int count, int gate_tiles, int down_tiles, bool block32 = false)
             : gate(source), down(source), groups(count),
@@ -3217,8 +3216,11 @@ struct Split final : Experts {
                 const auto mask = p.ready.load(std::memory_order_acquire);
                 if (mask) {
                     const int g = std::countr_zero(mask);
+                    if (p.group[g].next_down.load(std::memory_order_relaxed) >= p.down.tiles) {
+                        continue;
+                    }
                     const int tile = p.group[g].next_down.fetch_add(1, std::memory_order_relaxed);
-                    if (tile + 1 >= p.down.tiles)
+                    if (tile + 1 == p.down.tiles)
                         p.ready.fetch_and(~(uint64_t(1) << g), std::memory_order_acq_rel);
                     if (tile < p.down.tiles) one(&p.down, g * p.down.tiles + tile);
                     continue;
@@ -3405,9 +3407,7 @@ struct Split final : Experts {
         return false;
     }
     void *resident_done_event() const override {
-        return (nvfp4_model && resident >= total && resident_branch.stream && nvfp4_x_f32.ptr && nvfp4_raw_ids.ptr && resident_weights.ptr)
-                   ? static_cast<void *>(resident_branch.done)
-                   : nullptr;
+        return nullptr;
     }
     void publish(Work &w, const float *x, const int *routes, const float *gates, cudaStream_t stream,
                  const int *active_rows = nullptr) {
@@ -3866,8 +3866,7 @@ struct Split final : Experts {
                 require_cuda(cudaStreamWaitEvent(stream, s.resident_branch.done, 0));
             }
             if (t->src[1] && std::strcmp(t->src[1]->name, "dense_int8_shared_ffn_hi") == 0) {
-                if (void *ev = dense_int8_shared_hi_done_event())
-                    require_cuda(cudaStreamWaitEvent(stream, static_cast<cudaEvent_t>(ev), 0));
+                dense_int8_shared_hi_sync_if_pending(stream);
             }
             const bool r_bf16 = t->src[0]->type == GGML_TYPE_BF16;
             if (t->src[2]) {
@@ -4266,6 +4265,7 @@ struct Split final : Experts {
         return true;
     }
 
+    size_t prefill_graph_bytes() const override { return measured_prefill_bytes; }
     int resident_slots() const override {
         for (const auto &lp : layers) if (lp->dynamic()) return int(lp->contents.size());
         return resident;

@@ -9,6 +9,7 @@
 #endif
 #ifdef QWENEDGE_HAS_CUDA
 #include "backend/cuda/round.hpp"
+#include "offload/kv_ssd.hpp"
 #include "backend/cuda/tree.hpp"
 #include "ggml-cuda.h"
 #endif
@@ -60,6 +61,11 @@ void Plan::fill_round_control(int *dst, int pos, int back, std::span<const int> 
             const int bp = pos - 1 - j;
             dst[off + j] = (bp >= 0 && bp < int(mem.token_history.size())) ? mem.token_history[bp] : s.eos;
         }
+    }
+    if (live_rule_control) {
+        const int off = int(live_rule_control->view_offs / sizeof(int));
+        std::memcpy(dst + off + 0, &mem.live_slope_ratio, sizeof(float));
+        std::memcpy(dst + off + 1, &mem.live_acc_scale, sizeof(float));
     }
 #endif
 }
@@ -194,6 +200,19 @@ std::vector<int> Plan::run(int pos, int back, std::span<const int> tokens, std::
         ggml_backend_tensor_set(tree_commit_control, values.data(), 0, ggml_nbytes(tree_commit_control));
 #endif
     }
+#ifdef QWENEDGE_HAS_CUDA
+    const bool pre_upload_pos_ids = devices.gpu && pass == Pass::Prefill && !control && !transfer_buffer && !tree_verification;
+    if (pre_upload_pos_ids) {
+        if (positions->buffer && (!tree_commit_control || positions->view_src != tree_commit_control)) {
+            for (int j = 0; j < n; ++j) position_values[j] = pos + j;
+            ggml_backend_tensor_set(positions, position_values.data(), 0, n * sizeof(int));
+        }
+        if (ids && ids->buffer)
+            ggml_backend_tensor_set(ids, tokens.data(), 0, n * sizeof(int));
+    }
+#else
+    constexpr bool pre_upload_pos_ids = false;
+#endif
     if (hash_rows || ple_input || (tree_verification && ple_graph_lookup)) hash(pos, tokens, after_hash);
     else if (after_hash) after_hash();
     if (transfer_buffer) {
@@ -243,11 +262,11 @@ std::vector<int> Plan::run(int pos, int back, std::span<const int> tokens, std::
         if (tree_verification)
             for (int j = 0; j < n; ++j) position_values[j] = pos + mem.tree_result.rows[j].depth;
         ggml_backend_tensor_set(control, position_values.data(), 0, position_values.size() * sizeof(int));
-    } else if (positions->buffer && (!tree_commit_control || positions->view_src != tree_commit_control)) {
+    } else if (!pre_upload_pos_ids && positions->buffer && (!tree_commit_control || positions->view_src != tree_commit_control)) {
         for (int j = 0; j < n; ++j) position_values[j] = pos + j;
         ggml_backend_tensor_set(positions, position_values.data(), 0, n * sizeof(int));
     }
-    if (ids && ids->buffer && !control)
+    if (!pre_upload_pos_ids && ids && ids->buffer && !control)
         ggml_backend_tensor_set(ids, tokens.data(), 0, n * sizeof(int));
     if (seed_rows && seed_rows->buffer) {
         for (int j = 0; j < n; ++j) position_values[j] = seed_offset + j;
@@ -288,6 +307,7 @@ std::vector<int> Plan::run(int pos, int back, std::span<const int> tokens, std::
     } unbind;
 #endif
 #ifdef QWENEDGE_HAS_CUDA
+    qsa_cuda_set_prefill_max_pos(pass == Pass::Prefill ? (pos + n - 1) : 0);
     if (continuation) {
         const int zero[3]{};
         ggml_backend_tensor_set(continuation, zero, 0, sizeof(zero));

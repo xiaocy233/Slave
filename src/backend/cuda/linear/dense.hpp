@@ -50,6 +50,7 @@ Tensor *cuda_dflash_inject_join(ggml_context *c, Tensor *dep_picks, Tensor *inje
 Tensor *dense_int8_shared_ffn_hi(ggml_context *c, Tensor *gate_up_w, Tensor *down_w, Tensor *x_f32, Tensor *active_rows = nullptr, Tensor *qx_blk32 = nullptr);
 Tensor *dense_int8_product_hi(ggml_context *c, Tensor *weight, Tensor *x_f32, Tensor *active_rows = nullptr);
 void *dense_int8_shared_hi_done_event();
+void dense_int8_shared_hi_sync_if_pending(void *cuda_stream);
 
 Tensor *dense_int8_hc_down_activate(ggml_context *, Tensor *merged_weight, Tensor *qx, int branches,
                                     Tensor *&lo_out, Tensor *&inj_out);
@@ -78,7 +79,8 @@ inline bool hc_decode_fused_supported(int hidden, const Tensor *up_weight) {
 }
 // Router fusion into hc_fused is profitable when down+up+router CTAs fit in a single wave (~170 SMs).
 inline bool hc_decode_fused_router_supported(int hidden, int experts, int top_k) {
-    return hidden == 2048 && experts == 256 && top_k == 8;
+    return (hidden == 2048 && experts == 256 && top_k == 8) ||
+           (hidden == 2560 && experts == 512 && top_k == 10);
 }
 Tensor *hc_decode_fused_halfstream_i8(
     ggml_context *, Tensor *input, Tensor *gamma, Tensor *merged_down, Tensor *up_weight,
@@ -100,7 +102,11 @@ Tensor *vocabulary_tile_ids(ggml_context *, Tensor *tiles, int width);
 Tensor *vocabulary_subset(ggml_context *, Tensor *weight, Tensor *q8, Tensor *tiles, int width);
 Tensor *vocabulary_token(ggml_context *, Tensor *local, Tensor *tiles, int width);
 void q80p_ensure_repacked(Tensor *weight);
+void q80p_ensure_proxy2(Tensor *weight);
+bool q80p_has_proxy2(Tensor *weight);
 void q80p_ensure_unpacked(Tensor *weight);
+bool dense_vocabulary_top16_supported(const Tensor *weight, int rows);
+Tensor *dense_vocabulary_top16(ggml_context *, Tensor *weight, Tensor *q8);
 #endif
 void cuda_warmup_dense_ops();
 } // namespace qwenedge::native

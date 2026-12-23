@@ -174,6 +174,7 @@ struct QsaCudaAssembleArgs {
     int         query_rows = 0;
 };
 
+bool qsa_cuda_fp8_index_supported();
 void qsa_cuda_alloc_device(void **ptr, size_t bytes);
 void qsa_cuda_free_device(void *ptr);
 void qsa_cuda_memset_device(void *ptr, int value, size_t bytes);
@@ -219,11 +220,14 @@ Tensor *qsa_cuda_index_select_hi(ggml_context *c, ggml_backend_t backend,
                                  Tensor *raw_ring, Tensor *pooled_f16, Tensor *positions,
                                  int groups, int heads, int pool, int top,
                                  int rot_dims, float eps, float base,
-                                 Tensor *active_rows = nullptr);
-bool qsa_cuda_reserve_prefill_layer_stage(size_t k_bytes, size_t v_bytes);
+                                 Tensor *active_rows = nullptr,
+                                 Tensor *tree_rows = nullptr,
+                                 Tensor *tree_k_dst = nullptr);
+bool qsa_cuda_reserve_prefill_layer_stage(size_t k_bytes, size_t v_bytes, size_t min_free_bytes = (1850ull << 20));
 void qsa_cuda_release_prefill_layer_stage();
 void qsa_cuda_set_prefill_group_pos(int group_pos);
-void qsa_cuda_warmup_prefill();
+void qsa_cuda_set_prefill_max_pos(int max_pos);
+void qsa_cuda_warmup_prefill(int prefill_rows = 4096);
 void qsa_cuda_free_lru_for_hot(const void *k_hot_ptr);
 
 Tensor *qsa_cuda_sparse_attn(ggml_context *c, Tensor *q, Tensor *k_src_or_dep, Tensor *v_src_or_null,

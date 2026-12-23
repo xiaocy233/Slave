@@ -1,4 +1,7 @@
 #include "offload/autotune.hpp"
+#ifdef QWENEDGE_HAS_CUDA
+#include "offload/kv_ssd.hpp"
+#endif
 #include "graph/execution_limits.hpp"
 #include "ggml.h"
 #ifdef QWENEDGE_HAS_CUDA
@@ -150,13 +153,23 @@ uint64_t estimate_single_memory_vram(const Weights &w, const Shape &s, int cap, 
                                          ? ((std::max(prefill_rows, std::max(slots, 16)) + 32 + 63) / 64) * 64
                                          : std::max(2112, ((std::max(prefill_rows, std::max(slots, 16)) + 32 + 63) / 64) * 64);
                 const uint64_t max_groups = (uint64_t(cap) + uint64_t(ratio) - 1) / uint64_t(ratio);
+#ifdef QWENEDGE_HAS_CUDA
+                const uint64_t idx_eb = (ratio == 4 && s.index_dim == 128 && s.index_heads == 4 && s.head_dim == 256 && qsa_cuda_fp8_index_supported()) ? 1ull : 2ull;
+                bytes += uint64_t(s.index_dim) * (uint64_t(ring_cap) * 2ull + max_groups * idx_eb);
+#else
                 bytes += uint64_t(s.index_dim) * (uint64_t(ring_cap) + max_groups) * 2ull;
+#endif
             } else {
                 bytes += 2ull * uint64_t(s.kv_heads * s.head_dim) * uint64_t(cap) * 2ull;
                 if (ratio > 0) {
                     const int ring_cap = std::max(2112, ((std::max(prefill_rows, std::max(slots, 16)) + 32 + 63) / 64) * 64);
                     const uint64_t max_groups = (uint64_t(cap) + uint64_t(ratio) - 1) / uint64_t(ratio);
+#ifdef QWENEDGE_HAS_CUDA
+                    const uint64_t idx_eb = (ratio == 4 && s.index_dim == 128 && s.index_heads == 4 && s.head_dim == 256 && qsa_cuda_fp8_index_supported()) ? 1ull : 2ull;
+                    bytes += uint64_t(s.index_dim) * (uint64_t(ring_cap) * 2ull + max_groups * idx_eb);
+#else
                     bytes += uint64_t(s.index_dim) * (uint64_t(ring_cap) + max_groups) * 2ull;
+#endif
                 }
             }
         }

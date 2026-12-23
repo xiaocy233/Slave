@@ -2,6 +2,7 @@
 #include "dispatch.hpp"
 #include "gdn_conv.hpp"
 #include "linear/dense.hpp"
+#include "gdn_mid_chain.cuh"
 #include <cstring>
 #include <deque>
 #include <mutex>
@@ -773,4 +774,200 @@ ggml_tensor *gdn_gate_norm_i8(ggml_context *ctx, ggml_tensor *attn, ggml_tensor 
     return out;
 }
 
+
+namespace {
+struct GdnMidNodeCtx {
+    int layer_idx;
+    const void *w_qkv_data;
+    const void *w_z_data;
+    const void *w_beta_data;
+    const void *w_alpha_data;
+    const void *w_out_data;
+    const float *conv_w;
+    const float *bias;
+    const float *decay;
+    const float *norm_w;
+    int K;
+    int hk;
+    int hv;
+    int record_slots;
+    float eps;
+    bool ba_f32;
+    bool sigmoid_gate;
+    bool has_active;
+    bool has_tree;
+};
+
+static GdnMidNodeCtx *alloc_gdn_mid_ctx(const GdnMidNodeCtx &v) {
+    static std::mutex mu;
+    static std::deque<GdnMidNodeCtx> pool;
+    std::lock_guard<std::mutex> lock(mu);
+    for (auto &e : pool) {
+        if (e.layer_idx == v.layer_idx && e.w_qkv_data == v.w_qkv_data &&
+            e.w_z_data == v.w_z_data && e.w_beta_data == v.w_beta_data &&
+            e.w_alpha_data == v.w_alpha_data && e.w_out_data == v.w_out_data &&
+            e.conv_w == v.conv_w && e.bias == v.bias && e.decay == v.decay &&
+            e.norm_w == v.norm_w && e.K == v.K && e.hk == v.hk && e.hv == v.hv &&
+            e.record_slots == v.record_slots && e.eps == v.eps &&
+            e.ba_f32 == v.ba_f32 && e.sigmoid_gate == v.sigmoid_gate &&
+            e.has_active == v.has_active && e.has_tree == v.has_tree)
+            return &e;
+    }
+    pool.push_back(v);
+    return &pool.back();
+}
+
+void launch_gdn_mid_chain(ggml_tensor *out, cudaStream_t stream, void *opaque) {
+    const auto *ctx = static_cast<const GdnMidNodeCtx *>(opaque);
+    const auto *x_f32      = out->src[0];
+    const auto *qx_blk64   = out->src[1];
+    const auto *conv_bank  = out->src[2];
+    const auto *conv_back  = out->src[3];
+    const auto *state_bank = out->src[4];
+    const auto *state_back = out->src[5];
+    const auto *active     = ctx->has_active ? out->src[6] : nullptr;
+    const auto *tree_t     = ctx->has_tree ? out->src[ctx->has_active ? 7 : 6] : nullptr;
+
+    const int K = ctx->K;
+    const int hk = ctx->hk;
+    const int hv = ctx->hv;
+    const int rows = int(x_f32->ne[1]);
+    const int N_qkv = (2 * hk + hv) * 128;
+    const int N_z   = hv * 128;
+    const int N_qkvz = N_qkv + N_z;
+
+    auto &ws = gdn_mid::get_workspace(N_qkvz, N_z);
+    const int buf_idx = ctx->layer_idx & 1;
+
+    const int8_t *w_qkv_i8 = nullptr; const float *w_qkv_sc = nullptr;
+    const int8_t *w_z_i8   = nullptr; const float *w_z_sc   = nullptr;
+    if (ctx->w_z_data == nullptr) {
+        gdn_mid::gdn_i8_weight_ptrs(ctx->w_qkv_data, N_qkvz, K, w_qkv_i8, w_qkv_sc);
+        w_z_i8 = w_qkv_i8 + size_t(N_qkv) * K;
+        w_z_sc = w_qkv_sc + N_qkv;
+    } else {
+        gdn_mid::gdn_i8_weight_ptrs(ctx->w_qkv_data, N_qkv, K, w_qkv_i8, w_qkv_sc);
+        gdn_mid::gdn_i8_weight_ptrs(ctx->w_z_data, N_z, K, w_z_i8, w_z_sc);
+    }
+
+    const void *w_beta_ptr = ctx->w_beta_data;
+    const void *w_alpha_ptr = ctx->w_alpha_data;
+    const float *w_beta_sc = nullptr, *w_alpha_sc = nullptr;
+    if (ctx->ba_f32) {
+        if (w_alpha_ptr == nullptr) w_alpha_ptr = static_cast<const float *>(w_beta_ptr) + size_t(hv) * K;
+    } else if (w_alpha_ptr == nullptr) {
+        const int8_t *ba_i8 = nullptr;
+        gdn_mid::gdn_i8_weight_ptrs(ctx->w_beta_data, 2 * hv, K, ba_i8, w_beta_sc);
+        w_beta_ptr  = ba_i8;
+        w_alpha_ptr = ba_i8 + size_t(hv) * K;
+        w_alpha_sc  = w_beta_sc + hv;
+    } else {
+        const int8_t *b_i8 = nullptr, *a_i8 = nullptr;
+        gdn_mid::gdn_i8_weight_ptrs(ctx->w_beta_data, hv, K, b_i8, w_beta_sc);
+        gdn_mid::gdn_i8_weight_ptrs(ctx->w_alpha_data, hv, K, a_i8, w_alpha_sc);
+        w_beta_ptr  = b_i8;
+        w_alpha_ptr = a_i8;
+    }
+
+    const int8_t *w_out_i8 = nullptr; const float *w_out_sc = nullptr;
+    gdn_mid::gdn_i8_weight_ptrs(ctx->w_out_data, K, N_z, w_out_i8, w_out_sc);
+
+    int8_t *x_i8 = nullptr; __half *x_blk_sc = nullptr;
+    gdn_mid::gdn_i8_blk64_act_ptrs(qx_blk64->data, rows, K, x_i8, x_blk_sc);
+
+    gdn_mid::GdnMidArgs args{};
+    args.w_qkv_i8          = w_qkv_i8;
+    args.w_qkv_sc          = w_qkv_sc;
+    args.w_z_i8            = w_z_i8;
+    args.w_z_sc            = w_z_sc;
+    args.w_beta            = w_beta_ptr;
+    args.w_beta_sc         = w_beta_sc;
+    args.w_alpha           = w_alpha_ptr;
+    args.w_alpha_sc        = w_alpha_sc;
+    args.w_out_i8          = w_out_i8;
+    args.w_out_sc          = w_out_sc;
+    args.x_f32             = static_cast<const float *>(x_f32->data);
+    args.x_i8              = x_i8;
+    args.x_blk_sc          = x_blk_sc;
+    args.conv_w            = ctx->conv_w;
+    args.conv_bank         = static_cast<float *>(conv_bank->data);
+    args.conv_back         = static_cast<const int32_t *>(conv_back->data);
+    args.bias              = ctx->bias;
+    args.decay             = ctx->decay;
+    args.norm_w            = ctx->norm_w;
+    args.state_bank        = static_cast<float *>(state_bank->data);
+    args.state_back        = static_cast<const int *>(state_back->data);
+    args.active_rows       = active ? static_cast<const int *>(active->data) : nullptr;
+    args.tree_rows         = tree_t ? static_cast<const DFlashTreeRow *>(tree_t->data) : nullptr;
+    args.tree_state_buf    = tree_t ? ws.tree_state_buf : nullptr;
+    args.qkvz_buf          = ws.qkvz_buf[buf_idx];
+    args.y_i8_buf          = ws.y_i8_buf[buf_idx];
+    args.y_sc_buf          = ws.y_sc_buf[buf_idx];
+    args.out               = static_cast<float *>(out->data);
+    args.sync              = &ws.sync[ctx->layer_idx & (gdn_mid::kMaxSyncLayers - 1)];
+    args.K                 = K;
+    args.hk                = hk;
+    args.hv                = hv;
+    args.rows              = rows;
+    args.conv_slot_stride  = int(conv_bank->nb[1] / sizeof(float));
+    args.state_slot_stride = int(state_bank->nb[1] / sizeof(float));
+    args.record_slots      = ctx->record_slots;
+    args.eps               = ctx->eps;
+    args.ba_f32            = ctx->ba_f32;
+    args.sigmoid_gate      = ctx->sigmoid_gate;
+
+    const int grid = ws.sm_count;
+    if (tree_t) {
+        if (ctx->record_slots > 0) {
+            launch_pdl(gdn_mid::gdn_mid_chain_kernel<true, true>, dim3(grid), dim3(512), gdn_mid::kDynSmemBytes, stream, args);
+        } else {
+            launch_pdl(gdn_mid::gdn_mid_chain_kernel<false, true>, dim3(grid), dim3(512), gdn_mid::kDynSmemBytes, stream, args);
+        }
+    } else if (ctx->record_slots > 0) {
+        launch_pdl(gdn_mid::gdn_mid_chain_kernel<true, false>, dim3(grid), dim3(512), gdn_mid::kDynSmemBytes, stream, args);
+    } else {
+        launch_pdl(gdn_mid::gdn_mid_chain_kernel<false, false>, dim3(grid), dim3(512), gdn_mid::kDynSmemBytes, stream, args);
+    }
+}
+} // anonymous namespace
+
+ggml_tensor *gdn_mid_chain(ggml_context *ctx, int layer_idx,
+                           ggml_tensor *w_qkv, ggml_tensor *w_z,
+                           ggml_tensor *w_beta, ggml_tensor *w_alpha, bool ba_f32, ggml_tensor *w_out,
+                           ggml_tensor *x_f32, ggml_tensor *qx_blk64,
+                           ggml_tensor *conv_w, ggml_tensor *conv_bank, ggml_tensor *conv_back,
+                           ggml_tensor *bias, ggml_tensor *decay, ggml_tensor *norm_w,
+                           ggml_tensor *state_bank, ggml_tensor *state_back,
+                           ggml_tensor *active_rows, int hk, int hv,
+                           float epsilon, bool sigmoid_gate, int record_slots,
+                           ggml_tensor *tree_rows) {
+    GGML_ASSERT(w_qkv && w_beta && w_out && x_f32 && qx_blk64);
+    if (tree_rows) gdn_mid::ensure_tree_state(hv);
+    ggml_tensor *srcs[8]{x_f32, qx_blk64, conv_bank, conv_back, state_bank, state_back, nullptr, nullptr};
+    int n_srcs = 6;
+    if (active_rows) srcs[n_srcs++] = active_rows;
+    if (tree_rows)   srcs[n_srcs++] = tree_rows;
+    auto *out = ggml_custom_4d(ctx, GGML_TYPE_F32, x_f32->ne[0], x_f32->ne[1], 1, 1,
+                               srcs, n_srcs, invalid_backend, 1, nullptr);
+    GdnMidNodeCtx info{
+        layer_idx, w_qkv->data, w_z ? w_z->data : nullptr,
+        w_beta->data, w_alpha ? w_alpha->data : nullptr, w_out->data,
+        static_cast<const float *>(conv_w->data),
+        static_cast<const float *>(bias->data),
+        static_cast<const float *>(decay->data),
+        static_cast<const float *>(norm_w->data),
+        int(x_f32->ne[0]), hk, hv, record_slots, epsilon, ba_f32, sigmoid_gate,
+        active_rows != nullptr, tree_rows != nullptr
+    };
+    qwenedge_cuda_attach(out, launch_gdn_mid_chain, alloc_gdn_mid_ctx(info), /*capturable=*/true);
+    ggml_set_name(out, "gdn_mid_chain");
+    return out;
+}
+void cuda_warmup_gdn_ops() {
+    cudaFuncAttributes attr{};
+    cudaFuncGetAttributes(&attr, restore128);
+    cudaFuncGetAttributes(&attr, gate_norm128_i8_kernel<false>);
+    cudaFuncGetAttributes(&attr, gate_norm128_i8_kernel<true>);
+    cudaGetLastError();
+}
 } // namespace qwenedge::native

@@ -1,6 +1,8 @@
 #include "session_state.hpp"
 #ifdef QWENEDGE_HAS_CUDA
+#include "backend/cuda/linear/dense.hpp"
 #include "backend/cuda/moe/gpu_moe.hpp"
+#include <cuda_runtime.h>
 #endif
 #include "graph/execution_limits.hpp"
 #include <algorithm>
@@ -353,6 +355,15 @@ void Session::State::prepare_decode(int end, const RoundModes &modes, int resume
 #ifdef QWENEDGE_HAS_CUDA
     if (split && devices.gpu && !split->fully_resident()) {
         split->expand_for_decode();
+    }
+    if (devices.gpu && (!split || split->fully_resident()) && !o.sampling.needs_logits()) {
+        if (auto *head = model.output_weight(); head && !native::q80p_has_proxy2(head)) {
+            size_t free_b = 0, total_b = 0;
+            if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && free_b < (900ull << 20)) {
+                target->release_prefill_plans();
+            }
+            native::q80p_ensure_proxy2(head);
+        }
     }
 #endif
 #ifdef QWENEDGE_HAS_METAL

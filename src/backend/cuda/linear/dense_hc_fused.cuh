@@ -21,7 +21,6 @@ struct alignas(256) HcCtr {
 struct HcSync {
     HcCtr q;
     HcCtr down;
-    HcCtr up;
     HcCtr rt;
     HcCtr exit;
 };
@@ -248,10 +247,9 @@ __device__ __forceinline__ void cp16_cg(void *dst, const void *src) {
 // ============================================================================
 template <int Width, int Rank>
 struct FusedSmem {
-    static constexpr int kCnW          = Width / 2;
-    static constexpr int kCnWPad       = kCnW + 16;
-    static constexpr int kRankPad      = (Rank >= 320) ? Rank : (Rank + 16); // fits < 96 KB for 64ch/CTA!
-    static constexpr int kRtRowsPerCta = (Width == 2048) ? 4 : 11;
+    static constexpr int kCnW     = Width / 2;
+    static constexpr int kCnWPad  = kCnW + 16;
+    static constexpr int kRankPad = (Rank >= 320) ? Rank : (Rank + 16); // fits < 96 KB for 64ch/CTA!
     union {
         struct {
             alignas(16) int8_t  wdn[32][kCnWPad];
@@ -269,16 +267,11 @@ struct FusedSmem {
             float   irms[kMaxTokens][4];
             float   lo_sc[kMaxTokens];
         } up;
-        struct {
-            alignas(16) uint16_t w[kRtRowsPerCta][Width];
-            float warp_sums[kRtRowsPerCta][4][8];
-            int is_last;
-        } rt;
     };
     int s_item;
 };
 
-template <int Width, int Rank, bool Post, bool WriteComb, bool WithRouter = false>
+template <int Width, int Rank, bool Post, bool WriteComb>
 __global__ void __launch_bounds__(256, 1)
 hc_fused_halfstream_i8_kernel(
         const float  *__restrict__ input,
@@ -303,12 +296,7 @@ hc_fused_halfstream_i8_kernel(
         const int *__restrict__ active_rows,
         const float *__restrict__ w_inject_f32,
         int8_t *__restrict__ mixed_i8_out = nullptr,
-        __half *__restrict__ mixed_blk_sc_out = nullptr,
-        const uint16_t *__restrict__ rt_words = nullptr,
-        int rt_rows = 0, int rt_experts = 0, int rt_topk = 0,
-        float *__restrict__ rt_logits_out = nullptr,
-        int32_t *__restrict__ rt_ids_out = nullptr,
-        float *__restrict__ rt_weights_out = nullptr) {
+        __half *__restrict__ mixed_blk_sc_out = nullptr) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     using S = FusedSmem<Width, Rank>;
     constexpr int kCnW      = Width / 2;
@@ -319,9 +307,7 @@ hc_fused_halfstream_i8_kernel(
     constexpr int kNu       = Width / 64;
     const int rg_count      = (N_down + 31) >> 5;
     const int cn_nd         = 8 * rg_count;
-    (void)rt_experts;
-    const int n_rt          = WithRouter ? ((rt_rows + S::kRtRowsPerCta - 1) / S::kRtRowsPerCta) : 0;
-    const int total_items   = cn_nd + kNu + n_rt;
+    const int total_items   = cn_nd + kNu;
     const bool use_queue    = (int(gridDim.x) < total_items);
 
     extern __shared__ __align__(16) uint8_t smem_raw[];
@@ -388,33 +374,20 @@ hc_fused_halfstream_i8_kernel(
         }
     };
 
-    auto issue_rt_preload = [&](int it) {
-        if constexpr (WithRouter) {
-            const int rt_blk = it - (cn_nd + kNu);
-            const int r0 = rt_blk * S::kRtRowsPerCta;
-            const int nr = min(S::kRtRowsPerCta, rt_rows - r0);
-            constexpr int kW16 = Width / 8; // 16-byte chunks per BF16 row (256 for 2048, 320 for 2560)
-            const int total16 = nr * kW16;
-            for (int idx = tid; idx < total16; idx += 256) {
-                const int r = idx / kW16;
-                const int c16 = idx - r * kW16;
-                cp16_cg(&s.rt.w[r][c16 * 8], rt_words + size_t(r0 + r) * Width + c16 * 8);
-            }
-            asm volatile("cp.async.commit_group;\n" ::: "memory");
-        }
-    };
-
     bool staged = false;
     if (item < total_items) {
-        if (item < cn_nd)             issue_down_preload(item);
-        else if (item < cn_nd + kNu)  issue_up_preload(item);
-        else                          issue_rt_preload(item);
+        if (item < cn_nd) issue_down_preload(item);
+        else              issue_up_preload(item);
         staged = true;
+    }
+    bool pdl_triggered = false;
+    if (!use_queue) {
+        pdl_launch_dependents();
+        pdl_triggered = true;
     }
     pdl_wait();
     const int live = active_rows ? min(M, max(1, *active_rows)) : M;
     const bool has_inject = (inj_out != nullptr) && (N_down >= Rank + 4 || w_inject_f32 != nullptr);
-    bool pdl_triggered = false;
 
 
     while (item < total_items) {
@@ -560,7 +533,7 @@ hc_fused_halfstream_i8_kernel(
             }
             __syncthreads();
             if (tid == 0) atom_release_add_u32(&sy->down.v, 1u);
-            if (!use_queue) {
+            if (!use_queue && !pdl_triggered) {
                 pdl_launch_dependents();
                 pdl_triggered = true;
             }
@@ -569,52 +542,69 @@ hc_fused_halfstream_i8_kernel(
             const int slice = item - cn_nd;
             const int c0    = slice * 64;
 
-            const int total_r = live * 256;
-            for (int idx = tid; idx < total_r; idx += 256) {
-                const int t = idx >> 8;
-                const int rem = idx & 255;
-                const int b = rem >> 6;
-                const int d = rem & 63;
-                const size_t r_off = (size_t(t) * 4 + b) * Width + c0 + d;
-                float x = __ldg(input + r_off);
+            const int c0_4 = c0 >> 2;
+            if (warp < live) {
+                const int t = warp;
+                const float sh_g = (Post && shared && sh_gate)
+                    ? __frcp_rn(1.0f + __expf(-__ldg(sh_gate + size_t(t) * sh_gate_stride)))
+                    : ((Post && shared) ? 1.0f : 0.0f);
+                const size_t br_base4 = Post ? (size_t(t) * size_t(branch_stride >> 2) + c0_4) : 0;
+                const size_t sh_base4 = (Post && shared) ? (size_t(t) * size_t(sh_stride >> 2) + c0_4) : 0;
+                const int d4 = lane & 15;
+                float4 b4_c = make_float4(0.f, 0.f, 0.f, 0.f);
                 if constexpr (Post) {
-                    float bv = load_f1_opt16(branch, size_t(t) * branch_stride + c0 + d, br_f16);
+                    b4_c = load_f4_opt16(branch, br_base4 + d4, br_f16);
                     if (shared) {
-                        const float sv = load_f1_opt16(shared, size_t(t) * sh_stride + c0 + d, sh_f16);
-                        const float sh_g = sh_gate
-                            ? __frcp_rn(1.0f + __expf(-__ldg(sh_gate + size_t(t) * sh_gate_stride)))
-                            : 1.0f;
-                        bv = fmaf(sv, sh_g, bv);
+                        const float4 s4 = load_f4_opt16(shared, sh_base4 + d4, sh_f16);
+                        b4_c.x = fmaf(s4.x, sh_g, b4_c.x);
+                        b4_c.y = fmaf(s4.y, sh_g, b4_c.y);
+                        b4_c.z = fmaf(s4.z, sh_g, b4_c.z);
+                        b4_c.w = fmaf(s4.w, sh_g, b4_c.w);
                     }
-                    const float gain = __ldg(gate + size_t(t) * gate_stride + b);
-                    x = fmaf(bv, gain, x);
                 }
-                s.up.r_val[t][b][d] = x;
-                if constexpr (WriteComb) {
-                    combined_out[r_off] = x;
+                #pragma unroll
+                for (int pass = 0; pass < 2; ++pass) {
+                    const int b = pass * 2 + (lane >> 4);
+                    const size_t r_off4 = ((size_t(t) * 4 + b) * Width + c0) >> 2;
+                    float4 x4 = __ldg(reinterpret_cast<const float4 *>(input) + r_off4 + d4);
+                    if constexpr (Post) {
+                        const float gain = __ldg(gate + size_t(t) * gate_stride + b);
+                        x4.x = fmaf(b4_c.x, gain, x4.x);
+                        x4.y = fmaf(b4_c.y, gain, x4.y);
+                        x4.z = fmaf(b4_c.z, gain, x4.z);
+                        x4.w = fmaf(b4_c.w, gain, x4.w);
+                    }
+                    reinterpret_cast<float4 *>(s.up.r_val[t][b])[d4] = x4;
+                    if constexpr (WriteComb) {
+                        reinterpret_cast<float4 *>(combined_out)[r_off4 + d4] = x4;
+                    }
                 }
-            }
-            if constexpr (WriteComb) {
-                if (live < M) {
-                    const int tail_r = (M - live) * 256;
-                    for (int idx = tid; idx < tail_r; idx += 256) {
-                        const int t = live + (idx >> 8);
-                        const int rem = idx & 255;
-                        const int b = rem >> 6;
-                        const int d = rem & 63;
-                        combined_out[(size_t(t) * 4 + b) * Width + c0 + d] = 0.0f;
+            } else if constexpr (WriteComb) {
+                if (warp < M) {
+                    const int t = warp;
+                    const int d4 = lane & 15;
+                    const float4 z4 = make_float4(0.f, 0.f, 0.f, 0.f);
+                    #pragma unroll
+                    for (int pass = 0; pass < 2; ++pass) {
+                        const int b = pass * 2 + (lane >> 4);
+                        const size_t r_off4 = ((size_t(t) * 4 + b) * Width + c0) >> 2;
+                        reinterpret_cast<float4 *>(combined_out)[r_off4 + d4] = z4;
                     }
                 }
             }
 
             asm volatile("cp.async.wait_group 0;\n" ::: "memory");
             if (tid == 0) {
-                while (ld_acquire_u32(&sy->down.v) < unsigned(cn_nd)) {}
+                while (ld_acquire_u32(&sy->down.v) < unsigned(cn_nd)) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+                    __nanosleep(64);
+#endif
+                }
             }
             __syncthreads();
             // Early PDL trigger: downstream router/qkvz can preload constant weights on freed down SMs
             // while up CTAs run cn_lo + W_up MMA! (pdl_wait in downstream still waits for our full exit.)
-            if (!use_queue) {
+            if (!use_queue && !pdl_triggered) {
                 pdl_launch_dependents();
                 pdl_triggered = true;
             }
@@ -794,136 +784,6 @@ hc_fused_halfstream_i8_kernel(
                     if (d == 0) mixed_blk_sc_out[size_t(t) * (Width / 64) + slice] = __float2half(0.0f);
                 }
             }
-            if constexpr (WithRouter) {
-                __syncthreads();
-                if (tid == 0) atom_release_add_u32(&sy->up.v, 1u);
-            }
-        } else if constexpr (WithRouter) {
-            if (!staged) issue_rt_preload(item);
-            const int rt_blk = item - (cn_nd + kNu);
-            const int r0 = rt_blk * S::kRtRowsPerCta;
-            const int nr = min(S::kRtRowsPerCta, rt_rows - r0);
-            asm volatile("cp.async.wait_group 0;\n" ::: "memory");
-            if (tid == 0) {
-                while (ld_acquire_u32(&sy->up.v) < unsigned(kNu)) {}
-            }
-            __syncthreads();
-
-            constexpr int kPairs4 = Width >> 2; // 512 (Width=2048) or 640 (Width=2560)
-            const float4 *mix4 = reinterpret_cast<const float4 *>(mixed_out);
-            for (int t0 = 0; t0 < live; t0 += 4) {
-                const int nt = min(4, live - t0);
-                float4 x0[4], x1[4];
-                float4 x2[4];
-                #pragma unroll
-                for (int q = 0; q < 4; ++q) {
-                    if (q < nt) {
-                        const float4 *row_x4 = mix4 + size_t(t0 + q) * kPairs4;
-                        x0[q] = ldcg_f4(row_x4 + tid);
-                        x1[q] = ldcg_f4(row_x4 + tid + 256);
-                        if constexpr (Width == 2560) {
-                            x2[q] = (tid < 128) ? ldcg_f4(row_x4 + tid + 512) : make_float4(0.f, 0.f, 0.f, 0.f);
-                        }
-                    } else {
-                        x0[q] = make_float4(0.f, 0.f, 0.f, 0.f);
-                        x1[q] = make_float4(0.f, 0.f, 0.f, 0.f);
-                        x2[q] = make_float4(0.f, 0.f, 0.f, 0.f);
-                    }
-                }
-                #pragma unroll
-                for (int r = 0; r < S::kRtRowsPerCta; ++r) {
-                    if (r < nr) {
-                        const uint2 *wp = reinterpret_cast<const uint2 *>(&s.rt.w[r][0]);
-                        const uint2 w0 = wp[tid];
-                        const uint2 w1 = wp[tid + 256];
-                        const float a0 = __uint_as_float(w0.x << 16);
-                        const float a1 = __uint_as_float(w0.x & 0xffff0000u);
-                        const float a2 = __uint_as_float(w0.y << 16);
-                        const float a3 = __uint_as_float(w0.y & 0xffff0000u);
-                        const float b0 = __uint_as_float(w1.x << 16);
-                        const float b1 = __uint_as_float(w1.x & 0xffff0000u);
-                        const float b2 = __uint_as_float(w1.y << 16);
-                        const float b3 = __uint_as_float(w1.y & 0xffff0000u);
-                        float c0 = 0.f, c1 = 0.f, c2 = 0.f, c3 = 0.f;
-                        if constexpr (Width == 2560) {
-                            if (tid < 128) {
-                                const uint2 w2 = wp[tid + 512];
-                                c0 = __uint_as_float(w2.x << 16);
-                                c1 = __uint_as_float(w2.x & 0xffff0000u);
-                                c2 = __uint_as_float(w2.y << 16);
-                                c3 = __uint_as_float(w2.y & 0xffff0000u);
-                            }
-                        }
-                        float acc[4];
-                        #pragma unroll
-                        for (int q = 0; q < 4; ++q) {
-                            float v = fmaf(a0, x0[q].x, fmaf(a1, x0[q].y, fmaf(a2, x0[q].z, a3 * x0[q].w)));
-                            v = fmaf(b0, x1[q].x, fmaf(b1, x1[q].y, fmaf(b2, x1[q].z, fmaf(b3, x1[q].w, v))));
-                            if constexpr (Width == 2560) {
-                                if (tid < 128) {
-                                    v = fmaf(c0, x2[q].x, fmaf(c1, x2[q].y, fmaf(c2, x2[q].z, fmaf(c3, x2[q].w, v))));
-                                }
-                            }
-                            acc[q] = v;
-                        }
-                        // 4-way interleaved warp reduction (only 2 shuffles/elem instead of 5!)
-                        #pragma unroll
-                        for (int off = 16; off > 0; off >>= 1) {
-                            acc[0] += __shfl_xor_sync(0xffffffffu, acc[0], off);
-                            acc[1] += __shfl_xor_sync(0xffffffffu, acc[1], off);
-                            acc[2] += __shfl_xor_sync(0xffffffffu, acc[2], off);
-                            acc[3] += __shfl_xor_sync(0xffffffffu, acc[3], off);
-                        }
-                        if (lane == 0) {
-                            s.rt.warp_sums[r][0][warp] = acc[0];
-                            s.rt.warp_sums[r][1][warp] = acc[1];
-                            s.rt.warp_sums[r][2][warp] = acc[2];
-                            s.rt.warp_sums[r][3][warp] = acc[3];
-                        }
-                    }
-                }
-                __syncthreads();
-                const int n_out = nr * nt;
-                if (tid < n_out) {
-                    const int r = tid / nt;
-                    const int q = tid - r * nt;
-                    const float tot = (s.rt.warp_sums[r][q][0] + s.rt.warp_sums[r][q][1])
-                                    + (s.rt.warp_sums[r][q][2] + s.rt.warp_sums[r][q][3])
-                                    + (s.rt.warp_sums[r][q][4] + s.rt.warp_sums[r][q][5])
-                                    + (s.rt.warp_sums[r][q][6] + s.rt.warp_sums[r][q][7]);
-                    stcg_f1(rt_logits_out + size_t(t0 + q) * rt_rows + r0 + r, tot);
-                }
-                if (t0 + 4 < live) __syncthreads();
-            }
-            // Zero tail rows in [live, M) if any
-            for (int t = live; t < M; ++t) {
-                if (tid < nr) stcg_f1(rt_logits_out + size_t(t) * rt_rows + r0 + tid, 0.0f);
-            }
-            __syncthreads();
-            if (tid == 0) {
-                s.rt.is_last = (atom_acq_rel_add_u32(&sy->rt.v, 1u) == unsigned(n_rt - 1)) ? 1 : 0;
-            }
-            __syncthreads();
-            if (s.rt.is_last) {
-                if (warp < live) {
-                    if constexpr (Width == 2048) {
-                        hc_rt_warp_route_row<8, 8>(
-                            rt_logits_out + size_t(warp) * rt_rows,
-                            rt_ids_out + size_t(warp) * 8,
-                            rt_weights_out + size_t(warp) * 8, lane);
-                    } else {
-                        hc_rt_warp_route_row<16, 10>(
-                            rt_logits_out + size_t(warp) * rt_rows,
-                            rt_ids_out + size_t(warp) * 10,
-                            rt_weights_out + size_t(warp) * 10, lane);
-                    }
-                } else if (warp < M) {
-                    if (lane < rt_topk) {
-                        rt_ids_out[size_t(warp) * rt_topk + lane] = lane;
-                        rt_weights_out[size_t(warp) * rt_topk + lane] = 0.0f;
-                    }
-                }
-            }
         }
         staged = false;
         if (!use_queue) break;
@@ -940,11 +800,156 @@ hc_fused_halfstream_i8_kernel(
         if (atom_acq_rel_add_u32(&sy->exit.v, 1u) == unsigned(gridDim.x - 1)) {
             sy->q.v = 0u;
             sy->down.v = 0u;
-            sy->up.v = 0u;
             sy->rt.v = 0u;
             sy->exit.v = 0u;
         }
     }
+#endif
+}
+
+
+template <int Width, int RowsPerCta>
+__global__ void __launch_bounds__(256, 3)
+hc_router_bf16_fused_topk_kernel(
+        const float    *__restrict__ mixed_out,
+        const uint16_t *__restrict__ rt_words,
+        float          *__restrict__ rt_logits_out,
+        int32_t        *__restrict__ rt_ids_out,
+        float          *__restrict__ rt_weights_out,
+        HcSync         *__restrict__ sy,
+        int M, int rt_rows, int rt_topk, int n_rt,
+        const int      *__restrict__ active_rows) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    __shared__ alignas(16) uint16_t s_w[RowsPerCta][Width];
+    __shared__ float s_red[RowsPerCta][4][8];
+    __shared__ int s_is_last;
+
+    const int tid  = int(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int bid  = int(blockIdx.x);
+    const int r0   = bid * RowsPerCta;
+    const int nr   = min(RowsPerCta, rt_rows - r0);
+
+    // 1. Preload BF16 router weights BEFORE pdl_wait() (overlaps with hc_fused!)
+    constexpr int kW16 = Width / 8;
+    const int total16 = nr * kW16;
+    for (int idx = tid; idx < total16; idx += 256) {
+        const int r   = idx / kW16;
+        const int c16 = idx - r * kW16;
+        cp16_cg(&s_w[r][c16 * 8], rt_words + size_t(r0 + r) * Width + c16 * 8);
+    }
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
+
+    // 2. Wait for hc_fused to finish writing mixed_out
+    pdl_wait();
+    const int live = active_rows ? min(M, max(1, *active_rows)) : M;
+    asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+    __syncthreads();
+
+    // 3. L1-cached mixed_out dot BF16 weights -> stcg_f1 logits
+    constexpr int kPairs4 = Width >> 2;
+    const float4 *mix4 = reinterpret_cast<const float4 *>(mixed_out);
+    for (int t0 = 0; t0 < live; t0 += 4) {
+        const int nt = min(4, live - t0);
+        float4 x0[4], x1[4], x2[4];
+        #pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            if (q < nt) {
+                const float4 *rx = mix4 + size_t(t0 + q) * kPairs4;
+                x0[q] = rx[tid];
+                x1[q] = rx[tid + 256];
+                if constexpr (Width == 2560) {
+                    x2[q] = (tid < 128) ? rx[tid + 512] : make_float4(0.f, 0.f, 0.f, 0.f);
+                }
+            } else {
+                x0[q] = make_float4(0.f, 0.f, 0.f, 0.f);
+                x1[q] = make_float4(0.f, 0.f, 0.f, 0.f);
+                x2[q] = make_float4(0.f, 0.f, 0.f, 0.f);
+            }
+        }
+        #pragma unroll
+        for (int r = 0; r < RowsPerCta; ++r) {
+            if (r < nr) {
+                const uint2 *wp = reinterpret_cast<const uint2 *>(&s_w[r][0]);
+                const uint2 w0 = wp[tid];
+                const uint2 w1 = wp[tid + 256];
+                const float a0 = __uint_as_float(w0.x << 16);
+                const float a1 = __uint_as_float(w0.x & 0xffff0000u);
+                const float a2 = __uint_as_float(w0.y << 16);
+                const float a3 = __uint_as_float(w0.y & 0xffff0000u);
+                const float b0 = __uint_as_float(w1.x << 16);
+                const float b1 = __uint_as_float(w1.x & 0xffff0000u);
+                const float b2 = __uint_as_float(w1.y << 16);
+                const float b3 = __uint_as_float(w1.y & 0xffff0000u);
+                float c0_w = 0.f, c1_w = 0.f, c2_w = 0.f, c3_w = 0.f;
+                if constexpr (Width == 2560) {
+                    if (tid < 128) {
+                        const uint2 w2 = wp[tid + 512];
+                        c0_w = __uint_as_float(w2.x << 16);
+                        c1_w = __uint_as_float(w2.x & 0xffff0000u);
+                        c2_w = __uint_as_float(w2.y << 16);
+                        c3_w = __uint_as_float(w2.y & 0xffff0000u);
+                    }
+                }
+                #pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    float v = fmaf(a0, x0[q].x, fmaf(a1, x0[q].y, fmaf(a2, x0[q].z, a3 * x0[q].w)));
+                    v = fmaf(b0, x1[q].x, fmaf(b1, x1[q].y, fmaf(b2, x1[q].z, fmaf(b3, x1[q].w, v))));
+                    if constexpr (Width == 2560) {
+                        if (tid < 128) {
+                            v = fmaf(c0_w, x2[q].x, fmaf(c1_w, x2[q].y, fmaf(c2_w, x2[q].z, fmaf(c3_w, x2[q].w, v))));
+                        }
+                    }
+                    #pragma unroll
+                    for (int off = 16; off > 0; off >>= 1) v += __shfl_xor_sync(0xffffffffu, v, off);
+                    if (lane == 0) s_red[r][q][warp] = v;
+                }
+            }
+        }
+        __syncthreads();
+        if (tid < nr * 4) {
+            const int r = tid >> 2;
+            const int q = tid & 3;
+            if (q < nt) {
+                const float tot = s_red[r][q][0] + s_red[r][q][1] + s_red[r][q][2] + s_red[r][q][3]
+                                + s_red[r][q][4] + s_red[r][q][5] + s_red[r][q][6] + s_red[r][q][7];
+                stcg_f1(rt_logits_out + size_t(t0 + q) * rt_rows + r0 + r, tot);
+            }
+        }
+        __syncthreads();
+    }
+    for (int t = live; t < M; ++t) {
+        if (tid < nr) stcg_f1(rt_logits_out + size_t(t) * rt_rows + r0 + tid, 0.0f);
+    }
+    __syncthreads();
+    if (tid == 0) {
+        const unsigned prev = atom_acq_rel_add_u32(&sy->rt.v, 1u);
+        s_is_last = (prev == unsigned(n_rt - 1)) ? 1 : 0;
+        if (s_is_last) sy->rt.v = 0u;
+    }
+    __syncthreads();
+    if (s_is_last) {
+        if (warp < live) {
+            if constexpr (Width == 2048) {
+                hc_rt_warp_route_row<8, 8>(
+                    rt_logits_out + size_t(warp) * rt_rows,
+                    rt_ids_out + size_t(warp) * 8,
+                    rt_weights_out + size_t(warp) * 8, lane);
+            } else {
+                hc_rt_warp_route_row<16, 10>(
+                    rt_logits_out + size_t(warp) * rt_rows,
+                    rt_ids_out + size_t(warp) * 10,
+                    rt_weights_out + size_t(warp) * 10, lane);
+            }
+        } else if (warp < M) {
+            if (lane < rt_topk) {
+                rt_ids_out[size_t(warp) * rt_topk + lane] = lane;
+                rt_weights_out[size_t(warp) * rt_topk + lane] = 0.0f;
+            }
+        }
+    }
+    pdl_launch_dependents();
 #endif
 }
 
@@ -971,34 +976,38 @@ inline void launch_impl(const float *input, const float *gamma,
     cudaGetDevice(&dev);
     auto &pool = scratch_pool(dev);
     const int sms = device_sm_count(dev);
-    const int rg_count = (N_down + 31) >> 5;
-    constexpr int kRtRows = FusedSmem<Width, Rank>::kRtRowsPerCta;
-    const int n_rt = WithRouter ? ((rt_rows + kRtRows - 1) / kRtRows) : 0;
-    const int total_items = 8 * rg_count + (Width / 64) + n_rt;
-    const int grid = sms < total_items ? sms : total_items;
-
-    constexpr int smem_bytes = int(sizeof(FusedSmem<Width, Rank>));
-    if constexpr (smem_bytes > 49152) {
-        static std::atomic<bool> configured[16];
-        if (!configured[dev].load(std::memory_order_acquire)) {
-            cudaFuncSetAttribute(hc_fused_halfstream_i8_kernel<Width, Rank, Post, WriteComb, WithRouter>,
-                                 cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes);
-            configured[dev].store(true, std::memory_order_release);
-        }
-    }
+    (void)rt_experts;
     const int sidx = slot & (kSyncSlots - 1);
     HcSync *sy = pool.sync + sidx;
     float *cnp = pool.cnp + size_t(sidx) * kMaxTokens * 8 * kMaxDownStride;
     float *cns = pool.cns + size_t(sidx) * kMaxTokens * 8;
 
-    launch_pdl(hc_fused_halfstream_i8_kernel<Width, Rank, Post, WriteComb, WithRouter>,
+    const int total_items = 8 * ((N_down + 31) >> 5) + (Width / 64);
+    const int grid = sms < total_items ? sms : total_items;
+    constexpr int smem_bytes = int(sizeof(FusedSmem<Width, Rank>));
+    if constexpr (smem_bytes > 49152) {
+        static std::atomic<bool> configured[16];
+        if (!configured[dev].load(std::memory_order_acquire)) {
+            cudaFuncSetAttribute(hc_fused_halfstream_i8_kernel<Width, Rank, Post, WriteComb>,
+                                 cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes);
+            configured[dev].store(true, std::memory_order_release);
+        }
+    }
+    launch_pdl(hc_fused_halfstream_i8_kernel<Width, Rank, Post, WriteComb>,
                dim3(grid), dim3(256), smem_bytes, stream,
                input, gamma, w_down_i8, w_down_sc, w_up_i8, w_up_sc,
                branch, gate, branch_stride, gate_stride, br_f16,
                shared, sh_f16, sh_stride, sh_gate, sh_gate_stride,
                combined_out, mixed_out, inj_out,
-               sy, cnp, cns, M, N_down, eps, active_rows, w_inject_f32, mixed_i8_out, mixed_blk_sc_out,
-               rt_words, rt_rows, rt_experts, rt_topk, rt_logits_out, rt_ids_out, rt_weights_out);
+               sy, cnp, cns, M, N_down, eps, active_rows, w_inject_f32, mixed_i8_out, mixed_blk_sc_out);
+    if constexpr (WithRouter) {
+        constexpr int kSepRtRows = (Width == 2048) ? 2 : 4;
+        const int n_rt = (rt_rows + kSepRtRows - 1) / kSepRtRows;
+        launch_pdl(hc_router_bf16_fused_topk_kernel<Width, kSepRtRows>,
+                   dim3(n_rt), dim3(256), 0, stream,
+                   mixed_out, rt_words, rt_logits_out, rt_ids_out, rt_weights_out,
+                   sy, M, rt_rows, rt_topk, n_rt, active_rows);
+    }
 }
 
 } // namespace qwenedge::native::hc_fused

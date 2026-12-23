@@ -35,10 +35,10 @@ private:
     std::vector<std::thread> threads_;
     Task task_ = nullptr;
     void* context_ = nullptr;
+    std::size_t count_ = 0;
     alignas(64) std::atomic<std::size_t> next_{0};
     alignas(64) std::atomic<std::size_t> remaining_{0};
-    std::atomic<bool> done_sleeping_{false};
-    std::size_t count_ = 0;
+    alignas(64) std::atomic<bool> done_sleeping_{false};
     const int wait_spins_;
     std::vector<int> pin_cores_;
     std::atomic<bool> stopping_{false};

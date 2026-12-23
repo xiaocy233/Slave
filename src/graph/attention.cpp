@@ -63,7 +63,7 @@ Tensor *Plan::attention(int i, Tensor *x) {
 #ifdef QWENEDGE_HAS_CUDA
     const int qsa_ratio_hi = s.qsa_ratio(i);
     const bool cuda_quant_kv_hi = mem.layers[i].kv_format != QsaKvFormat::F16;
-    const bool cuda_sparse_ok_hi = devices.gpu && !tree_verification &&
+    const bool cuda_sparse_ok_hi = devices.gpu && (!tree_verification || (tree_rows && mem.layers[i].tree_index_keys)) &&
         (mem.layers[i].pooled_index_keys || cuda_quant_kv_hi) && qsa_ratio_hi > 0 &&
         s.head_dim == 256 && (s.heads == 8 * s.kv_heads || s.heads == 12 * s.kv_heads) &&
         !mem.layers[i].qsa_scales &&
@@ -73,7 +73,7 @@ Tensor *Plan::attention(int i, Tensor *x) {
         pass == Pass::Verify && n >= 1 && n <= 8 && window > s.index_budget &&
         mem.layers[i].index_keys && mem.layers[i].pooled_index_keys &&
         mem.layers[i].index_keys->type == GGML_TYPE_F16 &&
-        mem.layers[i].pooled_index_keys->type == GGML_TYPE_F16 &&
+        (mem.layers[i].pooled_index_keys->type == GGML_TYPE_F16 || mem.layers[i].pooled_index_keys->type == GGML_TYPE_I8) &&
         qsa_ratio_hi == 4 && s.index_dim == 128 && s.index_heads == 4 &&
         x->type == GGML_TYPE_F32 && ggml_is_contiguous(x) && (x->ne[0] & 7) == 0) {
         auto *w_ik = weight(i, "indexer.k_proj.weight");
@@ -91,7 +91,10 @@ Tensor *Plan::attention(int i, Tensor *x) {
                 c, devices.fast(), x, w_ik, w_ik_n, w_iq, w_iq_n,
                 mem.layers[i].index_keys, mem.layers[i].pooled_index_keys, positions,
                 groups, s.index_heads, qsa_ratio_hi, s.index_budget / qsa_ratio_hi,
-                s.rot, s.eps, s.base, pass == Pass::Verify ? active_rows : nullptr);
+                s.rot, s.eps, s.base,
+                (!tree_verification && pass == Pass::Verify) ? active_rows : nullptr,
+                tree_verification ? tree_rows : nullptr,
+                tree_verification ? mem.layers[i].tree_index_keys : nullptr);
             ggml_backend_sched_set_tensor_backend(sched, sel_ids_hi->view_src, devices.fast());
             ggml_backend_sched_set_tensor_backend(sched, sel_ids_hi, devices.fast());
             expand(sel_ids_hi);

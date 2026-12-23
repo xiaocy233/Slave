@@ -145,6 +145,16 @@ void CpuPool::run(std::size_t count, Task task, void* context) {
 }
 std::exception_ptr CpuPool::execute(Task task, void *context, std::size_t count, std::size_t first) {
     std::exception_ptr failure;
+    if (count <= threads_.size() + 1) {
+        if (first < count) {
+            try {
+                task(context, first);
+            } catch (...) {
+                failure = std::current_exception();
+            }
+        }
+        return failure;
+    }
     for (auto i = first; i < count; i = next_.fetch_add(1, std::memory_order_relaxed)) {
         try {
             task(context, i);

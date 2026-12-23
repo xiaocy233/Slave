@@ -123,6 +123,19 @@ struct Memory {
     Tensor *update_control = nullptr;
     int update_rows = 0, read_half = 0;
 #endif
+#ifdef QWENEDGE_HAS_CUDA
+    float live_slope_ratio = 0.050f;
+    float live_acc_scale = 1.0f;
+    Buffer ple_staging[2];
+    size_t ple_staging_bytes[2] = {0, 0};
+    int ple_staging_slot = 0;
+    struct CudaPrefetchedPle {
+        const Tensor *table = nullptr;
+        std::vector<int> rows;
+        int slot = 0;
+        size_t bytes = 0;
+    } cuda_prefetched_ple;
+#endif
     Memory(Devices &, const Weights &, const Shape &, const qwenedge_callbacks &, const RunnerConfig &);
     ~Memory();
     Memory(const Memory &) = delete;

@@ -25,6 +25,7 @@ class Experts {
   public:
     virtual ~Experts() = default;
     virtual int resident_slots() const = 0;
+    virtual size_t prefill_graph_bytes() const { return 0; }
     virtual int pinned_layers() const { return 0; }
     virtual Tensor *begin(ggml_context *, int layer, Tensor *x, Tensor *ids, Tensor *weights) = 0;
     virtual bool predicts(int) const { return false; }

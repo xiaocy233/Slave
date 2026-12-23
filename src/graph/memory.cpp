@@ -248,7 +248,15 @@ Memory::Memory(Devices &d, const Weights &w, const Shape &s, const qwenedge_call
                 const int64_t raw_groups = (int64_t(cap) + ratio - 1) / ratio;
                 const int64_t max_groups = (raw_groups + 63) & ~int64_t(63);
                 l.index_keys = ggml_new_tensor_2d(a, GGML_TYPE_F16, s.index_dim, ring_cap);
+#ifdef QWENEDGE_HAS_CUDA
+                const bool cuda_fp8_idx = d.gpu && !any_host && !on_cpu && !cfg.tree_verification &&
+                    ratio == 4 && s.index_dim == 128 && s.index_heads == 4 &&
+                    s.head_dim == 256 && (s.heads == 8 * s.kv_heads || s.heads == 12 * s.kv_heads) &&
+                    qsa_cuda_fp8_index_supported();
+                l.pooled_index_keys = ggml_new_tensor_2d(a, cuda_fp8_idx ? GGML_TYPE_I8 : GGML_TYPE_F16, s.index_dim, max_groups);
+#else
                 l.pooled_index_keys = ggml_new_tensor_2d(a, GGML_TYPE_F16, s.index_dim, max_groups);
+#endif
             } else {
                 const int rows = kv_capacity(w, s, cap, d.gpu && !on_cpu);
 #ifdef QWENEDGE_HAS_CUDA
@@ -313,7 +321,15 @@ Memory::Memory(Devices &d, const Weights &w, const Shape &s, const qwenedge_call
                         const int64_t raw_groups = (int64_t(cap) + ratio - 1) / ratio;
                         const int64_t max_groups = (raw_groups + 63) & ~int64_t(63);
                         l.index_keys = ggml_new_tensor_2d(a, GGML_TYPE_F16, s.index_dim, ring_cap);
+#ifdef QWENEDGE_HAS_CUDA
+                        const bool cuda_fp8_idx = !on_cpu && !cfg.tree_verification &&
+                            ratio == 4 && s.index_dim == 128 && s.index_heads == 4 &&
+                            s.head_dim == 256 && (s.heads == 8 * s.kv_heads || s.heads == 12 * s.kv_heads) &&
+                            qsa_cuda_fp8_index_supported();
+                        l.pooled_index_keys = ggml_new_tensor_2d(a, cuda_fp8_idx ? GGML_TYPE_I8 : GGML_TYPE_F16, s.index_dim, max_groups);
+#else
                         l.pooled_index_keys = ggml_new_tensor_2d(a, GGML_TYPE_F16, s.index_dim, max_groups);
+#endif
                     } else
 #endif
                     {

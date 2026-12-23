@@ -198,7 +198,19 @@ void Plan::dflash2() {
     Tensor *candidate_ids = nullptr;
     int candidate_count = model.dflash_vocab_size();
 #ifdef QWENEDGE_HAS_CUDA
-    if (auto *tiles = source ? source->proposal_tiles : nullptr) {
+    Tensor *partial = nullptr;
+    const bool use_fused_top16 =
+        devices.gpu && !(source && source->proposal_tiles) &&
+        !(source && source->sample_target) && !(mem.sampler && mem.sampler->rejection) &&
+        !dflash_subset && head->ne[1] == model.dflash_vocab_size() &&
+        dense_vocabulary_top16_supported(head, n - 1);
+    if (use_fused_top16) {
+        q80p_ensure_repacked(head);
+        Tensor *inp = round_quantize(c, x);
+        partial = dense_vocabulary_top16(c, head, inp);
+        ggml_backend_sched_set_tensor_backend(sched, inp, devices.fast());
+        ggml_backend_sched_set_tensor_backend(sched, partial, devices.fast());
+    } else if (auto *tiles = source ? source->proposal_tiles : nullptr) {
         // Use the target's latest MTP vocabulary tiles, refreshed after prefill
         // and verification. Expand on device on every replay, never on the host.
         candidate_ids = vocabulary_tile_ids(c, tiles, target.mtp_tile_width);
@@ -263,7 +275,11 @@ void Plan::dflash2() {
         return;
     }
 #endif
+#ifdef QWENEDGE_HAS_CUDA
+    if (!partial) partial = dflash_candidates(c, logits, candidate_count, 64, candidate_ids, candidate_ids ? false : dflash_subset);
+#else
     auto *partial = dflash_candidates(c, logits, candidate_count, 64, candidate_ids, candidate_ids ? false : dflash_subset);
+#endif
     auto *selected = dflash_select(c, partial, hidden, model.get("selector.predecessor"), model.get("selector.successor"),
         ids, model.dflash_vocab_size(), model.real(model.architecture.key("logit_softcap"), 0), picks, confidence,
         model.mapped_dflash_codebooks.get());

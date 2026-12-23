@@ -88,7 +88,11 @@ int Session::State::prefill(int prompt, int limit, const RoundModes &modes) {
                                    qsa_cuda_k_head_bytes(target->shape.head_dim, l.kv_format);
                 const size_t v_b = stage_cells * size_t(target->shape.kv_heads) *
                                    qsa_cuda_v_head_bytes(target->shape.head_dim, l.kv_format);
-                qsa_cuda_reserve_prefill_layer_stage(k_b, v_b);
+                const size_t pg = split->prefill_graph_bytes();
+                const size_t kv_b = k_b + v_b;
+                const size_t graph_only = pg > kv_b ? (pg - kv_b) : pg;
+                const size_t min_free = std::max<size_t>(1850ull << 20, graph_only + (256ull << 20));
+                qsa_cuda_reserve_prefill_layer_stage(k_b, v_b, min_free);
                 break;
             }
         }

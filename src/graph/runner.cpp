@@ -39,6 +39,9 @@ size_t Runner::measure_graph(Pass pass, int rows, Experts *ex, Runner *proposal)
 }
 void Runner::release_plans() {
     wait_ple_prefetch();
+#ifdef QWENEDGE_HAS_CUDA
+    memory.cuda_prefetched_ple.table = nullptr;
+#endif
 #ifdef QWENEDGE_HAS_METAL
     memory.prefetched_ple = {};
     memory.pending_embeddings = {};
@@ -72,6 +75,9 @@ void Runner::recycle_prefill_plans() {
 }
 void Runner::release_prefill_plans() {
     wait_ple_prefetch();
+#ifdef QWENEDGE_HAS_CUDA
+    memory.cuda_prefetched_ple.table = nullptr;
+#endif
 #ifdef QWENEDGE_HAS_METAL
     memory.prefetched_ple = {};
     memory.pending_embeddings = {};
@@ -92,6 +98,9 @@ void Runner::release_prefill_plans() {
 void Runner::reset() {
     decode_window_hint = 0;
     wait_ple_prefetch();
+#ifdef QWENEDGE_HAS_CUDA
+    memory.cuda_prefetched_ple.table = nullptr;
+#endif
     next_ple_tokens.clear();
     if (devices.gpu) ggml_backend_synchronize(devices.fast());
     release_prefill_plans();
@@ -121,13 +130,14 @@ int Runner::graph_window(Pass p, int pos, int rows) const {
     const int end = std::max({pos + rows, target.minimum_graph_window, hint,
                              decoding ? decode_window_hint : 0});
     int win = kv_window(memory.capacity, end);
+#ifdef QWENEDGE_HAS_CUDA
+    // DFlash2 uses a fixed-size sliding ring (shape.window), independent of prompt length.
+    // Keep its KV bucket constant so startup prewarm of Pass::Inject never rebuilds at seed_draft.
+    if (devices.gpu && model.architecture.dflash2())
+        win = kv_window(memory.capacity, std::min(memory.capacity, std::max(shape.window + 16, 2048)));
+#endif
 #ifdef QWENEDGE_HAS_METAL
     if (p == Pass::Prefill && memory.metal_batch.fp16_kernels)
-        win = kv_window(memory.capacity, pos + rows);
-#endif
-#ifdef QWENEDGE_HAS_CUDA
-    if (p == Pass::Prefill && devices.gpu && shape.index_budget > 0 &&
-        prefill_window_hint > 32768 && pos + rows > shape.index_budget)
         win = kv_window(memory.capacity, pos + rows);
 #endif
     // A tree's accepted-path commit/injection may have fewer rows than its
@@ -228,9 +238,13 @@ Plan &Runner::acquire_plan(Pass p, int pos, int rows, Runner *draft) {
         std::optional<DraftContext> ctx;
         if (draft) ctx.emplace(DraftContext{draft->model, draft->shape, draft->memory});
         Schedule reused;
-        if (p == Pass::Prefill && !ctx && recycled_prefill_sched &&
-            recycled_prefill_nodes >= Plan::graph_capacity(shape, nullptr, p, rows, memory, bool(devices.gpu))) {
-            reused = std::move(recycled_prefill_sched);
+        if (p == Pass::Prefill && !ctx && recycled_prefill_sched) {
+            if (recycled_prefill_nodes >= Plan::graph_capacity(shape, nullptr, p, rows, memory, bool(devices.gpu))) {
+                reused = std::move(recycled_prefill_sched);
+            } else {
+                if (devices.gpu) ggml_backend_synchronize(devices.fast());
+                recycled_prefill_sched.reset();
+            }
             recycled_prefill_nodes = 0;
         }
         ggml_backend_buffer_type_t share_buft = nullptr;

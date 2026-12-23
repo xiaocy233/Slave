@@ -327,7 +327,7 @@ Tensor *Plan::qsa_select(int i, Tensor *x, Tensor *index_dep) {
 
 #ifdef QWENEDGE_HAS_CUDA
     if (devices.gpu && !mem.host_buffer && !tree_verification && s.index_budget >= r &&
-        pooled->type == GGML_TYPE_F16 && q->type == GGML_TYPE_F32 &&
+        (pooled->type == GGML_TYPE_F16 || pooled->type == GGML_TYPE_I8) && q->type == GGML_TYPE_F32 &&
         d == 128 && heads == 4 && groups > 0) {
         auto *q2 = ggml_reshape_2d(c, q, d, heads * n);
         auto *sel = qsa_cuda_select_tiled(c, devices.fast(), pooled, q2, positions, index_dep, heads, r, top);

@@ -804,6 +804,45 @@ void launch_prefix(ggml_tensor *out, cudaStream_t stream, void *) {
     live_prefix<<<1, 1, 0, stream>>>(static_cast<const float *>(input->data), static_cast<int *>(out->data),
                                      int(ggml_nelements(input)), reinterpret_cast<const float *>(out->op_params)[6]);
 }
+__device__ __forceinline__ float dflash2_cal_acc(float p) {
+    return p < 0.30f ? 0.12f : p < 0.50f ? 0.32f : p < 0.70f ? 0.50f : p < 0.80f ? 0.64f
+         : p < 0.90f ? 0.75f : p < 0.95f ? 0.85f : p < 0.99f ? 0.93f : 0.99f;
+}
+__global__ void live_prefix_adaptive(const float *__restrict__ scores, const int *__restrict__ rule_bits,
+                                     int *__restrict__ out_pair, int proposals, int dflash2) {
+    const float slope_r = __int_as_float(rule_bits[0]);
+    const float acc_scale = __int_as_float(rule_bits[1]);
+    float c = 1.0f, e = 1.0f;
+    float bc = 1.0f, be = 0.0f;
+    float best_rate = 1.0f;
+    int best_t = 1;
+    float best_base_exp = 0.0f;
+    for (int i = 0; i < proposals; ++i) {
+        const float raw = scores[i];
+        const float base_p = dflash2 ? dflash2_cal_acc(raw) : raw;
+        const float step_p = fminf(0.99f, fmaxf(0.01f, base_p * acc_scale));
+        c *= step_p;
+        e += c;
+        bc *= base_p;
+        be += bc;
+        const int t = i + 2;
+        const float rate = e / (1.0f + slope_r * float(t - 1));
+        if (rate > best_rate) {
+            best_rate = rate;
+            best_t = t;
+            best_base_exp = be;
+        }
+    }
+    out_pair[0] = best_t;
+    out_pair[1] = __float_as_int(best_base_exp);
+}
+void launch_prefix_adaptive(ggml_tensor *out, cudaStream_t stream, void *) {
+    auto *scores = out->src[0];
+    auto *rule = out->src[1];
+    live_prefix_adaptive<<<1, 1, 0, stream>>>(
+        static_cast<const float *>(scores->data), static_cast<const int *>(rule->data),
+        static_cast<int *>(out->data), int(ggml_nelements(scores)), out->op_params[6]);
+}
 struct FeatureRows {
     const float *data[8];
     size_t stride[8];
@@ -1384,6 +1423,14 @@ ggml_tensor *round_live(ggml_context *c, ggml_tensor *confidence, float threshol
     std::memcpy(node->op_params + 6, &threshold, sizeof(threshold));
     qwenedge_cuda_attach(node, launch_prefix, nullptr);
     ggml_set_name(node, "draft_live_rows");
+    return node;
+}
+ggml_tensor *round_live_adaptive(ggml_context *c, ggml_tensor *confidence, ggml_tensor *rule_params, bool dflash2) {
+    ggml_tensor *inputs[]{confidence, rule_params};
+    auto *node = ggml_custom_4d(c, GGML_TYPE_I32, 2, 1, 1, 1, inputs, 2, require_cuda, 1, nullptr);
+    node->op_params[6] = dflash2 ? 1 : 0;
+    qwenedge_cuda_attach(node, launch_prefix_adaptive, nullptr);
+    ggml_set_name(node, "draft_live_rows_adaptive");
     return node;
 }
 int independent_query_group(int window, int dim, int heads, int kv_heads) {

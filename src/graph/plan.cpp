@@ -135,15 +135,31 @@ Plan::Plan(Devices &d, const Weights &m, const Weights &t, const Shape &shape, M
         const int base = 2 * n + 1 + (pack_records ? 3 : 0);
         const bool need_ple_prev = cuda_control && !tree_verification && pass == Pass::Verify &&
                                    shape.ple_layer >= 0 && shape.ngram >= 2 && shape.ngram <= 9;
-        const int extra = (cuda_control && tree_verification ? 3 * n : 0) + (need_ple_prev ? 8 : 0);
+#ifdef QWENEDGE_HAS_CUDA
+        const bool need_live_rule = devices.gpu && draft && p == Pass::Verify && !tree_verification &&
+                                    draft->model.architecture.dflash2();
+#else
+        constexpr bool need_live_rule = false;
+#endif
+        const int extra = (cuda_control && tree_verification ? 3 * n : 0) + (need_ple_prev ? 8 : 0) +
+                          (need_live_rule ? 2 : 0);
         control = input(GGML_TYPE_I32, base + extra);
+        int extra_off = base;
         if (cuda_control && tree_verification) {
-            tree_rows = ggml_view_1d(c, control, 2 * n, base * sizeof(int));
-            physical_positions = ggml_view_1d(c, control, n, (base + 2 * n) * sizeof(int));
+            tree_rows = ggml_view_1d(c, control, 2 * n, extra_off * sizeof(int));
+            physical_positions = ggml_view_1d(c, control, n, (extra_off + 2 * n) * sizeof(int));
+            extra_off += 3 * n;
         }
         if (need_ple_prev) {
-            ple_prev = ggml_view_1d(c, control, 8, base * sizeof(int));
+            ple_prev = ggml_view_1d(c, control, 8, extra_off * sizeof(int));
+            extra_off += 8;
         }
+#ifdef QWENEDGE_HAS_CUDA
+        if (need_live_rule) {
+            live_rule_control = ggml_view_1d(c, control, 2, extra_off * sizeof(int));
+            extra_off += 2;
+        }
+#endif
         ggml_backend_sched_set_tensor_backend(sched, control, devices.fast());
         positions = ggml_view_1d(c, control, n, 0);
         ids = ggml_view_1d(c, control, n, n * sizeof(int));
@@ -197,6 +213,15 @@ Plan::Plan(Devices &d, const Weights &m, const Weights &t, const Shape &shape, M
         Plan proposal(*this, *draft);
         proposal.pass = Pass::ProposeScored;
         proposal.build_model();
+#ifdef QWENEDGE_HAS_CUDA
+        if (proposal.confidence && live_rule_control && devices.gpu) {
+            active_rows_ext = round_live_adaptive(c, proposal.confidence, live_rule_control,
+                                                  draft->model.architecture.dflash2());
+            ggml_backend_sched_set_tensor_backend(sched, active_rows_ext, devices.fast());
+            active_rows = ggml_view_1d(c, active_rows_ext, 1, 0);
+            ggml_backend_sched_set_tensor_backend(sched, active_rows, devices.fast());
+        } else
+#endif
 #if defined(QWENEDGE_HAS_CUDA) || defined(QWENEDGE_HAS_METAL)
         if (proposal.confidence) {
             active_rows = round_live(c, proposal.confidence, draft->model.architecture.dflash2() ? 0.16f : 0.15f);
@@ -222,6 +247,10 @@ Plan::Plan(Devices &d, const Weights &m, const Weights &t, const Shape &shape, M
             injection.inject();
         }
         picks = ggml_concat(c, draft_ids, picks, 0);
+#ifdef QWENEDGE_HAS_CUDA
+        if (active_rows_ext) picks = ggml_concat(c, picks, active_rows_ext, 0);
+        else
+#endif
         if (active_rows) picks = ggml_concat(c, picks, active_rows, 0);
         ggml_set_output(picks);
         expand(picks);

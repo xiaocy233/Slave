@@ -77,14 +77,19 @@ static void read_ple_rows(Tensor *table, std::span<const int> rows, float *dst, 
     const size_t stride = table->nb[1];
     const auto *base = static_cast<const char *>(table->data);
     if (packed && rows.size() >= 1024) {
-        const size_t n_threads = std::min<size_t>(8, std::max<size_t>(1, std::thread::hardware_concurrency() / 4));
+        const size_t max_t = rows.size() >= 16384 ? 16 : 8;
+        const size_t n_threads = std::min<size_t>(max_t, std::max<size_t>(1, std::thread::hardware_concurrency() / 4));
         if (n_threads > 1) {
             std::vector<std::thread> workers;
             workers.reserve(n_threads - 1);
             auto worker = [&](size_t begin, size_t end) {
                 char *out = reinterpret_cast<char *>(dst);
-                for (size_t j = begin; j < end; ++j)
+                for (size_t j = begin; j < end; ++j) {
+#if defined(__GNUC__) || defined(__clang__)
+                    if (j + 8 < end) __builtin_prefetch(base + size_t(rows[j + 8]) * stride, 0, 0);
+#endif
                     std::memcpy(out + j * stride, base + size_t(rows[j]) * stride, stride);
+                }
             };
             const size_t chunk = (rows.size() + n_threads - 1) / n_threads;
             for (size_t t = 1; t < n_threads; ++t) {
@@ -147,11 +152,35 @@ void Plan::hash(int pos, std::span<const int> tokens, const std::function<void()
         return;
     }
     const auto bytes = ggml_nbytes(ple_input);
-    auto *dst = ple_staging ? static_cast<float *>(ggml_backend_buffer_get_base(ple_staging.get())) : ple_values.data();
     const bool packed = (ple_input->type == GGML_TYPE_IQ4_NL || ple_input->type == GGML_TYPE_Q8_0);
+#ifdef QWENEDGE_HAS_CUDA
+    if (pass == Pass::Prefill && use_ple_staging && mem.cuda_prefetched_ple.table) {
+        auto &batch = mem.cuda_prefetched_ple;
+        const bool match = packed && batch.table == ple_table && batch.bytes == bytes && batch.rows == rows &&
+                           batch.slot >= 0 && batch.slot < 2 && mem.ple_staging[batch.slot] &&
+                           mem.ple_staging_bytes[batch.slot] >= bytes;
+        batch.table = nullptr;
+        if (match) {
+            mem.ple_staging_slot = batch.slot;
+            void *prefetched_dst = ggml_backend_buffer_get_base(mem.ple_staging[batch.slot].get());
+            ggml_backend_tensor_set_async(devices.fast(), ple_input, prefetched_dst, 0, bytes);
+            if (after_signal) after_signal();
+            return;
+        }
+    }
+    const bool staged = use_ple_staging && mem.ple_staging[mem.ple_staging_slot] &&
+                        mem.ple_staging_bytes[mem.ple_staging_slot] >= bytes;
+    if (!staged && ple_values.size() * sizeof(float) < bytes)
+        ple_values.resize((bytes + sizeof(float) - 1) / sizeof(float));
+    auto *dst = staged ? static_cast<float *>(ggml_backend_buffer_get_base(mem.ple_staging[mem.ple_staging_slot].get()))
+                       : ple_values.data();
+#else
+    const bool staged = bool(ple_staging);
+    auto *dst = staged ? static_cast<float *>(ggml_backend_buffer_get_base(ple_staging.get())) : ple_values.data();
+#endif
 #ifdef _WIN32
     if (packed && model.gather_windows_ple(*ple_table, rows, dst)) {
-        if (ple_staging) ggml_backend_tensor_set_async(devices.fast(), ple_input, dst, 0, bytes);
+        if (staged) ggml_backend_tensor_set_async(devices.fast(), ple_input, dst, 0, bytes);
         else ggml_backend_tensor_set(ple_input, dst, 0, bytes);
         if (after_signal) after_signal();
         return;
@@ -164,7 +193,7 @@ void Plan::hash(int pos, std::span<const int> tokens, const std::function<void()
     // the token count. Upload the packed bytes before starting the next job.
     if (pass == Pass::Prefill && mem.prefetched_ple.table) {
         auto &batch = mem.prefetched_ple;
-        const bool match = packed && !ple_staging && batch.table == ple_table &&
+        const bool match = packed && !staged && batch.table == ple_table &&
                            batch.data.size() == bytes && batch.rows == rows;
         batch.table = nullptr;
         if (match) {
@@ -180,7 +209,7 @@ void Plan::hash(int pos, std::span<const int> tokens, const std::function<void()
     }
 #endif
     if (packed && model.gather_ple_rows(*ple_table, rows, dst)) {
-        if (ple_staging) ggml_backend_tensor_set_async(devices.fast(), ple_input, dst, 0, bytes);
+        if (staged) ggml_backend_tensor_set_async(devices.fast(), ple_input, dst, 0, bytes);
         else ggml_backend_tensor_set(ple_input, dst, 0, bytes);
         if (after_signal) after_signal();
         return;
@@ -188,7 +217,7 @@ void Plan::hash(int pos, std::span<const int> tokens, const std::function<void()
     model.prefetch_rows(*ple_table, rows);
 #endif
     read_ple_rows(ple_table, rows, dst, packed, model.is_ple_warm());
-    if (ple_staging) ggml_backend_tensor_set_async(devices.fast(), ple_input, dst, 0, bytes);
+    if (staged) ggml_backend_tensor_set_async(devices.fast(), ple_input, dst, 0, bytes);
     else ggml_backend_tensor_set(ple_input, dst, 0, bytes);
     if (after_signal) after_signal();
 }
@@ -260,6 +289,55 @@ void Runner::advise_ple(int pos, std::span<const int> tokens) {
         m->advise_ple_uncached(*table, r);
 #endif
     });
+#elif defined(QWENEDGE_HAS_CUDA)
+    if (!devices.gpu || shape.ple_layer < 0 || shape.ple_layer >= shape.layers ||
+        memory.token_history.empty() || tokens.size() < 256)
+        return;
+    auto *table = model.find("per_layer_token_embd.weight");
+    if (!table || (table->type != GGML_TYPE_IQ4_NL && table->type != GGML_TYPE_Q8_0) ||
+        !table->buffer || !ggml_backend_buffer_is_host(table->buffer) || !ggml_is_contiguous(table))
+        return;
+    wait_ple_prefetch();
+    const size_t total = tokens.size() * shape.moduli.size();
+    const size_t bytes = total * table->nb[1];
+    const int next_slot = memory.ple_staging_slot ^ 1;
+    if (!memory.ple_staging[next_slot] || memory.ple_staging_bytes[next_slot] < bytes)
+        return;
+    // Snapshot preceding ngram history + tokens so the worker never reads memory.token_history concurrently.
+    const int ctx_back = std::min(pos, std::max(0, shape.ngram));
+    std::vector<int> prefix(ctx_back);
+    for (int k = 0; k < ctx_back; ++k) prefix[k] = memory.token_history[pos - ctx_back + k];
+    std::vector<int> toks(tokens.begin(), tokens.end());
+    auto &batch = memory.cuda_prefetched_ple;
+    batch.table = nullptr;
+    batch.slot = next_slot;
+    batch.bytes = bytes;
+    float *dst = static_cast<float *>(ggml_backend_buffer_get_base(memory.ple_staging[next_slot].get()));
+    const Shape sh = shape;
+    const bool warm = model.is_ple_warm();
+    ple_prefetch_future = std::async(
+        std::launch::async,
+        [table, dst, warm, sh, ctx_back, prefix = std::move(prefix), toks = std::move(toks), &batch]() {
+            batch.rows.resize(toks.size() * sh.moduli.size());
+            for (int t = 0; t < int(toks.size()); ++t) {
+                uint64_t mixed = uint64_t(toks[t]) * sh.multipliers[0];
+                bool cut = false;
+                for (int j = 1; j < sh.ngram; ++j) {
+                    const int rel = t - j;
+                    int prev = sh.eos;
+                    if (rel >= 0) prev = toks[rel];
+                    else if (ctx_back + rel >= 0) prev = prefix[ctx_back + rel];
+                    cut = cut || prev == sh.eos;
+                    mixed ^= uint64_t(cut ? sh.eos : prev) * sh.multipliers[j];
+                    for (int g = 0; g < sh.per_gram; ++g) {
+                        const int h = (j - 1) * sh.per_gram + g;
+                        batch.rows[t * sh.offsets.size() + h] = int(sh.offsets[h] + mixed % sh.moduli[h]);
+                    }
+                }
+            }
+            read_ple_rows(table, batch.rows, dst, true, warm);
+            batch.table = table;
+        });
 #else
     (void)pos;
     (void)tokens;
@@ -484,8 +562,17 @@ Tensor *Plan::ple_embedding(Tensor *dependency, Tensor *published) {
         } else {
             ple_input = input(table->type, int(table->ne[0]), n * int(s.offsets.size()));
             ggml_backend_sched_set_tensor_backend(sched, ple_input, devices.fast());
-            ple_staging.reset(ggml_backend_buft_alloc_buffer(ggml_backend_cuda_host_buffer_type(), ggml_nbytes(ple_input)));
-            if (!ple_staging) ple_values.resize((ggml_nbytes(ple_input) + sizeof(float) - 1) / sizeof(float));
+            const size_t need = ggml_nbytes(ple_input);
+            if (mem.ple_staging_bytes[0] < need) {
+                mem.ple_staging[0].reset(ggml_backend_buft_alloc_buffer(ggml_backend_cuda_host_buffer_type(), need));
+                mem.ple_staging_bytes[0] = mem.ple_staging[0] ? need : 0;
+            }
+            if (pass == Pass::Prefill && n >= 256 && mem.ple_staging[0] && mem.ple_staging_bytes[1] < need) {
+                mem.ple_staging[1].reset(ggml_backend_buft_alloc_buffer(ggml_backend_cuda_host_buffer_type(), need));
+                mem.ple_staging_bytes[1] = mem.ple_staging[1] ? need : 0;
+            }
+            use_ple_staging = (mem.ple_staging[0] != nullptr);
+            if (!use_ple_staging) ple_values.resize((need + sizeof(float) - 1) / sizeof(float));
             selected = unpack_ple_rows(c, ple_input);
             ggml_backend_sched_set_tensor_backend(sched, selected, devices.fast());
         }

@@ -71,9 +71,11 @@ class RegisteredWeights {
     // Allocate a NUMA-local 2 MiB THP anonymous pinned arena for host-resident experts when the
     // GPU's local NUMA node has ample free RAM, eliminating cross-NUMA UPI traffic during PCIe H2D
     // and local-NUMA CPU expert evaluation. Falls back transparently to mmap ReadOnly pinning.
-    bool pin_numa_arena(const std::vector<std::pair<const void *, size_t>> &tensors, int gpu_numa_node) {
+    bool pin_numa_arena(const std::vector<std::pair<const void *, size_t>> &tensors,
+                        int gpu_numa_node, unsigned long interleave_nodemask = 0) {
 #ifdef __linux__
-        if (tensors.empty() || gpu_numa_node < 0 || gpu_numa_node >= 64) return false;
+        const bool multi_node = (interleave_nodemask && (interleave_nodemask & (interleave_nodemask - 1)) != 0);
+        if (tensors.empty() || (!multi_node && (gpu_numa_node < 0 || gpu_numa_node >= 64))) return false;
         size_t total = 0;
         struct Item { const void *src; size_t bytes; size_t off; };
         std::vector<Item> items;
@@ -91,7 +93,7 @@ class RegisteredWeights {
         }
         total = (total + (2ull << 20) - 1) & ~((2ull << 20) - 1);
         if (total == 0) return false;
-        const size_t free_b = numa_node_free_bytes(gpu_numa_node);
+        const size_t free_b = numa_node_free_bytes(multi_node ? -1 : gpu_numa_node);
         if (free_b < total + (16ull << 30)) return false;
 
         void *mem = mmap(nullptr, total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -100,9 +102,15 @@ class RegisteredWeights {
         (void)madvise(mem, total, MADV_HUGEPAGE);
 #endif
 #ifdef __NR_mbind
-        unsigned long mask = 1ul << gpu_numa_node;
-        // MPOL_BIND (2): bind all newly faulted 2 MiB THP pages strictly to the GPU's local NUMA node.
-        (void)syscall(__NR_mbind, mem, total, 2, &mask, 64ul, 0u);
+        if (multi_node) {
+            unsigned long mask = interleave_nodemask;
+            // MPOL_INTERLEAVE (3): stripe 2 MiB THP pages across all NUMA sockets for 2x DDR5 bandwidth.
+            (void)syscall(__NR_mbind, mem, total, 3, &mask, 64ul, 0u);
+        } else {
+            unsigned long mask = 1ul << gpu_numa_node;
+            // MPOL_BIND (2): bind 2 MiB THP pages strictly to the GPU local NUMA node.
+            (void)syscall(__NR_mbind, mem, total, 2, &mask, 64ul, 0u);
+        }
 #endif
         char *base = static_cast<char *>(mem);
         // Parallel fault + copy from GGUF page cache into local NUMA arena.
@@ -188,7 +196,8 @@ class RegisteredWeights {
 
     void pin(const std::vector<std::pair<const void *, size_t>> &tensors,
              unsigned long interleave_nodemask = 0, int gpu_numa_node = -1) {
-        if (gpu_numa_node >= 0 && pin_numa_arena(tensors, gpu_numa_node)) {
+        if ((gpu_numa_node >= 0 || interleave_nodemask) &&
+            pin_numa_arena(tensors, gpu_numa_node, interleave_nodemask)) {
             return;
         }
         int supported = 0, device = 0;

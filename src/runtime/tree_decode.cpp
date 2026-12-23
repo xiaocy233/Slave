@@ -70,6 +70,18 @@ bool Session::State::verify_tree(Output &output, int end, int k, Clock::time_poi
     // permutation only changes their storage order.
     auto &layout = target->memory.tree_result;
     layout = native::tree_preorder(tree, k);
+    const int real_size = int(layout.size);
+#ifdef QWENEDGE_HAS_CUDA
+    // Pad short trees to fixed k+1 rows on CUDA so VerifyTree reuses a single captured CUDA Graph.
+    const int pad_target = std::min(k + 1, o.context - position);
+    if (devices.gpu && pad_target > real_size && pad_target <= int(QWENEDGE_DFLASH_QUERY_ROWS)) {
+        for (int j = real_size; j < pad_target; ++j) {
+            layout.rows[j] = {1u | (1u << uint32_t(j)), 0u, 1u};
+            layout.tokens[j] = uint32_t(anchor);
+        }
+        layout.size = uint32_t(pad_target);
+    }
+#endif
     const int physical = int(layout.size);
     block.assign(layout.tokens, layout.tokens + physical);
     if (split) split->live_rows(physical);
@@ -80,15 +92,15 @@ bool Session::State::verify_tree(Output &output, int end, int k, Clock::time_poi
 #endif
     auto picks = target->run(Pass::VerifyTree, position, rollback, block);
 
-    result.proposed += physical - 1;
-    result.verified += physical - 1;
+    result.proposed += real_size - 1;
+    result.verified += real_size - 1;
     std::vector<int> path{0};
     for (;;) {
         int child = -1, row = path.back();
         if (o.sampling.needs_logits()) picks.at(row) = sample_row(row, picks.at(row));
-        for (unsigned j = row + 1; j < layout.size; ++j)
+        for (int j = row + 1; j < real_size; ++j)
             if (layout.rows[j].parent == row && block[j] == picks[row]) {
-                child = int(j);
+                child = j;
                 break;
             }
         if (child < 0) break;
@@ -125,7 +137,7 @@ bool Session::State::verify_tree(Output &output, int end, int k, Clock::time_poi
     rollback = 0;
     deferred_rows = tree_commit_draft() ? 0 : int(path.size());
     if (!active || int(history.size()) == end) return false;
-    result.rollbacks += layout.size > path.size();
+    result.rollbacks += real_size > int(path.size());
     return output.emit(picks.at(path.back()));
 }
 

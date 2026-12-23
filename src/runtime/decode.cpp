@@ -1,3 +1,4 @@
+#include <cstring>
 #include "session_state.hpp"
 #include "draft_prefix.hpp"
 #include "performance_policy.hpp"
@@ -70,7 +71,7 @@ Session::State::LinearRound Session::State::propose_linear(const RoundModes &mod
     const int draft_width = modes.joined_round ? ceiling : k;
     const int anchor = history.back();
     LinearRound result;
-    auto &[block, picks, live, injected, seeded_mtp] = result;
+    auto &[block, picks, live, base_exp_acc, injected, seeded_mtp] = result;
     block.push_back(anchor);
 #ifdef QWENEDGE_HAS_CUDA
     const bool sampled_draft = device_sampler.rejection && !reuse && k > 0;
@@ -108,6 +109,11 @@ Session::State::LinearRound Session::State::propose_linear(const RoundModes &mod
             live = mtp_rows(picks);
         } else {
             injected = true;
+            if (int(picks.size()) == 2 * draft_width + 3) {
+                const int bits = picks.back();
+                picks.pop_back();
+                std::memcpy(&base_exp_acc, &bits, sizeof(float));
+            }
             live = picks.back();
             picks.pop_back();
             if (live < 1 || live > draft_width + 1) throw std::runtime_error("Invalid GPU draft prefix");
@@ -177,10 +183,11 @@ void Session::State::decode(Output &output, int output_end, const RoundModes &mo
     if (spec_io_on) prompt_sidx.build(history);
 #ifdef QWENEDGE_HAS_CUDA
     FullSuffixIndex full_suffix;
-    AdaptiveJoinedWidth adaptive_width;
+    JoinedLiveController live_ctrl;
     const bool is_moe_offload = split && split->resident_slots() < model.dimensions.experts;
-    const bool cuda_adaptive = modes.joined_round && dflash_suffix && o.width < 0 && width >= 4 && !o.sampling.needs_logits() && !is_moe_offload;
-    adaptive_width.init(cuda_adaptive, is_moe_offload, width);
+    const bool cuda_live_adapt = modes.joined_round && draft && !mtp && drafter && drafter->architecture.dflash2();
+    live_ctrl.init(cuda_live_adapt, is_moe_offload, split ? split->resident_slots() : model.dimensions.experts,
+                   model.dimensions.experts);
 #endif
     if (split) split->decode_io(drafter && drafter->architecture.dflash2());
     while (active && int(history.size()) < output_end) {
@@ -199,14 +206,15 @@ void Session::State::decode(Output &output, int output_end, const RoundModes &mo
         // The final output position never needs a draft or another expert row.
         const int remaining = output_end - int(history.size()) - 1;
 #ifdef QWENEDGE_HAS_CUDA
-        const int target_w = adaptive_width.active() ? adaptive_width.select() : width;
+        if (live_ctrl.active()) target->set_live_rule(live_ctrl.slope_ratio(), live_ctrl.acc_scale());
+        const int target_w = width;
         const int ceiling = std::min(target_w, o.context - position - 1);
         if (dflash_suffix) full_suffix.sync(history);
         std::vector<int> continuation;
         if (dflash_suffix && suffix_policy.use(result.rounds) && remaining > 0) {
             const int s_len = std::min(width, o.context - position - 1);
             continuation = full_suffix.query(history, s_len);
-            if (continuation.empty()) continuation = consensus_suffix(history, ceiling);
+            if (continuation.empty()) continuation = consensus_suffix(history, ceiling, /*long_scan=*/false);
         }
         const bool reuse = !continuation.empty() && int(continuation.size()) >= ceiling;
         const int depth = reuse ? int(continuation.size()) : target_w;
@@ -240,7 +248,7 @@ void Session::State::decode(Output &output, int output_end, const RoundModes &mo
         auto round =
             propose_linear(modes, k, ceiling, reuse ? std::span<const int>(continuation) : std::span<const int>{},
                            score ? &confidence : nullptr, result.rounds);
-        auto &[block, picks, live, injected, seeded_mtp] = round;
+        auto &[block, picks, live, base_exp_acc, injected, seeded_mtp] = round;
         result.proposed += (mtp && live ? live : int(block.size())) - 1;
         if (cb.keep) {
             size_t kept = cb.keep(cb.user, position, block.data() + 1, block.size() - 1);
@@ -309,8 +317,8 @@ void Session::State::decode(Output &output, int output_end, const RoundModes &mo
         if (dflash_suffix) suffix_policy.observe(reuse, keep, round_us, result.rounds - 1);
         if (spec_io_on) spec_ctrl.observe_round(physical, keep, round_us / 1000.0, confidence, reuse);
 #ifdef QWENEDGE_HAS_CUDA
-        if (adaptive_width.active() && !reuse && ceiling > 0 && k == ceiling)
-            adaptive_width.observe(ceiling, keep - 1, std::max(1, live - 1), round_us);
+        if (live_ctrl.active() && !reuse && injected && ceiling > 0 && k == ceiling)
+            live_ctrl.observe(live, keep - 1, base_exp_acc, round_us);
 #endif
         if (split && keep > 0) split->commit_verified_tokens(std::span<const int>(block).first(size_t(keep)));
         position += keep;

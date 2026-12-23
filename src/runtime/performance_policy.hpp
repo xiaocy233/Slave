@@ -15,7 +15,7 @@ inline bool warp_q6_policy(int rows, int k, int columns) {
 }
 inline bool wide_vocab_policy(int rows) { return rows == 5 || rows == 6; }
 
-inline std::vector<int> consensus_suffix(std::span<const int> text, int width) {
+inline std::vector<int> consensus_suffix(std::span<const int> text, int width, bool long_scan = true) {
     const int n = int(text.size()), match = std::max(8, 2 * width);
     if (width <= 0 || n < 8 + width) return {};
     if (n >= match + width) {
@@ -31,6 +31,7 @@ inline std::vector<int> consensus_suffix(std::span<const int> text, int width) {
         }
         if (agreements >= 2) return candidate;
     }
+    if (!long_scan) return {};
     // Long-context exact suffix match (up to 262K tokens back): a match of
     // >= 8 exact tokens carries >99% continuation accuracy in RAG/code/summary
     // workloads and skips the draft forward pass while staying 100% lossless.
@@ -163,89 +164,86 @@ class FullSuffixIndex {
     }
 };
 
-// Discrete-bucket Renewal-Reward controller for CUDA joined-round DFlash2.
-// Keeps 100% zero-sync joined CUDA Graphs (at most 2-3 discrete widths) while adapting
-// between W=2 (low-acceptance MoE offload), W=3 (default balanced optimum), and W=5 (high-acceptance).
-class AdaptiveJoinedWidth {
+// Online Renewal-Reward controller for single-graph CUDA joined-round DFlash2.
+// Drives GPU-side live_prefix_adaptive via two per-round scalars packed into the existing
+// control transfer: marginal row latency ratio r = dC / C(1) (Bayesian-Ridge online OLS)
+// and feedback-free empirical acceptance scale alpha = obs / base_exp.
+class JoinedLiveController {
     bool active_ = false;
-    bool allow_narrow_ = false;
-    int max_width_ = 3;
-    int current_ = 3;
-    int trial_width_ = 0;
-    int trial_rem_ = 0;
-    int cooldown_ = 0;
-    int warm_rounds_ = 0;
-    double acc_ema_ = 0.5;
-    double bucket_us_tok_[8]{};
-    int bucket_seen_[8]{};
+    double r0_ = 0.085;
+    double r_min_ = 0.035;
+    double r_max_ = 0.25;
+    double r_ = 0.085;
+    double acc_scale_ = 1.0;
+    double acc_min_ = 0.72;
+    double obs_ema_ = 0.0;
+    double exp_ema_ = 0.0;
+    double sw_ = 0.0, sx_ = 0.0, sy_ = 0.0, sxx_ = 0.0, sxy_ = 0.0;
+    double ema_us_ = 0.0;
+    int rounds_ = 0;
 
   public:
-    void init(bool enabled, bool is_offload, int max_w) {
-        // Only adapt joined width when MoE experts are offloaded (high marginal cold-expert cost per row).
-        active_ = enabled && is_offload && max_w >= 4;
-        allow_narrow_ = is_offload;
-        max_width_ = max_w;
-        current_ = active_ ? 3 : max_w;
-        trial_width_ = 0;
-        trial_rem_ = 0;
-        cooldown_ = 0;
-        warm_rounds_ = 0;
-        acc_ema_ = 0.5;
-        std::fill(std::begin(bucket_us_tok_), std::end(bucket_us_tok_), 0.0);
-        std::fill(std::begin(bucket_seen_), std::end(bucket_seen_), 0);
+    void init(bool enabled, bool is_offload, int resident_slots, int total_experts) {
+        active_ = enabled;
+        if (is_offload) {
+            const double offload_frac =
+                total_experts > 0 ? std::clamp(1.0 - double(resident_slots) / double(total_experts), 0.05, 0.95) : 0.40;
+            r0_ = std::clamp(0.050 + 0.35 * offload_frac, 0.08, 0.35);
+            r_min_ = 0.05;
+            r_max_ = 0.45;
+            acc_min_ = 0.72;
+        } else {
+            r0_ = 0.025;
+            r_min_ = 0.015;
+            r_max_ = 0.050;
+            acc_min_ = 0.85;
+        }
+        r_ = r0_;
+        acc_scale_ = 1.0;
+        obs_ema_ = 0.0;
+        exp_ema_ = 0.0;
+        sw_ = sx_ = sy_ = sxx_ = sxy_ = 0.0;
+        ema_us_ = 0.0;
+        rounds_ = 0;
     }
+
     bool active() const { return active_; }
-    int select() const { return active_ ? (trial_width_ ? trial_width_ : current_) : max_width_; }
+    float slope_ratio() const { return float(r_); }
+    float acc_scale() const { return float(acc_scale_); }
 
-    void observe(int used_w, int accepted, int verified, double round_us) {
-        if (!active_ || used_w < 1 || used_w >= 8 || verified <= 0 || !(round_us > 0.0) || !std::isfinite(round_us))
-            return;
-        const int seen = ++bucket_seen_[used_w];
-        // Skip first 2 rounds of any bucket (lazy graph build + CUDA Graph capture spike).
-        if (seen <= 2) return;
-        const double tokens = double(std::max(1, accepted + 1));
-        const double cost = round_us / tokens;
-        bucket_us_tok_[used_w] = bucket_us_tok_[used_w] > 0.0 ? (0.8 * bucket_us_tok_[used_w] + 0.2 * cost) : cost;
-        const double rate = double(accepted) / double(verified);
-        acc_ema_ = warm_rounds_++ ? (0.85 * acc_ema_ + 0.15 * rate) : rate;
-
-        if (trial_width_ > 0 && used_w == trial_width_) {
-            if (--trial_rem_ <= 0) {
-                const int tw = trial_width_;
-                trial_width_ = 0;
-                const double base_cost = bucket_us_tok_[current_];
-                const double cand_cost = bucket_us_tok_[tw];
-                if (base_cost > 0.0 && cand_cost > 0.0 && cand_cost < base_cost * 0.98) {
-                    current_ = tw;
-                    cooldown_ = 24;
-                } else {
-                    cooldown_ = 48;
+    void observe(int live, int accepted, float base_exp_acc, double round_us) {
+        if (!active_) return;
+        ++rounds_;
+        if (live > 1 && base_exp_acc > 0.01f && std::isfinite(base_exp_acc)) {
+            obs_ema_ = 0.96 * obs_ema_ + double(std::max(0, accepted));
+            exp_ema_ = 0.96 * exp_ema_ + double(base_exp_acc);
+            constexpr double kPrior = 4.0;
+            acc_scale_ = std::clamp((obs_ema_ + kPrior) / (exp_ema_ + kPrior), acc_min_, 1.30);
+        }
+        if (rounds_ > 3 && round_us > 100.0 && std::isfinite(round_us) &&
+            (ema_us_ <= 0.0 || round_us < 5.0 * ema_us_)) {
+            ema_us_ = ema_us_ > 0.0 ? (0.92 * ema_us_ + 0.08 * round_us) : round_us;
+            const double x = double(std::max(0, live - 1));
+            constexpr double kDecay = 0.96;
+            sw_  = kDecay * sw_  + 1.0;
+            sx_  = kDecay * sx_  + x;
+            sy_  = kDecay * sy_  + round_us;
+            sxx_ = kDecay * sxx_ + x * x;
+            sxy_ = kDecay * sxy_ + x * round_us;
+            if (sw_ >= 6.0) {
+                const double mx = sx_ / sw_;
+                const double my = sy_ / sw_;
+                const double var_x = std::max(0.0, sxx_ - sw_ * mx * mx);
+                const double cov_xy = sxy_ - sw_ * mx * my;
+                const double c0_est = std::max(100.0, my / (1.0 + r_ * mx));
+                constexpr double kVarPrior = 3.0;
+                const double slope = (cov_xy + kVarPrior * (r0_ * c0_est)) / (var_x + kVarPrior);
+                const double c0 = my - slope * mx;
+                if (c0 > 100.0 && slope > 0.0) {
+                    const double r_meas = std::clamp(slope / c0, r_min_, r_max_);
+                    r_ = 0.75 * r_ + 0.25 * r_meas;
                 }
             }
-            return;
-        }
-
-        if (cooldown_ > 0) {
-            --cooldown_;
-            return;
-        }
-        if (warm_rounds_ < 12) return;
-
-        // Regime transitions: probe one neighbor bucket for 10 rounds and commit only on real us/tok gain.
-        if (current_ == 3) {
-            if (acc_ema_ >= 0.65 && max_width_ >= 4) {
-                trial_width_ = max_width_;
-                trial_rem_ = 10;
-            } else if (allow_narrow_ && acc_ema_ <= 0.42) {
-                trial_width_ = 2;
-                trial_rem_ = 10;
-            }
-        } else if (current_ == max_width_ && max_width_ > 3 && acc_ema_ < 0.52) {
-            trial_width_ = 3;
-            trial_rem_ = 8;
-        } else if (current_ == 2 && acc_ema_ >= 0.52) {
-            trial_width_ = 3;
-            trial_rem_ = 8;
         }
     }
 };

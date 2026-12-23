@@ -69,5 +69,6 @@ ggml_tensor *attention_gate_q8(ggml_context *, ggml_tensor *attention, ggml_tens
 ggml_tensor *round_quantize(ggml_context *, ggml_tensor *);
 ggml_tensor *round_q8_product(ggml_context *, ggml_tensor *weight, ggml_tensor *q8);
 ggml_tensor *join_features(ggml_context *, ggml_tensor **rows, int count);
+ggml_tensor *round_live_adaptive(ggml_context *, ggml_tensor *confidence, ggml_tensor *rule_params, bool dflash2);
 int independent_query_group(int window, int dim, int heads, int kv_heads);
 } // namespace qwenedge::native

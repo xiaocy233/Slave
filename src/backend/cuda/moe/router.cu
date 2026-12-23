@@ -618,4 +618,11 @@ ggml_tensor *router_words_route(ggml_context *c, ggml_tensor *words, ggml_tensor
     return node;
 }
 
+void cuda_warmup_router_ops() {
+    cudaFuncAttributes attr{};
+    cudaFuncGetAttributes(&attr, route_kernel<256, 8>);
+    cudaFuncGetAttributes(&attr, route_kernel<512, 10>);
+    cudaGetLastError();
+}
+
 } // namespace qwenedge::native

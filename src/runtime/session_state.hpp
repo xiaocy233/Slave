@@ -54,6 +54,7 @@ struct Session::State {
 #endif
     int allocated_prefill = 0, expert_workspace_rows = 0, trim_experts_above = 0;
     bool tree_dflash = false;
+    bool cuda_moe_offload = false;
     std::optional<TreeHistory> tree_history;
     native::HardwareOffloadPlan hw_plan{};
     native::AutotuneController autotune{};
@@ -123,6 +124,7 @@ struct Session::State {
     struct LinearRound {
         std::vector<int> block, picks;
         int live = 0;
+        float base_exp_acc = 0.0f;
         bool injected = false, seeded_mtp = false;
     };
     LinearRound propose_linear(const RoundModes &, int k, int ceiling, std::span<const int> continuation,

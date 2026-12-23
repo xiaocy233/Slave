@@ -84,6 +84,9 @@ class Plan {
     const std::vector<Tensor *> *direct_features = nullptr;
     Tensor *control = nullptr, *draft_ids = nullptr, *active_rows = nullptr;
     Tensor *record_control = nullptr;
+#ifdef QWENEDGE_HAS_CUDA
+    Tensor *live_rule_control = nullptr, *active_rows_ext = nullptr;
+#endif
     void fill_round_control(int *, int pos, int rollback, std::span<const int>) const;
     Plan(Plan &owner, const DraftContext &draft);
     Tensor *make_mask(int sliding);
@@ -91,7 +94,11 @@ class Plan {
     Tensor *ids = nullptr, *positions = nullptr, *snapshot = nullptr, *mask = nullptr, *swa_mask = nullptr,
            *picks = nullptr, *confidence = nullptr, *seed_rows = nullptr;
     Tensor *hash_rows = nullptr, *ple_input = nullptr, *ple_table = nullptr, *prefill_scratch = nullptr, *ple_prev = nullptr;
+#ifdef QWENEDGE_HAS_CUDA
+    bool use_ple_staging = false;
+#else
     Buffer ple_staging;
+#endif
     std::shared_ptr<PleGraphLookup> ple_graph_lookup;
     std::vector<int> ple_indices;
     std::vector<float> ple_values;

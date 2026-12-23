@@ -120,6 +120,97 @@ Tensor *Plan::linear(int i, Tensor *x) {
             }
         }
     }
+    // Fused Persistent GDN Decode Megakernel (#3): replaces qkvz + ba + conv1d + GDN + gate_norm_i8 + out_proj
+    if (!qkv && (state.updates || model.gpu_moe || (split && target.canonical_q6)) &&
+        pass == Pass::Verify && slots == n && devices.gpu && !model.architecture.dflash2() &&
+        n >= 1 && n <= 8 && d == 128 && history == 3 && hv <= 64 && hk <= 32 && (hv % hk) == 0 &&
+        x->type == GGML_TYPE_F32 && ggml_is_contiguous(x) &&
+        (x->ne[0] % 512) == 0 && x->ne[0] <= 2560 && ((d * hv) % 1024) == 0 && ((2 * hk + 2 * hv) * 8) <= 1024 &&
+        kernel->type == GGML_TYPE_F32 && ggml_is_contiguous(kernel) &&
+        weight(i, "ssm_dt.bias")->type == GGML_TYPE_F32 && weight(i, "ssm_a")->type == GGML_TYPE_F32 &&
+        weight(i, "ssm_norm.weight")->type == GGML_TYPE_F32) {
+        auto qx_it = int8_x.find(x);
+        if (qx_it != int8_x.end() && qx_it->second && qx_it->second->op_params[6] == 1) {
+            const int first = d * (2 * hk + hv), second = d * hv;
+            Tensor *w_qkv = nullptr, *w_z = nullptr;
+            if (model.architecture.graph == BlockGraph::HyperConnection) {
+                if (auto *m = model.find(model.layer_name(i + s.first_layer, "attn_qkv_gate.weight"));
+                    m && m->ne[0] == x->ne[0] && m->ne[1] == first + second)
+                    w_qkv = m;
+            }
+            if (!w_qkv) {
+                auto *qw = model.find(model.layer_name(i + s.first_layer, "attn_qkv.weight"));
+                auto *gw = model.find(model.layer_name(i + s.first_layer, "attn_gate.weight"));
+                auto pq = qw ? model.projections.find(qw) : model.projections.end();
+                auto pg = gw ? model.projections.find(gw) : model.projections.end();
+                if (pq != model.projections.end() && pg != model.projections.end() &&
+                    pq->second.matrix == pg->second.matrix && pq->second.offset == 0 &&
+                    pg->second.offset == first && pq->second.matrix->ne[1] == first + second) {
+                    w_qkv = pq->second.matrix;
+                } else if (qw && gw && qw->ne[0] == x->ne[0] && qw->ne[1] == first &&
+                           gw->ne[0] == x->ne[0] && gw->ne[1] == second) {
+                    w_qkv = qw;
+                    w_z = gw;
+                }
+            }
+            Tensor *w_beta = model.find(model.layer_name(i + s.first_layer, "ssm_beta_alpha.weight"));
+            Tensor *w_alpha = nullptr;
+            if (!w_beta) {
+                auto *wa = model.find(model.layer_name(i + s.first_layer, "ssm_alpha.weight"));
+                auto *wb = model.find(model.layer_name(i + s.first_layer, "ssm_beta.weight"));
+                if (wa && wb) {
+                    auto ita = model.projections.find(wa), itb = model.projections.find(wb);
+                    if (ita != model.projections.end() && itb != model.projections.end() &&
+                        ita->second.matrix == itb->second.matrix && itb->second.offset == 0 && ita->second.offset == hv) {
+                        w_beta = ita->second.matrix;
+                    } else if (wb->ne[0] == x->ne[0] && wb->ne[1] == hv &&
+                               wa->ne[0] == x->ne[0] && wa->ne[1] == hv) {
+                        w_beta = wb;
+                        w_alpha = wa;
+                    }
+                }
+            }
+            Tensor *w_out = weight(i, "ssm_out.weight");
+            auto ensure_i8 = [&](Tensor *w) {
+                if (!w || !dense_int8_eligible(w)) return false;
+                if (model.int8_repacked.count(w->data) > 0) return true;
+                if (dense_int8_repack_inplace(w)) {
+                    model.int8_repacked.insert(w->data);
+                    return true;
+                }
+                return false;
+            };
+            const bool qkvz_ok = w_qkv && ensure_i8(w_qkv) && (!w_z || ensure_i8(w_z));
+            const bool out_ok  = w_out && w_out->ne[0] == second && w_out->ne[1] == x->ne[0] && ensure_i8(w_out);
+            bool ba_f32 = false;
+            bool ba_ok = false;
+            auto is_dev_f32 = [](Tensor *w) {
+                return w && w->type == GGML_TYPE_F32 && ggml_is_contiguous(w) &&
+                       w->buffer && !ggml_backend_buffer_is_host(w->buffer);
+            };
+            if (w_beta && !w_alpha && w_beta->ne[0] == x->ne[0] && w_beta->ne[1] == 2 * hv) {
+                if (ensure_i8(w_beta)) { ba_ok = true; ba_f32 = false; }
+                else if (is_dev_f32(w_beta)) { ba_ok = true; ba_f32 = true; }
+            } else if (w_beta && w_alpha && w_beta->ne[0] == x->ne[0] && w_beta->ne[1] == hv &&
+                       w_alpha->ne[0] == x->ne[0] && w_alpha->ne[1] == hv) {
+                if (ensure_i8(w_beta) && ensure_i8(w_alpha)) { ba_ok = true; ba_f32 = false; }
+                else if (is_dev_f32(w_beta) && is_dev_f32(w_alpha)) { ba_ok = true; ba_f32 = true; }
+            }
+            if (qkvz_ok && out_ok && ba_ok) {
+                auto *step_ctrl = (continuation && chunk_index) ? continuation
+                    : (record_control ? record_control : mem.update_control);
+                auto *res = gdn_mid_chain(
+                    c, i, w_qkv, w_z, w_beta, w_alpha, ba_f32, w_out, x, qx_it->second,
+                    kernel, state.conv, snapshot_index(),
+                    weight(i, "ssm_dt.bias"), weight(i, "ssm_a"), weight(i, "ssm_norm.weight"),
+                    state.updates ? state.updates : state.recurrent,
+                    state.updates ? step_ctrl : snapshot_index(),
+                    active_rows, hk, hv, s.eps, s.hc > 1, state.updates ? mem.slots : 0, tree_rows);
+                ggml_backend_sched_set_tensor_backend(sched, res, devices.fast());
+                return res;
+            }
+        }
+    }
     if (!qkv) qkv = project(i, "attn_qkv.weight", x, false);
     if (cuda_gdn_prefill) {
         auto *prepared = gdn_prefill_prepare(c, qkv, kernel, state.conv, snapshot_index(),

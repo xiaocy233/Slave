@@ -52,6 +52,12 @@ class Runner {
     void set_decode_window_hint(int hint) { decode_window_hint = hint; }
     bool has_plan(Pass pass, int rows) const { return plans.contains({pass, rows}); }
     void set_experts(Experts *ex) { split = ex; }
+#ifdef QWENEDGE_HAS_CUDA
+    void set_live_rule(float slope_ratio, float acc_scale) {
+        memory.live_slope_ratio = slope_ratio;
+        memory.live_acc_scale = acc_scale;
+    }
+#endif
     size_t measure_graph(Pass, int rows, Experts *ex = nullptr, Runner *proposal = nullptr);
     void prewarm_plan(Pass p, int rows, bool recycle_to_pool = false);
     void commit_mtp(Runner &draft, int accepted_rows);
