@@ -44,3 +44,9 @@ cudaError_t run_iq_experts(const IqExpertWeights &, const float *x, const int *i
 
 cudaError_t run_draft_q4_gate(const void *, const void *, const void *, const int *, void *, cudaStream_t);
 cudaError_t run_draft_q4_down(const void *, const void *, const int *, const float *, const float *, float *, cudaStream_t);
+cudaError_t run_draft_nvfp4_gate(const void *gate, const void *up, const float *gate_sc2, const float *up_sc2,
+                                 int K, int N, std::size_t expert_bytes, const float *x,
+                                 const int *raw_ids, const int *slots, int top, void *mid_h, cudaStream_t stream);
+cudaError_t run_draft_nvfp4_down(const void *down, const float *down_sc2, int K, int N, std::size_t expert_bytes,
+                                 const void *mid_h, const int *raw_ids, const int *slots, const float *weights,
+                                 int top, const float *shared_add, float *out, cudaStream_t stream);

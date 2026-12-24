@@ -203,12 +203,14 @@ NonKvVramBreakdown estimate_non_kv_vram_breakdown(const Weights &target, const W
     out.state_bytes = estimate_single_memory_vram(
         target, target_shape, context, draft_tokens, eff_prefill, cpu_kv, use_kv_ssd, exclude_qsa_kv_data);
     if (drafter) {
-        Shape draft_shape(*drafter);
+        const bool draft_mtp = !drafter->architecture.feature_draft();
+        Shape draft_shape(*drafter, draft_mtp);
         const int draft_cap = drafter->architecture.dflash2()
                                   ? std::min(context, draft_shape.window + 8)
                                   : context;
         out.state_bytes += estimate_single_memory_vram(
-            *drafter, draft_shape, draft_cap, 0, eff_prefill, cpu_kv, false, false);
+            *drafter, draft_shape, draft_cap, 0, eff_prefill, cpu_kv,
+            draft_mtp ? use_kv_ssd : false, draft_mtp ? exclude_qsa_kv_data : false);
     } else if (target.dimensions.mtp_blocks > 0 && draft_tokens > 0) {
         Shape mtp_shape(target, true);
         out.state_bytes += estimate_single_memory_vram(

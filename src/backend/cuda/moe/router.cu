@@ -195,6 +195,49 @@ ggml_tensor *draft_q4_experts(ggml_context *c, ggml_tensor *gate, ggml_tensor *u
     }, nullptr);
     return out;
 }
+ggml_tensor *draft_nvfp4_experts(ggml_context *c, ggml_tensor *gate, ggml_tensor *up, ggml_tensor *down,
+                                 ggml_tensor *gate_sc2, ggml_tensor *up_sc2, ggml_tensor *down_sc2,
+                                 ggml_tensor *x, ggml_tensor *raw_ids, ggml_tensor *slots,
+                                 ggml_tensor *weights, ggml_tensor *shared) {
+    const int K = int(x->ne[0]);
+    const int N = int(gate->ne[1]);
+    const int top = int(raw_ids->ne[0]);
+    ggml_tensor *gate_inputs[]{gate, up, gate_sc2, up_sc2, x, raw_ids, slots};
+    auto *mid = ggml_custom_4d(c, GGML_TYPE_F16, N, top, 1, 1, gate_inputs, 7, invalid, 1, nullptr);
+    qwenedge_cuda_attach(mid, [](ggml_tensor *t, cudaStream_t stream, void *) {
+        const int K = int(t->src[4]->ne[0]);
+        const int N = int(t->ne[0]);
+        const int top = int(t->ne[1]);
+        if (run_draft_nvfp4_gate(t->src[0]->data, t->src[1]->data,
+                                 static_cast<const float *>(t->src[2]->data),
+                                 static_cast<const float *>(t->src[3]->data),
+                                 K, N, t->src[0]->nb[2],
+                                 static_cast<const float *>(t->src[4]->data),
+                                 static_cast<const int *>(t->src[5]->data),
+                                 static_cast<const int *>(t->src[6]->data),
+                                 top, t->data, stream) != cudaSuccess)
+            GGML_ABORT("NVFP4 draft gate/up failed");
+    }, nullptr, /*capturable=*/true);
+    ggml_tensor *down_inputs[]{mid, down, down_sc2, raw_ids, slots, weights, shared};
+    auto *out = ggml_custom_4d(c, GGML_TYPE_F32, K, 1, 1, 1, down_inputs, 7, invalid, 1, nullptr);
+    qwenedge_cuda_attach(out, [](ggml_tensor *t, cudaStream_t stream, void *) {
+        const int down_K = int(t->src[0]->ne[0]);
+        const int down_N = int(t->ne[0]);
+        const int top = int(t->src[0]->ne[1]);
+        if (run_draft_nvfp4_down(t->src[1]->data,
+                                 static_cast<const float *>(t->src[2]->data),
+                                 down_K, down_N, t->src[1]->nb[2],
+                                 t->src[0]->data,
+                                 static_cast<const int *>(t->src[3]->data),
+                                 static_cast<const int *>(t->src[4]->data),
+                                 static_cast<const float *>(t->src[5]->data),
+                                 top,
+                                 static_cast<const float *>(t->src[6]->data),
+                                 static_cast<float *>(t->data), stream) != cudaSuccess)
+            GGML_ABORT("NVFP4 draft down projection failed");
+    }, nullptr, /*capturable=*/true);
+    return out;
+}
 namespace {
 // High-word tensors are created only after every low word has been verified zero.
 __device__ __forceinline__ float restored_float(unsigned word) { return __uint_as_float(word << 16); }

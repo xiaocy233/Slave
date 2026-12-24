@@ -250,13 +250,16 @@ struct FusedSmem {
     static constexpr int kCnW     = Width / 2;
     static constexpr int kCnWPad  = kCnW + 16;
     static constexpr int kRankPad = (Rank >= 320) ? Rank : (Rank + 16); // fits < 96 KB for 64ch/CTA!
+    static constexpr int kDnRows  = (Rank >= 320) ? 64 : 32;
+    static constexpr int kDnRm    = kDnRows / 16; // 2 (32 rows) or 4 (64 rows)
+    static constexpr int kDnKw    = 8 / kDnRm;    // 4 (32 rows) or 2 (64 rows)
     union {
         struct {
-            alignas(16) int8_t  wdn[32][kCnWPad];
+            alignas(16) int8_t  wdn[kDnRows][kCnWPad];
             alignas(16) int8_t  x[kMaxTokens][kCnWPad];
-            int32_t acc[2][4][16][8];
+            int32_t acc[kDnRm][kDnKw][16][8];
             float   xsc[kMaxTokens];
-            float   wsc[32];
+            float   wsc[kDnRows];
         } dn;
         struct {
             alignas(16) int8_t  wup[256][kRankPad];
@@ -304,8 +307,10 @@ hc_fused_halfstream_i8_kernel(
     constexpr int kCnW16    = kCnW / 16;
     constexpr int kRank4    = Rank / 4;
     constexpr int kRank16   = Rank / 16;
+    constexpr int kDnRows   = S::kDnRows;
+    constexpr int kDnKw     = S::kDnKw;
     constexpr int kNu       = Width / 64;
-    const int rg_count      = (N_down + 31) >> 5;
+    const int rg_count      = (N_down + kDnRows - 1) / kDnRows;
     const int cn_nd         = 8 * rg_count;
     const int total_items   = cn_nd + kNu;
     const bool use_queue    = (int(gridDim.x) < total_items);
@@ -335,10 +340,10 @@ hc_fused_halfstream_i8_kernel(
         const int rg      = it >> 3;
         const int b       = hs >> 1;
         const int col_off = (hs & 1) * kCnW;
-        const int row0    = rg * 32;
+        const int row0    = rg * kDnRows;
         const int K_full  = Width * 4;
         const size_t hs_byte_off = size_t(b) * Width + col_off;
-        const int nrows = min(32, N_down - row0);
+        const int nrows = min(kDnRows, N_down - row0);
         const int total_w16 = nrows * kCnW16;
         for (int idx = tid; idx < total_w16; idx += 256) {
             const int r_loc = idx / kCnW16;
@@ -398,7 +403,7 @@ hc_fused_halfstream_i8_kernel(
             const int b        = hs >> 1;
             const int col_off  = (hs & 1) * kCnW;
             const int col_off4 = col_off >> 2;
-            const int row0     = rg * 32;
+            const int row0     = rg * kDnRows;
 
             if (warp < live) {
                 const int t = warp;
@@ -486,8 +491,8 @@ hc_fused_halfstream_i8_kernel(
             asm volatile("cp.async.wait_group 0;\n" ::: "memory");
             __syncthreads();
 
-            const int rm = warp >> 2;
-            const int kw = warp & 3;
+            const int rm = warp / kDnKw;
+            const int kw = warp % kDnKw;
             const int lr0 = rm * 16 + gid;
             const int lr1 = lr0 + 8;
             const int r0  = row0 + lr0;
@@ -498,7 +503,7 @@ hc_fused_halfstream_i8_kernel(
 
             int32_t acc[4] = {0, 0, 0, 0};
             #pragma unroll 4
-            for (int k4 = kw * 4; k4 < kCnW16; k4 += 16) {
+            for (int k4 = kw * 4; k4 < kCnW16; k4 += kDnKw * 4) {
                 const int idx = k4 + t4;
                 const int4 a0v = w0_p ? w0_p[idx] : make_int4(0, 0, 0, 0);
                 const int4 a1v = w1_p ? w1_p[idx] : make_int4(0, 0, 0, 0);
@@ -521,15 +526,20 @@ hc_fused_halfstream_i8_kernel(
             s.dn.acc[rm][kw][gid + 8][c1_t] = acc[3];
             __syncthreads();
 
-            const int lr = tid >> 3;
-            const int lt = tid & 7;
-            const int gr = row0 + lr;
-            if (lt < live && gr < N_down) {
-                const int rm_o = lr >> 4;
-                const int lr_o = lr & 15;
-                const int32_t sum_k = s.dn.acc[rm_o][0][lr_o][lt] + s.dn.acc[rm_o][1][lr_o][lt]
-                                    + s.dn.acc[rm_o][2][lr_o][lt] + s.dn.acc[rm_o][3][lr_o][lt];
-                cnp[(lt * 8 + hs) * kMaxDownStride + gr] = float(sum_k) * (s.dn.wsc[lr] * s.dn.xsc[lt]);
+            #pragma unroll
+            for (int pass = 0; pass < kDnRows / 32; ++pass) {
+                const int lr = pass * 32 + (tid >> 3);
+                const int lt = tid & 7;
+                const int gr = row0 + lr;
+                if (lt < live && gr < N_down) {
+                    const int rm_o = lr >> 4;
+                    const int lr_o = lr & 15;
+                    int32_t sum_k = s.dn.acc[rm_o][0][lr_o][lt] + s.dn.acc[rm_o][1][lr_o][lt];
+                    if constexpr (kDnKw == 4) {
+                        sum_k += s.dn.acc[rm_o][2][lr_o][lt] + s.dn.acc[rm_o][3][lr_o][lt];
+                    }
+                    cnp[(lt * 8 + hs) * kMaxDownStride + gr] = float(sum_k) * (s.dn.wsc[lr] * s.dn.xsc[lt]);
+                }
             }
             __syncthreads();
             if (tid == 0) atom_release_add_u32(&sy->down.v, 1u);
@@ -982,9 +992,11 @@ inline void launch_impl(const float *input, const float *gamma,
     float *cnp = pool.cnp + size_t(sidx) * kMaxTokens * 8 * kMaxDownStride;
     float *cns = pool.cns + size_t(sidx) * kMaxTokens * 8;
 
-    const int total_items = 8 * ((N_down + 31) >> 5) + (Width / 64);
+    constexpr int kDnRows = FusedSmem<Width, Rank>::kDnRows;
+    const int total_items = 8 * ((N_down + kDnRows - 1) / kDnRows) + (Width / 64);
     const int grid = sms < total_items ? sms : total_items;
     constexpr int smem_bytes = int(sizeof(FusedSmem<Width, Rank>));
+    static_assert(smem_bytes <= 101376, "FusedSmem exceeds 99 KB opt-in shared memory");
     if constexpr (smem_bytes > 49152) {
         static std::atomic<bool> configured[16];
         if (!configured[dev].load(std::memory_order_acquire)) {

@@ -335,6 +335,10 @@ def main():
                    help="Optional reference GGUF to copy exact tokenizer/chat_template fields from")
     p.add_argument("--reuse-ple-shard", type=Path, default=None,
                    help="Optional existing PLE shard GGUF to symlink as shard 2 (saves time & disk)")
+    p.add_argument("--mtp-only", action="store_true",
+                   help="Export only the native MTP head (blk.<n_layers>.*) as a standalone single-file GGUF")
+    p.add_argument("--no-mtp", action="store_true",
+                   help="Do not embed native mtp.* tensors even when present in the HF checkpoint")
     p.add_argument("--force", action="store_true", help="Overwrite existing output files")
     a = p.parse_args()
 
@@ -405,16 +409,39 @@ def main():
     # Per full-attn layer: hc (6) + attn_{q,k,v,output,q_norm,k_norm} (6)
     #   + indexer.{q_proj,k_proj,q_norm,k_norm} (4) + ffn_shexp/gate (5) + ffn_exps (6) = 27
     # Plus PLE layer extra: ple_{conv1d,key,value,norm_conv,norm_key,norm_query} (6)
-    n_rec = sum(recurrent_layers)
-    n_full = n_layers - n_rec
-    shard1_tensors = 5 + n_rec * 24 + n_full * 27 + 6
-    total_tensors = shard1_tensors + 1  # +1 for per_layer_token_embd.weight in shard 2
+    has_mtp = st.has("mtp.layers.0.mlp.gate.weight") and st.has("mtp.fc_embedding.weight")
+    include_mtp = has_mtp and not a.no_mtp
+    if a.mtp_only and not has_mtp:
+        raise RuntimeError(f"--mtp-only requested, but checkpoint {a.checkpoint} has no mtp.* tensors")
+    if a.mtp_only:
+        include_mtp = True
 
-    out1 = Path(f"{a.output_prefix}-00001-of-00002.gguf")
-    out2 = Path(f"{a.output_prefix}-00002-of-00002.gguf")
-    out1.parent.mkdir(parents=True, exist_ok=True)
-    if (out1.exists() or out2.exists()) and not a.force:
-        raise FileExistsError(f"Output exists ({out1} or {out2}); pass --force to overwrite")
+    # MTP block adds 33 tensors:
+    #   nextn.{enorm,hnorm,eh_proj,hc_head_norm,hc_head_down,hc_head_up} (6)
+    #   + full-attn QSA layer: hc (6) + attn (6) + indexer (4) + router/shared (5) + NVFP4 experts (6) = 27
+    mtp_tensors = 33 if include_mtp else 0
+    out_block_count = n_layers + (1 if include_mtp else 0)
+    if include_mtp:
+        recurrent_layers.append(False)
+        compress_ratios.append(4)
+
+    n_rec = sum(recurrent_layers[:n_layers])
+    n_full = n_layers - n_rec
+    shard1_tensors = mtp_tensors if a.mtp_only else (5 + n_rec * 24 + n_full * 27 + 6 + mtp_tensors)
+    total_tensors = shard1_tensors if a.mtp_only else (shard1_tensors + 1)
+
+    if a.mtp_only:
+        out1 = Path(f"{a.output_prefix}.gguf") if not str(a.output_prefix).endswith(".gguf") else a.output_prefix
+        out2 = None
+        out1.parent.mkdir(parents=True, exist_ok=True)
+        if out1.exists() and not a.force:
+            raise FileExistsError(f"Output exists ({out1}); pass --force to overwrite")
+    else:
+        out1 = Path(f"{a.output_prefix}-00001-of-00002.gguf")
+        out2 = Path(f"{a.output_prefix}-00002-of-00002.gguf")
+        out1.parent.mkdir(parents=True, exist_ok=True)
+        if (out1.exists() or out2.exists()) and not a.force:
+            raise FileExistsError(f"Output exists ({out1} or {out2}); pass --force to overwrite")
 
     tmp1 = out1.with_name(out1.name + ".partial")
     if tmp1.exists():
@@ -423,15 +450,18 @@ def main():
     arch = "qwen4exp"
     w = gguf.GGUFWriter(str(tmp1), arch, use_temp_file=False)
     w.add_custom_alignment(128)
-    w.add_string("general.name", a.checkpoint.name)
+    w.add_string("general.name", a.checkpoint.name + ("-MTP" if a.mtp_only else ""))
     w.add_string("general.type", "model")
     w.add_uint32("qwenedge.nvfp4.version", 1)
     w.add_uint32("qwenedge.nvfp4.group_size", 16)
-    w.add_uint16("split.no", 0)
-    w.add_uint16("split.count", 2)
-    w.add_uint32("split.tensors.count", total_tensors)
+    if not a.mtp_only:
+        w.add_uint16("split.no", 0)
+        w.add_uint16("split.count", 2)
+        w.add_uint32("split.tensors.count", total_tensors)
 
-    w.add_uint32(f"{arch}.block_count", n_layers)
+    w.add_uint32(f"{arch}.block_count", out_block_count)
+    if include_mtp:
+        w.add_uint32(f"{arch}.nextn_predict_layers", 1)
     w.add_uint32(f"{arch}.context_length", ctx_len)
     w.add_uint32(f"{arch}.embedding_length", hidden)
     w.add_uint32(f"{arch}.attention.head_count", n_heads)
@@ -470,12 +500,13 @@ def main():
     w.add_key_value(f"{arch}.ple.head_offsets", [int(x) for x in ple_offsets], gguf.GGUFValueType.ARRAY, sub_type=gguf.GGUFValueType.UINT64)
     w.add_key_value(f"{arch}.ple.head_vocab_sizes", [int(x) for x in ple_vocab_sizes], gguf.GGUFValueType.ARRAY, sub_type=gguf.GGUFValueType.UINT64)
 
-    if a.tokenizer_gguf:
-        print(f"[convert_to_nvfp4] copying tokenizer from {a.tokenizer_gguf}", flush=True)
-        copy_tokenizer_from_gguf(w, a.tokenizer_gguf, gguf)
-    else:
-        print("[convert_to_nvfp4] loading tokenizer from HF checkpoint", flush=True)
-        load_tokenizer_from_hf(w, a.checkpoint)
+    if not a.mtp_only:
+        if a.tokenizer_gguf:
+            print(f"[convert_to_nvfp4] copying tokenizer from {a.tokenizer_gguf}", flush=True)
+            copy_tokenizer_from_gguf(w, a.tokenizer_gguf, gguf)
+        else:
+            print("[convert_to_nvfp4] loading tokenizer from HF checkpoint", flush=True)
+            load_tokenizer_from_hf(w, a.checkpoint)
 
     # Stream tensors into GGUF without holding entire model in RAM!
     # We register metadata first via add_tensor with shape/dtype, or build a streaming writer:
@@ -551,19 +582,21 @@ def main():
         w.add_tensor(f"blk.{layer_idx}.{gguf_base}.scale2", scale2_all)
         added_count += 2
 
-    # 1. Global tensors
-    print("[convert_to_nvfp4] processing embeddings & output_hc ...", flush=True)
-    add_dense("token_embd.weight", st.read_f32(f"{prefix}embed_tokens.weight"), quant=(a.embed_quant or a.dense_quant))
-    lm_head_key = "lm_head.weight" if st.has("lm_head.weight") else f"{prefix}embed_tokens.weight"
-    add_dense("output.weight", st.read_f32(lm_head_key), quant=a.lm_head_quant)
-    add_f32("output_hc_norm.weight", st.read_f32(f"{prefix}hyper_connection_mixer.hc_norm.weight") + 1.0)
-    add_dense("output_hc_down.weight", st.read_f32(f"{prefix}hyper_connection_mixer.input_mix_weight_down.weight"))
-    add_dense("output_hc_up.weight", st.read_f32(f"{prefix}hyper_connection_mixer.input_mix_weight_up.weight"))
-
-    # 2. Layers
-    for i in range(n_layers):
-        lp = f"{prefix}layers.{i}."
-        gp = f"blk.{i}."
+    def add_mtp_block(layer_idx: int):
+        nonlocal added_count
+        print(f"[convert_to_nvfp4] packing native MTP head -> blk.{layer_idx}.* (NVFP4 experts + {a.dense_quant} dense) ...", flush=True)
+        gp = f"blk.{layer_idx}."
+        lp = "mtp.layers.0."
+        # Input fusion (GemmaRMSNorm +1.0 offset; eh_proj = [fc_embedding | fc_hidden] along col dim)
+        add_f32(f"{gp}nextn.enorm.weight", st.read_f32("mtp.pre_fc_norm_embedding.weight") + 1.0)
+        add_f32(f"{gp}nextn.hnorm.weight", st.read_f32("mtp.pre_fc_norm_hidden.weight") + 1.0)
+        fc_emb = st.read_f32("mtp.fc_embedding.weight")
+        fc_hid = st.read_f32("mtp.fc_hidden.weight")
+        add_dense(f"{gp}nextn.eh_proj.weight", np.concatenate([fc_emb, fc_hid], axis=1))
+        # Output HC mixer head
+        add_f32(f"{gp}nextn.hc_head_norm.weight", st.read_f32("mtp.hyper_connection_mixer.hc_norm.weight") + 1.0)
+        add_dense(f"{gp}nextn.hc_head_down.weight", st.read_f32("mtp.hyper_connection_mixer.input_mix_weight_down.weight"))
+        add_dense(f"{gp}nextn.hc_head_up.weight", st.read_f32("mtp.hyper_connection_mixer.input_mix_weight_up.weight"))
         # Hyper connections
         for hc_hf, hc_gg in [("attn_hyper_connection", "hc_attn"), ("mlp_hyper_connection", "hc_ffn")]:
             add_f32(f"{gp}{hc_gg}_norm.weight", st.read_f32(f"{lp}{hc_hf}.hc_norm.weight") + 1.0)
@@ -571,68 +604,163 @@ def main():
             inj = st.read_f32(f"{lp}{hc_hf}.block_inject_weight.weight")
             add_dense(f"{gp}{hc_gg}_down_inject.weight", np.concatenate([down, inj], axis=0))
             add_dense(f"{gp}{hc_gg}_up.weight", st.read_f32(f"{lp}{hc_hf}.input_mix_weight_up.weight"))
-
-        # Attention or GDN
-        if recurrent_layers[i]:
-            qkv = st.read_f32(f"{lp}linear_attn.in_proj_qkv.weight")
-            qk_dim = ssm_hk * ssm_state
-            q_w, k_w, v_w = qkv[:qk_dim], qkv[qk_dim : 2 * qk_dim], qkv[2 * qk_dim :]
-            v_w = reorder_v_heads_axis0(v_w, ssm_hk, ssm_hv)
-            z_w = reorder_v_heads_axis0(st.read_f32(f"{lp}linear_attn.in_proj_z.weight"), ssm_hk, ssm_hv)
-            add_dense(f"{gp}attn_qkv_gate.weight", np.concatenate([q_w, k_w, v_w, z_w], axis=0))
-
-            out_w = reorder_v_heads_axis1(st.read_f32(f"{lp}linear_attn.out_proj.weight"), ssm_hk, ssm_hv)
-            add_dense(f"{gp}ssm_out.weight", out_w)
-
-            b_w = reorder_v_heads_axis0(st.read_f32(f"{lp}linear_attn.in_proj_b.weight"), ssm_hk, ssm_hv)
-            a_w = reorder_v_heads_axis0(st.read_f32(f"{lp}linear_attn.in_proj_a.weight"), ssm_hk, ssm_hv)
-            add_dense(f"{gp}ssm_beta_alpha.weight", np.concatenate([b_w, a_w], axis=0))
-
-            conv = st.read_f32(f"{lp}linear_attn.conv1d.weight").reshape(-1, ssm_conv)
-            c_q, c_k, c_v = conv[:qk_dim], conv[qk_dim : 2 * qk_dim], conv[2 * qk_dim :]
-            c_v = reorder_v_heads_axis0(c_v, ssm_hk, ssm_hv)
-            add_f32(f"{gp}ssm_conv1d.weight", np.concatenate([c_q, c_k, c_v], axis=0))
-
-            a_log = reorder_v_heads_axis0(st.read_f32(f"{lp}linear_attn.A_log"), ssm_hk, ssm_hv)
-            add_f32(f"{gp}ssm_a", -np.exp(a_log))
-            add_f32(f"{gp}ssm_dt.bias", reorder_v_heads_axis0(st.read_f32(f"{lp}linear_attn.dt_bias"), ssm_hk, ssm_hv))
-            add_f32(f"{gp}ssm_norm.weight", st.read_f32(f"{lp}linear_attn.norm.weight"))
-        else:
-            add_dense(f"{gp}attn_q.weight", st.read_f32(f"{lp}self_attn.q_proj.weight"))
-            add_dense(f"{gp}attn_k.weight", st.read_f32(f"{lp}self_attn.k_proj.weight"))
-            add_dense(f"{gp}attn_v.weight", st.read_f32(f"{lp}self_attn.v_proj.weight"))
-            add_dense(f"{gp}attn_output.weight", st.read_f32(f"{lp}self_attn.o_proj.weight"))
-            add_f32(f"{gp}attn_q_norm.weight", st.read_f32(f"{lp}self_attn.q_norm.weight") + 1.0)
-            add_f32(f"{gp}attn_k_norm.weight", st.read_f32(f"{lp}self_attn.k_norm.weight") + 1.0)
-            iqk = st.read_bf16_u16(f"{lp}self_attn.indexer.index_qk_proj.weight")
-            add_bf16_raw(f"{gp}indexer.q_proj.weight", iqk[:512])
-            add_bf16_raw(f"{gp}indexer.k_proj.weight", iqk[512:])
-            add_f32(f"{gp}indexer.q_norm.weight", st.read_f32(f"{lp}self_attn.indexer.q_layernorm.weight") + 1.0)
-            add_f32(f"{gp}indexer.k_norm.weight", st.read_f32(f"{lp}self_attn.indexer.k_layernorm.weight") + 1.0)
-
-        # PLE layer dense weights
-        if i == ple_layer:
-            add_f16(f"{gp}ple_conv1d.weight", st.read_f32(f"{lp}ple.conv1d.weight").reshape(-1, 4))
-            add_bf16_raw(f"{gp}ple_key.weight", st.read_bf16_u16(f"{lp}ple.key_proj.weight"))
-            add_bf16_raw(f"{gp}ple_value.weight", st.read_bf16_u16(f"{lp}ple.value_proj.weight"))
-            add_f32(f"{gp}ple_norm_conv.weight", st.read_f32(f"{lp}ple.norm_conv.weight") + 1.0)
-            add_f32(f"{gp}ple_norm_key.weight", st.read_f32(f"{lp}ple.norm_key.weight") + 1.0)
-            add_f32(f"{gp}ple_norm_query.weight", st.read_f32(f"{lp}ple.norm_query.weight") + 1.0)
-
+        # Full QSA attention + indexer
+        add_dense(f"{gp}attn_q.weight", st.read_f32(f"{lp}self_attn.q_proj.weight"))
+        add_dense(f"{gp}attn_k.weight", st.read_f32(f"{lp}self_attn.k_proj.weight"))
+        add_dense(f"{gp}attn_v.weight", st.read_f32(f"{lp}self_attn.v_proj.weight"))
+        add_dense(f"{gp}attn_output.weight", st.read_f32(f"{lp}self_attn.o_proj.weight"))
+        add_f32(f"{gp}attn_q_norm.weight", st.read_f32(f"{lp}self_attn.q_norm.weight") + 1.0)
+        add_f32(f"{gp}attn_k_norm.weight", st.read_f32(f"{lp}self_attn.k_norm.weight") + 1.0)
+        iqk = st.read_bf16_u16(f"{lp}self_attn.indexer.index_qk_proj.weight")
+        add_bf16_raw(f"{gp}indexer.q_proj.weight", iqk[:512])
+        add_bf16_raw(f"{gp}indexer.k_proj.weight", iqk[512:])
+        add_f32(f"{gp}indexer.q_norm.weight", st.read_f32(f"{lp}self_attn.indexer.q_layernorm.weight") + 1.0)
+        add_f32(f"{gp}indexer.k_norm.weight", st.read_f32(f"{lp}self_attn.indexer.k_layernorm.weight") + 1.0)
         # Router & shared expert
         add_f32(f"{gp}ffn_gate_inp.weight", st.read_f32(f"{lp}mlp.gate.weight"))
         add_f32(f"{gp}ffn_gate_inp_shexp.weight", st.read_f32(f"{lp}mlp.shared_expert_gate.weight").reshape(-1))
         add_dense(f"{gp}ffn_gate_shexp.weight", st.read_f32(f"{lp}mlp.shared_expert.gate_proj.weight"))
         add_dense(f"{gp}ffn_up_shexp.weight", st.read_f32(f"{lp}mlp.shared_expert.up_proj.weight"))
         add_dense(f"{gp}ffn_down_shexp.weight", st.read_f32(f"{lp}mlp.shared_expert.down_proj.weight"))
+        # Routed MoE experts -> NVFP4 (handle fused BF16 gate_up_proj/down_proj OR per-expert keys)
+        row_bytes_gu = hidden // 2 + hidden // 16
+        row_bytes_dn = moe_inter // 2 + moe_inter // 16
+        g_packed = np.empty((n_experts, moe_inter, row_bytes_gu), dtype=np.int8)
+        u_packed = np.empty((n_experts, moe_inter, row_bytes_gu), dtype=np.int8)
+        d_packed = np.empty((n_experts, hidden, row_bytes_dn), dtype=np.int8)
+        g_sc2 = np.empty((n_experts,), dtype=np.float32)
+        u_sc2 = np.empty((n_experts,), dtype=np.float32)
+        d_sc2 = np.empty((n_experts,), dtype=np.float32)
+        if st.has(f"{lp}mlp.experts.gate_up_proj"):
+            gu_all = st.read_f32(f"{lp}mlp.experts.gate_up_proj")  # [n_experts, 2*moe_inter, hidden]
+            dn_all = st.read_f32(f"{lp}mlp.experts.down_proj")     # [n_experts, hidden, moe_inter]
+            assert gu_all.shape == (n_experts, 2 * moe_inter, hidden), f"Unexpected MTP gate_up shape {gu_all.shape}"
+            assert dn_all.shape == (n_experts, hidden, moe_inter), f"Unexpected MTP down shape {dn_all.shape}"
+            for e in range(n_experts):
+                nib, sc, sc2 = quantize_nvfp4_matrix(gu_all[e, :moe_inter, :])
+                g_packed[e] = pack_nvfp4_expert_planar(nib, sc)
+                g_sc2[e] = sc2
+                nib, sc, sc2 = quantize_nvfp4_matrix(gu_all[e, moe_inter:, :])
+                u_packed[e] = pack_nvfp4_expert_planar(nib, sc)
+                u_sc2[e] = sc2
+                nib, sc, sc2 = quantize_nvfp4_matrix(dn_all[e])
+                d_packed[e] = pack_nvfp4_expert_planar(nib, sc)
+                d_sc2[e] = sc2
+            del gu_all, dn_all
+        else:
+            for e in range(n_experts):
+                for proj, packed_arr, sc2_arr in [
+                    ("gate_proj", g_packed, g_sc2),
+                    ("up_proj", u_packed, u_sc2),
+                    ("down_proj", d_packed, d_sc2),
+                ]:
+                    k_base = f"{lp}mlp.experts.{e}.{proj}"
+                    if st.has(f"{k_base}.weight_scale"):
+                        _, _, nib = st.read_raw(f"{k_base}.weight")
+                        _, _, sc = st.read_raw(f"{k_base}.weight_scale")
+                        _, _, sc2 = st.read_raw(f"{k_base}.weight_scale_2")
+                        packed_arr[e] = pack_nvfp4_expert_planar(nib, sc)
+                        sc2_arr[e] = float(sc2.reshape(-1)[0])
+                    else:
+                        wf = st.read_f32(f"{k_base}.weight")
+                        nib, sc, sc2 = quantize_nvfp4_matrix(wf)
+                        packed_arr[e] = pack_nvfp4_expert_planar(nib, sc)
+                        sc2_arr[e] = sc2
+        w.add_tensor(f"{gp}ffn_gate_exps.weight", g_packed)
+        w.add_tensor(f"{gp}ffn_gate_exps.scale2", g_sc2)
+        w.add_tensor(f"{gp}ffn_up_exps.weight", u_packed)
+        w.add_tensor(f"{gp}ffn_up_exps.scale2", u_sc2)
+        w.add_tensor(f"{gp}ffn_down_exps.weight", d_packed)
+        w.add_tensor(f"{gp}ffn_down_exps.scale2", d_sc2)
+        added_count += 6
 
-        # Routed MoE experts (NVFP4!)
-        add_nvfp4_experts(i, "gate_proj", "ffn_gate_exps", moe_inter, hidden)
-        add_nvfp4_experts(i, "up_proj", "ffn_up_exps", moe_inter, hidden)
-        add_nvfp4_experts(i, "down_proj", "ffn_down_exps", hidden, moe_inter)
+    if not a.mtp_only:
+        # 1. Global tensors
+        print("[convert_to_nvfp4] processing embeddings & output_hc ...", flush=True)
+        add_dense("token_embd.weight", st.read_f32(f"{prefix}embed_tokens.weight"), quant=(a.embed_quant or a.dense_quant))
+        lm_head_key = "lm_head.weight" if st.has("lm_head.weight") else f"{prefix}embed_tokens.weight"
+        add_dense("output.weight", st.read_f32(lm_head_key), quant=a.lm_head_quant)
+        add_f32("output_hc_norm.weight", st.read_f32(f"{prefix}hyper_connection_mixer.hc_norm.weight") + 1.0)
+        add_dense("output_hc_down.weight", st.read_f32(f"{prefix}hyper_connection_mixer.input_mix_weight_down.weight"))
+        add_dense("output_hc_up.weight", st.read_f32(f"{prefix}hyper_connection_mixer.input_mix_weight_up.weight"))
 
-        if (i + 1) % 8 == 0 or i == n_layers - 1:
-            print(f"[convert_to_nvfp4] layer {i + 1}/{n_layers} packed ({added_count}/{shard1_tensors} tensors)", flush=True)
+        # 2. Layers
+        for i in range(n_layers):
+            lp = f"{prefix}layers.{i}."
+            gp = f"blk.{i}."
+            # Hyper connections
+            for hc_hf, hc_gg in [("attn_hyper_connection", "hc_attn"), ("mlp_hyper_connection", "hc_ffn")]:
+                add_f32(f"{gp}{hc_gg}_norm.weight", st.read_f32(f"{lp}{hc_hf}.hc_norm.weight") + 1.0)
+                down = st.read_f32(f"{lp}{hc_hf}.input_mix_weight_down.weight")
+                inj = st.read_f32(f"{lp}{hc_hf}.block_inject_weight.weight")
+                add_dense(f"{gp}{hc_gg}_down_inject.weight", np.concatenate([down, inj], axis=0))
+                add_dense(f"{gp}{hc_gg}_up.weight", st.read_f32(f"{lp}{hc_hf}.input_mix_weight_up.weight"))
+
+            # Attention or GDN
+            if recurrent_layers[i]:
+                qkv = st.read_f32(f"{lp}linear_attn.in_proj_qkv.weight")
+                qk_dim = ssm_hk * ssm_state
+                q_w, k_w, v_w = qkv[:qk_dim], qkv[qk_dim : 2 * qk_dim], qkv[2 * qk_dim :]
+                v_w = reorder_v_heads_axis0(v_w, ssm_hk, ssm_hv)
+                z_w = reorder_v_heads_axis0(st.read_f32(f"{lp}linear_attn.in_proj_z.weight"), ssm_hk, ssm_hv)
+                add_dense(f"{gp}attn_qkv_gate.weight", np.concatenate([q_w, k_w, v_w, z_w], axis=0))
+
+                out_w = reorder_v_heads_axis1(st.read_f32(f"{lp}linear_attn.out_proj.weight"), ssm_hk, ssm_hv)
+                add_dense(f"{gp}ssm_out.weight", out_w)
+
+                b_w = reorder_v_heads_axis0(st.read_f32(f"{lp}linear_attn.in_proj_b.weight"), ssm_hk, ssm_hv)
+                a_w = reorder_v_heads_axis0(st.read_f32(f"{lp}linear_attn.in_proj_a.weight"), ssm_hk, ssm_hv)
+                add_dense(f"{gp}ssm_beta_alpha.weight", np.concatenate([b_w, a_w], axis=0))
+
+                conv = st.read_f32(f"{lp}linear_attn.conv1d.weight").reshape(-1, ssm_conv)
+                c_q, c_k, c_v = conv[:qk_dim], conv[qk_dim : 2 * qk_dim], conv[2 * qk_dim :]
+                c_v = reorder_v_heads_axis0(c_v, ssm_hk, ssm_hv)
+                add_f32(f"{gp}ssm_conv1d.weight", np.concatenate([c_q, c_k, c_v], axis=0))
+
+                a_log = reorder_v_heads_axis0(st.read_f32(f"{lp}linear_attn.A_log"), ssm_hk, ssm_hv)
+                add_f32(f"{gp}ssm_a", -np.exp(a_log))
+                add_f32(f"{gp}ssm_dt.bias", reorder_v_heads_axis0(st.read_f32(f"{lp}linear_attn.dt_bias"), ssm_hk, ssm_hv))
+                add_f32(f"{gp}ssm_norm.weight", st.read_f32(f"{lp}linear_attn.norm.weight"))
+            else:
+                add_dense(f"{gp}attn_q.weight", st.read_f32(f"{lp}self_attn.q_proj.weight"))
+                add_dense(f"{gp}attn_k.weight", st.read_f32(f"{lp}self_attn.k_proj.weight"))
+                add_dense(f"{gp}attn_v.weight", st.read_f32(f"{lp}self_attn.v_proj.weight"))
+                add_dense(f"{gp}attn_output.weight", st.read_f32(f"{lp}self_attn.o_proj.weight"))
+                add_f32(f"{gp}attn_q_norm.weight", st.read_f32(f"{lp}self_attn.q_norm.weight") + 1.0)
+                add_f32(f"{gp}attn_k_norm.weight", st.read_f32(f"{lp}self_attn.k_norm.weight") + 1.0)
+                iqk = st.read_bf16_u16(f"{lp}self_attn.indexer.index_qk_proj.weight")
+                add_bf16_raw(f"{gp}indexer.q_proj.weight", iqk[:512])
+                add_bf16_raw(f"{gp}indexer.k_proj.weight", iqk[512:])
+                add_f32(f"{gp}indexer.q_norm.weight", st.read_f32(f"{lp}self_attn.indexer.q_layernorm.weight") + 1.0)
+                add_f32(f"{gp}indexer.k_norm.weight", st.read_f32(f"{lp}self_attn.indexer.k_layernorm.weight") + 1.0)
+
+            # PLE layer dense weights
+            if i == ple_layer:
+                add_f16(f"{gp}ple_conv1d.weight", st.read_f32(f"{lp}ple.conv1d.weight").reshape(-1, 4))
+                add_bf16_raw(f"{gp}ple_key.weight", st.read_bf16_u16(f"{lp}ple.key_proj.weight"))
+                add_bf16_raw(f"{gp}ple_value.weight", st.read_bf16_u16(f"{lp}ple.value_proj.weight"))
+                add_f32(f"{gp}ple_norm_conv.weight", st.read_f32(f"{lp}ple.norm_conv.weight") + 1.0)
+                add_f32(f"{gp}ple_norm_key.weight", st.read_f32(f"{lp}ple.norm_key.weight") + 1.0)
+                add_f32(f"{gp}ple_norm_query.weight", st.read_f32(f"{lp}ple.norm_query.weight") + 1.0)
+
+            # Router & shared expert
+            add_f32(f"{gp}ffn_gate_inp.weight", st.read_f32(f"{lp}mlp.gate.weight"))
+            add_f32(f"{gp}ffn_gate_inp_shexp.weight", st.read_f32(f"{lp}mlp.shared_expert_gate.weight").reshape(-1))
+            add_dense(f"{gp}ffn_gate_shexp.weight", st.read_f32(f"{lp}mlp.shared_expert.gate_proj.weight"))
+            add_dense(f"{gp}ffn_up_shexp.weight", st.read_f32(f"{lp}mlp.shared_expert.up_proj.weight"))
+            add_dense(f"{gp}ffn_down_shexp.weight", st.read_f32(f"{lp}mlp.shared_expert.down_proj.weight"))
+
+            # Routed MoE experts (NVFP4!)
+            add_nvfp4_experts(i, "gate_proj", "ffn_gate_exps", moe_inter, hidden)
+            add_nvfp4_experts(i, "up_proj", "ffn_up_exps", moe_inter, hidden)
+            add_nvfp4_experts(i, "down_proj", "ffn_down_exps", hidden, moe_inter)
+
+            if (i + 1) % 8 == 0 or i == n_layers - 1:
+                print(f"[convert_to_nvfp4] layer {i + 1}/{n_layers} packed ({added_count}/{shard1_tensors} tensors)", flush=True)
+
+
+    if include_mtp:
+        add_mtp_block(n_layers)
 
     assert added_count == shard1_tensors, f"Tensor count mismatch: {added_count} != {shard1_tensors}"
     print(f"[convert_to_nvfp4] writing shard 1 -> {out1} ...", flush=True)
@@ -644,7 +772,9 @@ def main():
     gc.collect()
 
     # 3. Shard 2: PLE embedding table
-    if a.reuse_ple_shard:
+    if a.mtp_only:
+        pass
+    elif a.reuse_ple_shard:
         if out2.exists() or out2.is_symlink():
             out2.unlink()
         os.symlink(str(a.reuse_ple_shard.resolve()), str(out2))

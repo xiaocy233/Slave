@@ -1,5 +1,6 @@
 #pragma once
 #include "ggml.h"
+#include "ggml-backend.h"
 #include <cuda_runtime_api.h>
 #include <cstring>
 #include <cstdint>
@@ -41,6 +42,7 @@ extern "C" {
 void *qwenedge_cuda_active_cublas_handle(void);
 void *qwenedge_cuda_pool_alloc(size_t size, size_t *actual_size);
 void  qwenedge_cuda_pool_free(void *ptr, size_t actual_size);
+void  qwenedge_cuda_reset_pool(ggml_backend_t backend);
 }
 
 inline void qwenedge_cuda_attach(ggml_tensor *t, void (*fn)(ggml_tensor *, cudaStream_t, void *),

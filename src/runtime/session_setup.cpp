@@ -243,12 +243,21 @@ void Session::State::configure_target() {
     if (!o.prefill_rows_explicit && cuda_hc_gpu && (o.prefill_rows == 0 || o.prefill_rows == 2048)) {
         const bool all_res = cuda_experts_fit_gpu(o, model, expert_budget);
         if (all_res) {
+            size_t cur_free = 0, cur_total = 0;
+            uint64_t avail_after_backbone = expert_budget.initial_free;
+            if (cudaMemGetInfo(&cur_free, &cur_total) == cudaSuccess && cur_free > 0) {
+                avail_after_backbone = std::min<uint64_t>(avail_after_backbone, uint64_t(cur_free));
+            }
             const uint64_t base_need = cuda_total_expert_bytes(model) + cuda_full_kv_bytes(o, model);
-            const uint64_t need_16k = base_need + (8ull << 30);
-            const uint64_t need_8k  = base_need + (6ull << 30);
-            if (o.context >= 16384 && expert_budget.initial_free >= need_16k)
+            // Reserve room for draft weights + non-KV state + CUDA reserve + prefill graph.
+            const bool likely_mtp = (!o.draft.empty() || model.dimensions.mtp_blocks > 0) &&
+                (o.draft.empty() || (o.draft.find("dflash") == std::string::npos && o.draft.find("DFlash") == std::string::npos));
+            const uint64_t mtp_extra = likely_mtp ? (2200ull << 20) : 0ull;
+            const uint64_t need_16k = base_need + (5200ull << 20) + mtp_extra;
+            const uint64_t need_8k  = base_need + (3400ull << 20) + mtp_extra;
+            if (o.context >= 16384 && avail_after_backbone >= need_16k)
                 o.prefill_rows = 16384;
-            else if (o.context >= 16384 && expert_budget.initial_free >= need_8k)
+            else if (o.context >= 16384 && avail_after_backbone >= need_8k)
                 o.prefill_rows = 8192;
             else if (o.context >= 4096)
                 o.prefill_rows = 4096;
@@ -295,7 +304,22 @@ Weights *Session::State::load_draft(std::vector<int> &taps) {
     if (!draft_weights) return nullptr;
     validate_draft(model, *draft_weights, vocab.size(), devices.backend());
     mtp = !draft_weights->architecture.feature_draft();
-    if (mtp) return draft_weights;
+    if (mtp) {
+#ifdef QWENEDGE_HAS_CUDA
+        if (devices.gpu && o.width < 0 && model.architecture.graph == BlockGraph::HyperConnection) {
+            width = 3;
+        }
+        if (devices.gpu && drafter) {
+            std::vector<Tensor *> i8_cands;
+            for (const auto &kv : drafter->by_name) {
+                if (!drafter->projections.count(kv.second)) i8_cands.push_back(kv.second);
+            }
+            for (const auto &kv : drafter->projections) i8_cands.push_back(kv.second.matrix);
+            dense_int8_repack_batch(i8_cands, drafter->int8_repacked);
+        }
+#endif
+        return draft_weights;
+    }
     const bool df2 = draft_weights->architecture.dflash2();
     if (o.width < 0 && devices.gpu && (mixed || resident_round(model))) {
         width = df2 ? (devices.backend() == Backend::Metal ? 7 : 6) : devices.backend() == Backend::Metal ? 2 : 5;
@@ -514,8 +538,8 @@ KvBudget Session::State::plan_kv(const Weights *draft_weights) {
         int qsa_layers = 0;
         for (int i = 0; i < target_shape.layers; ++i)
             if (!target_shape.recurrent[i] && target_shape.qsa_ratio(i) > 0) ++qsa_layers;
-        if (mtp) {
-            const Shape mtp_shape(model, true);
+        if (mtp && draft_weights) {
+            const Shape mtp_shape(*draft_weights, true);
             for (int i = 0; i < mtp_shape.layers; ++i)
                 if (!mtp_shape.recurrent[i] && mtp_shape.qsa_ratio(i) > 0) ++qsa_layers;
         }
@@ -544,7 +568,7 @@ KvBudget Session::State::plan_kv(const Weights *draft_weights) {
             const size_t total_w = model.device_weight_bytes();
             const size_t dev_w = model.allocated_device_bytes();
             plan_in.host_model_weight_bytes = total_w > dev_w ? uint64_t(total_w - dev_w) : 0ull;
-            plan_in.total_layers = target_shape.layers + (mtp ? model.dimensions.mtp_blocks : 0);
+            plan_in.total_layers = target_shape.layers + (mtp && draft_weights ? draft_weights->dimensions.mtp_blocks : 0);
             plan_in.qsa_layers = qsa_layers;
             plan_in.kv_row_bytes = qsa_kv_row_bytes(target_shape.head_dim, target_shape.kv_heads, o.kv_format);
             plan_in.context = o.context;
@@ -715,10 +739,11 @@ void Session::State::configure_vocabulary(const Weights *draft_weights) {
             const int default_tiles = is_dflash2 ? 224 : 288;
             model.mtp_vocab_tiles = std::min<int>(default_tiles, int(v->ne[1] / model.mtp_tile_width));
 #else
-            // On CUDA greedy Q8_0 heads (K=2048/2560), DFlash2 uses the exact 2-pass Q80P full-vocab
-            // top-16 kernel directly, avoiding target tile screening and logit writeback.
+            // On CUDA greedy Q8_0 heads (K=2048/2560), DFlash2 & Qwen4Exp MTP use the exact 2-pass Q80P
+            // full-vocab argmax/top-16 kernel directly, avoiding target tile screening and subset drops.
             const bool fused_q80p_dflash =
-                is_dflash2 && !mtp && !o.sampling.needs_logits() &&
+                (is_dflash2 || (mtp && model.architecture.graph == BlockGraph::HyperConnection)) &&
+                !o.sampling.needs_logits() &&
                 v->type == GGML_TYPE_Q8_0 && (v->ne[0] == 2048 || v->ne[0] == 2560) && v->ne[1] >= 49152;
             if (!fused_q80p_dflash) {
                 constexpr int default_tiles = 256;
@@ -913,11 +938,20 @@ Session::State::State(const GenerationOptions &options, const qwenedge_callbacks
                           .host_layers = target_host_kv,
                           .kv_ssd = kv_ssd,
                           .kv_format = o.kv_format,
-                          .kv_gpu_mb = o.kv_gpu_mb,
+                          .kv_gpu_mb = [&]() {
+                              if (o.kv_gpu_mb <= 0 || !mtp || !draft_weights) return o.kv_gpu_mb;
+                              const Shape ts(model), ds(*draft_weights, true);
+                              int tq = 0, dq = 0;
+                              for (int i = 0; i < ts.layers; ++i)
+                                  if (!ts.recurrent[i] && ts.qsa_ratio(i) > 0) ++tq;
+                              for (int i = 0; i < ds.layers; ++i)
+                                  if (!ds.recurrent[i] && ds.qsa_ratio(i) > 0) ++dq;
+                              return (tq > 0 && dq > 0) ? std::max(1, (o.kv_gpu_mb * tq) / (tq + dq)) : o.kv_gpu_mb;
+                          }(),
                           .kv_host_mb = o.kv_host_mb,
                           .taps = taps,
                           .capture_final = mtp,
-                          .capture_decode = draft_weights && draft_weights->architecture.dflash2(),
+                          .capture_decode = draft_weights && (draft_weights->architecture.dflash2() || mtp),
                           .capture_hc_mean = draft_weights && draft_weights->architecture.hc_mean_capture,
                           .tree_verification = tree_dflash,
                           .experts = split.get()};
@@ -1079,7 +1113,6 @@ Session::State::RoundModes Session::State::round_modes(const Experts *experts) c
     bool joined_mtp = false;
 #ifdef QWENEDGE_HAS_CUDA
     joined_mtp = mtp && split_active && experts->resident_slots() > 0 && !cb.place &&
-                 experts->resident_slots() < model.dimensions.experts &&
                  (model.architecture.graph == BlockGraph::Hybrid || q4_proposal);
 #endif
     const bool joined_dflash2 =

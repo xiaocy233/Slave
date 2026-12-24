@@ -536,31 +536,37 @@ __global__ void bf16_rows_mv(const __nv_bfloat162 *w, const float2 *x, float *ou
 
 void launch_q8_rows(Tensor *out, cudaStream_t stream, void *) {
     const auto *weight = out->src[0];
-    const int blocks = int(weight->ne[0] / 32), rows = int(weight->ne[1]), nt = int(out->ne[1]);
-    auto launch = [&]<int N>() {
-        const size_t shared = size_t(nt) * blocks * sizeof(block_q8_1);
-        if (shared <= 49152) {
-            const int threads = rows <= 512 ? 64 : rows < 2048 ? 128 : 256;
-            const int per_block = threads / 32;
-            q8_small_rows<N><<<(rows + per_block - 1) / per_block, threads, shared, stream>>>(
-                static_cast<const block_q8_0 *>(weight->data), static_cast<const block_q8_1 *>(out->src[1]->data),
-                static_cast<float *>(out->data), blocks, rows);
-        } else {
-            q8_staged_rows<N><<<(rows + 3) / 4, 128, 0, stream>>>(
-                static_cast<const block_q8_0 *>(weight->data), static_cast<const block_q8_1 *>(out->src[1]->data),
-                static_cast<float *>(out->data), blocks, rows);
+    const int blocks = int(weight->ne[0] / 32), rows = int(weight->ne[1]), total_nt = int(out->ne[1]);
+    const auto *w_ptr = static_cast<const block_q8_0 *>(weight->data);
+    const auto *x_base = static_cast<const block_q8_1 *>(out->src[1]->data);
+    auto *y_base = static_cast<float *>(out->data);
+    for (int t0 = 0; t0 < total_nt; t0 += 8) {
+        const int nt = std::min(8, total_nt - t0);
+        const auto *x_ptr = x_base + size_t(t0) * blocks;
+        auto *y_ptr = y_base + size_t(t0) * rows;
+        auto launch = [&]<int N>() {
+            const size_t shared = size_t(N) * blocks * sizeof(block_q8_1);
+            if (shared <= 49152) {
+                const int threads = rows <= 512 ? 64 : rows < 2048 ? 128 : 256;
+                const int per_block = threads / 32;
+                q8_small_rows<N><<<(rows + per_block - 1) / per_block, threads, shared, stream>>>(
+                    w_ptr, x_ptr, y_ptr, blocks, rows);
+            } else {
+                q8_staged_rows<N><<<(rows + 3) / 4, 128, 0, stream>>>(
+                    w_ptr, x_ptr, y_ptr, blocks, rows);
+            }
+        };
+        switch (nt) {
+        case 1: launch.template operator()<1>(); break;
+        case 2: launch.template operator()<2>(); break;
+        case 3: launch.template operator()<3>(); break;
+        case 4: launch.template operator()<4>(); break;
+        case 5: launch.template operator()<5>(); break;
+        case 6: launch.template operator()<6>(); break;
+        case 7: launch.template operator()<7>(); break;
+        case 8: launch.template operator()<8>(); break;
+        default: GGML_ABORT("Unsupported Q8 verification row count");
         }
-    };
-    switch (nt) {
-    case 1: launch.template operator()<1>(); break;
-    case 2: launch.template operator()<2>(); break;
-    case 3: launch.template operator()<3>(); break;
-    case 4: launch.template operator()<4>(); break;
-    case 5: launch.template operator()<5>(); break;
-    case 6: launch.template operator()<6>(); break;
-    case 7: launch.template operator()<7>(); break;
-    case 8: launch.template operator()<8>(); break;
-    default: GGML_ABORT("Unsupported Q8 verification row count");
     }
     check(cudaPeekAtLastError());
 }
@@ -1210,6 +1216,8 @@ KernelChoice calibrate_indexed_head(Tensor *t) {
 bool dense_int8_eligible(const Tensor *w) {
     if (!w || w->type != GGML_TYPE_Q8_0 || w->view_src || !w->buffer || ggml_backend_buffer_is_host(w->buffer))
         return false;
+    // nextn.eh_proj concatenates [fc_embedding | fc_hidden] (~25x row-max ratio); keep exact Q8_0 block-32.
+    if (std::strstr(w->name, "nextn.eh_proj") != nullptr) return false;
     if (!ggml_is_contiguous(w) || !ggml_is_matrix(w)) return false;
     if ((w->ne[0] % 64) != 0 || w->ne[0] < 128 || w->ne[1] > 32768 || (w->ne[1] % 4) != 0) return false;
     return int8_weight_bytes(int(w->ne[1]), int(w->ne[0])) <= ggml_nbytes(w);
@@ -2545,10 +2553,10 @@ void q80p_ensure_repacked(Tensor *weight) {
     }
 }
 
-void q80p_ensure_proxy2(Tensor *weight) {
+void q80p_ensure_proxy2(Tensor *weight, size_t min_headroom) {
     if (weight && weight->type == GGML_TYPE_Q8_0 && weight->data &&
         (weight->ne[0] == 2048 || weight->ne[0] == 2560) && weight->ne[1] >= 65536) {
-        q80p::ensure_proxy2(weight->data, int(weight->ne[1]), int(weight->ne[0] / 32));
+        q80p::ensure_proxy2(weight->data, int(weight->ne[1]), int(weight->ne[0] / 32), min_headroom);
     }
 }
 

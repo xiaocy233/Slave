@@ -1,5 +1,6 @@
 #include "session_state.hpp"
 #ifdef QWENEDGE_HAS_CUDA
+#include "backend/cuda/dispatch.hpp"
 #include "backend/cuda/linear/dense.hpp"
 #include "backend/cuda/moe/gpu_moe.hpp"
 #include <cuda_runtime.h>
@@ -29,7 +30,9 @@ int Session::State::serial_prefill_rows(bool split_active, bool q4_graph, bool q
 
 #ifdef QWENEDGE_HAS_CUDA
 bool Session::State::releases_mtp_cache(int new_rows) const {
-    return new_rows >= kDualPrefillThreshold && (grow_q4_context || kv_ssd) && mtp && model.mtp_cache;
+    const auto &mc = draft_mtp_cache();
+    return new_rows >= kDualPrefillThreshold && mtp && mc &&
+           (grow_q4_context || kv_ssd || model.dimensions.experts > 256);
 }
 #endif
 
@@ -195,7 +198,7 @@ ExpertWorkspace Session::State::measure_expert_graphs(Experts *ex,
     }
 #ifdef QWENEDGE_HAS_CUDA
     if (releases_mtp_cache(o.context)) {
-        bytes.mtp_released = model.mtp_cache->releasable_bytes();
+        bytes.mtp_released = draft_mtp_cache()->releasable_bytes();
         const int short_rows = std::min(rows, kDualPrefillThreshold - 1);
         bytes.short_prefill = add_bytes(short_rows == rows ? bytes.prefill : prefill_graph(short_rows), bytes.decode);
         // Releasing the draft weights clears old decode plans. Injecting deferred
@@ -335,12 +338,26 @@ int Session::State::prepare_prefill(int prompt, int limit) {
 #endif
 #endif
 #ifdef QWENEDGE_HAS_CUDA
+    if (devices.gpu) {
+        const bool need_feat_grow =
+            target->memory.cur_feature_rows > 0 &&
+            target->memory.cur_feature_rows < target->memory.prefill_feature_rows &&
+            total_new_rows > target->memory.cur_feature_rows;
+        if (split && (total_new_rows > 64 || need_feat_grow)) {
+            release_plans();
+            split->shrink_for_prefill();
+        }
+        if (need_feat_grow) {
+            release_plans();
+            target->memory.resize_features(devices, target->memory.prefill_feature_rows);
+        }
+    }
     if (split && releases_mtp_cache(total_new_rows)) {
         // Prompt processing seeds the draft KV without invoking its routed FFN.
         ggml_backend_synchronize(devices.fast());
         release_plans();
-        resume_draft_slots = model.mtp_cache->capacity();
-        model.mtp_cache->resize(0);
+        resume_draft_slots = draft_mtp_cache()->capacity();
+        draft_mtp_cache()->resize(0);
     }
 #endif
     if (grow_q4_context)
@@ -366,15 +383,30 @@ void Session::State::prepare_decode(int end, const RoundModes &modes, int resume
     }
 #ifdef QWENEDGE_HAS_CUDA
     if (split && devices.gpu && !split->fully_resident()) {
-        split->expand_for_decode();
+        target->release_prefill_plans();
+        if (draft) draft->release_prefill_plans();
+        const int dec_feat_rows = std::max(width + 1, 16);
+        if (deferred_rows == 0 && target->memory.cur_feature_rows > dec_feat_rows) {
+            release_plans();
+            target->memory.resize_features(devices, dec_feat_rows);
+        }
+        qwenedge_cuda_reset_pool(devices.fast());
+        const bool need_proxy2 = !o.sampling.needs_logits() && model.output_weight() &&
+                                 !native::q80p_has_proxy2(model.output_weight());
+        const size_t proxy2_reserve = need_proxy2 ? (192ull << 20) : 0;
+        const bool was_full = split->fully_resident();
+        if (split->expand_for_decode(proxy2_reserve) && !was_full && split->fully_resident()) {
+            release_plans();
+        }
     }
-    if (devices.gpu && (!split || split->fully_resident()) && !o.sampling.needs_logits()) {
+    if (devices.gpu && !o.sampling.needs_logits()) {
         if (auto *head = model.output_weight(); head && !native::q80p_has_proxy2(head)) {
             size_t free_b = 0, total_b = 0;
-            if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && free_b < (900ull << 20)) {
+            if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && free_b < (512ull << 20)) {
                 target->release_prefill_plans();
+                qwenedge_cuda_reset_pool(devices.fast());
             }
-            native::q80p_ensure_proxy2(head);
+            native::q80p_ensure_proxy2(head, 128ull << 20);
         }
     }
 #endif
@@ -453,6 +485,37 @@ void Session::State::prepare_decode(int end, const RoundModes &modes, int resume
             const size_t io_headroom = std::min(kv_ssd->decode_io_headroom(), io_cap);
             extra_state_bytes = native::add_bytes(extra_state_bytes, io_headroom);
         }
+#ifdef QWENEDGE_HAS_CUDA
+        if (resume_draft_slots) {
+            // Release prefill graph arenas and restore MTP expert cache BEFORE target decode expansion
+            // so expand_for_decode sees exact remaining VRAM and MTP cache never hits std::bad_alloc.
+            // When target already holds >=50% resident slots (deep in the Zipf tail), full MTP residency
+            // eliminates per-step fill_draft_routes PCIe copies (>10x higher ROI than ~5 tail target slots).
+            ggml_backend_synchronize(devices.fast());
+            target->release_prefill_plans();
+            if (draft) draft->release_prefill_plans();
+            qwenedge_cuda_reset_pool(devices.fast());
+            if (const auto &mc = draft_mtp_cache()) {
+                int req = resume_draft_slots;
+                size_t free_b = 0, total_b = 0;
+                constexpr size_t decode_margin = 96ull << 20;
+                if (split->resident_slots() * 2 >= model.dimensions.experts &&
+                    mc->max_capacity() > req && mc->expert_bytes() > 0 &&
+                    cudaMemGetInfo(&free_b, &total_b) == cudaSuccess &&
+                    free_b >= size_t(mc->max_capacity()) * mc->expert_bytes() + decode_margin) {
+                    req = mc->max_capacity();
+                }
+                while (req >= 16) {
+                    try {
+                        mc->resize(req);
+                        break;
+                    } catch (const std::bad_alloc &) {
+                        req = req > resume_draft_slots ? resume_draft_slots : std::max(16, req / 2);
+                    }
+                }
+            }
+        }
+#endif
         if (split->expand_for_decode(extra_state_bytes) || kv_resized) {
             release_plans();
         }
@@ -460,10 +523,46 @@ void Session::State::prepare_decode(int end, const RoundModes &modes, int resume
 #endif
 #ifdef QWENEDGE_HAS_CUDA
     if (resume_draft_slots) {
+        const auto &mc = draft_mtp_cache();
         ggml_backend_synchronize(devices.fast());
         target->release_prefill_plans();
         draft->release_prefill_plans();
-        model.mtp_cache->resize(resume_draft_slots);
+        qwenedge_cuda_reset_pool(devices.fast());
+        if (mc && mc->capacity() == 0) {
+            int req = resume_draft_slots;
+            while (req >= 16) {
+                try {
+                    mc->resize(req);
+                    break;
+                } catch (const std::bad_alloc &) {
+                    req = std::max(16, req / 2);
+                }
+            }
+        }
+        if (mc && mc->max_capacity() > mc->capacity() && mc->expert_bytes() > 0) {
+            const int prev_slots = mc->capacity();
+            size_t free_b = 0, total_b = 0;
+            if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+                const size_t avail_total = free_b + mc->releasable_bytes();
+                constexpr size_t decode_margin = 96ull << 20;
+                int want = prev_slots;
+                if (avail_total > decode_margin) {
+                    const int fit = int((avail_total - decode_margin) / mc->expert_bytes());
+                    if (fit > want) want = std::min(fit, mc->max_capacity());
+                }
+                if (want > prev_slots) {
+                    try {
+                        mc->resize(want);
+                    } catch (const std::bad_alloc &) {
+                        mc->resize(prev_slots);
+                    }
+                }
+            }
+        }
+        if (o.debug && mc) {
+            std::fprintf(stderr, "CUDA MTP expert cache: %d/%d slots (%zu MiB)\n",
+                         mc->capacity(), mc->max_capacity(), mc->releasable_bytes() >> 20);
+        }
     }
 #endif
 }

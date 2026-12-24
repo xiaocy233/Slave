@@ -260,7 +260,11 @@ void Session::State::decode(Output &output, int output_end, const RoundModes &mo
         } else if (spec_io_on && !reuse && !confidence.empty()) {
             const int max_k = int(block.size()) - 1;
             const bool streaming_moe = split && split->resident_slots() < model.dimensions.experts;
+#ifdef QWENEDGE_HAS_METAL
             const bool kv_ovf = kv_ssd && kv_ssd->metal() && position > 32768;
+#else
+            const bool kv_ovf = false;
+#endif
             if (split) split->set_kv_overflow(kv_ovf);
             size_t kept = spec_ctrl.choose_prefix(std::span<const float>(confidence).first(max_k), max_k, streaming_moe, kv_ovf);
             block.resize(1 + kept);

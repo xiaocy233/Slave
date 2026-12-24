@@ -6,6 +6,7 @@ GGML_BACKEND_API void qwenedge_cuda_prepare_prefill_blas(ggml_backend_t backend,
 GGML_BACKEND_API void *qwenedge_cuda_active_cublas_handle(void);
 GGML_BACKEND_API void *qwenedge_cuda_pool_alloc(size_t size, size_t *actual_size);
 GGML_BACKEND_API void  qwenedge_cuda_pool_free(void *ptr, size_t actual_size);
+GGML_BACKEND_API void  qwenedge_cuda_reset_pool(ggml_backend_t backend);
 }
 
 extern "C" void *qwenedge_cuda_active_cublas_handle(void) {
@@ -18,6 +19,15 @@ extern "C" void *qwenedge_cuda_pool_alloc(size_t size, size_t *actual_size) {
 extern "C" void qwenedge_cuda_pool_free(void *ptr, size_t actual_size) {
     if (g_qwenedge_active_pool && ptr)
         static_cast<ggml_cuda_pool *>(g_qwenedge_active_pool)->free(ptr, actual_size);
+}
+extern "C" void qwenedge_cuda_reset_pool(ggml_backend_t backend) {
+    if (!backend || !backend->context) return;
+    auto *ctx = static_cast<ggml_backend_cuda_context *>(backend->context);
+    ggml_cuda_set_device(ctx->device);
+    cudaDeviceSynchronize();
+    for (int s = 0; s < GGML_CUDA_MAX_STREAMS; ++s) {
+        ctx->pools[ctx->device][s].reset();
+    }
 }
 
 extern "C" void qwenedge_cuda_prepare_prefill_blas(ggml_backend_t backend, int hidden, int heads, int experts) {

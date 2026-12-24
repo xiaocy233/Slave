@@ -2,6 +2,7 @@
 #pragma once
 #include "backend/cuda/moe/nvfp4_common.cuh"
 #include "offload/dual_prefill.cuh"
+#include "offload/expert_cache.cuh"
 
 namespace qwenedge::native {
 
@@ -648,33 +649,6 @@ __global__ void __launch_bounds__(256, 2) nvfp4_dual_down_mma(
 }
 
 // ============================================================================
-__device__ __forceinline__ float nvfp4_dot_pair32_f16(uint4 nib16, uint16_t sc_pair, const __half2 *__restrict__ x16) {
-    const __half2 sc2 = nvfp4_e4m3x2_to_f16x2(sc_pair);
-    // Group 0 (bytes 0..7 -> nib16.x, nib16.y -> 8 __half2)
-    __half2 acc0 = __float2half2_rn(0.0f);
-    acc0 = __hfma2(nvfp4_e2m1x2_to_f16x2(uint8_t(nib16.x >>  0)), x16[0], acc0);
-    acc0 = __hfma2(nvfp4_e2m1x2_to_f16x2(uint8_t(nib16.x >>  8)), x16[1], acc0);
-    acc0 = __hfma2(nvfp4_e2m1x2_to_f16x2(uint8_t(nib16.x >> 16)), x16[2], acc0);
-    acc0 = __hfma2(nvfp4_e2m1x2_to_f16x2(uint8_t(nib16.x >> 24)), x16[3], acc0);
-    acc0 = __hfma2(nvfp4_e2m1x2_to_f16x2(uint8_t(nib16.y >>  0)), x16[4], acc0);
-    acc0 = __hfma2(nvfp4_e2m1x2_to_f16x2(uint8_t(nib16.y >>  8)), x16[5], acc0);
-    acc0 = __hfma2(nvfp4_e2m1x2_to_f16x2(uint8_t(nib16.y >> 16)), x16[6], acc0);
-    acc0 = __hfma2(nvfp4_e2m1x2_to_f16x2(uint8_t(nib16.y >> 24)), x16[7], acc0);
-    // Group 1 (bytes 8..15 -> nib16.z, nib16.w -> 8 __half2)
-    __half2 acc1 = __float2half2_rn(0.0f);
-    acc1 = __hfma2(nvfp4_e2m1x2_to_f16x2(uint8_t(nib16.z >>  0)), x16[8],  acc1);
-    acc1 = __hfma2(nvfp4_e2m1x2_to_f16x2(uint8_t(nib16.z >>  8)), x16[9],  acc1);
-    acc1 = __hfma2(nvfp4_e2m1x2_to_f16x2(uint8_t(nib16.z >> 16)), x16[10], acc1);
-    acc1 = __hfma2(nvfp4_e2m1x2_to_f16x2(uint8_t(nib16.z >> 24)), x16[11], acc1);
-    acc1 = __hfma2(nvfp4_e2m1x2_to_f16x2(uint8_t(nib16.w >>  0)), x16[12], acc1);
-    acc1 = __hfma2(nvfp4_e2m1x2_to_f16x2(uint8_t(nib16.w >>  8)), x16[13], acc1);
-    acc1 = __hfma2(nvfp4_e2m1x2_to_f16x2(uint8_t(nib16.w >> 16)), x16[14], acc1);
-    acc1 = __hfma2(nvfp4_e2m1x2_to_f16x2(uint8_t(nib16.w >> 24)), x16[15], acc1);
-
-    const float s0 = (__low2float(acc0) + __high2float(acc0)) * __low2float(sc2);
-    const float s1 = (__low2float(acc1) + __high2float(acc1)) * __high2float(sc2);
-    return s0 + s1;
-}
 
 // ============================================================================
 // High-ILP Direct-Register NVFP4 Decode MoE (M = 1..16, ZERO plan kernel, ZERO memset):
@@ -962,48 +936,218 @@ __global__ void __launch_bounds__(256, 4) nvfp4_decode_gate_up_v3_kernel(
     pdl_launch_dependents();
 }
 
-__global__ void __launch_bounds__(256, 4) nvfp4_decode_down_det_kernel(
+// v4: 16-lane sub-warp (16 rows/CTA), 2 experts/CTA, software-pipelined K-loop.
+// Eliminates 50% tail-lane idleness on K=2560 (K32=80=5x16) and doubles CTA parallelism on 110 SMs.
+__device__ __forceinline__ bool nvfp4_slot_is_pending(int slot, const ExpertTransfer *pending, int n_pend) {
+    for (int i = 0; i < n_pend; ++i) {
+        if (pending[i].slot == slot) return true;
+    }
+    return false;
+}
+
+__global__ void __launch_bounds__(256, 4) nvfp4_decode_gate_up_v4_kernel(
+        const char *__restrict__ gate_gpu, const char *__restrict__ up_gpu,
+        const float *__restrict__ gate_sc2, const float *__restrict__ up_sc2,
+        int K, int N, size_t expert_bytes,
+        const float *__restrict__ x,
+        const int *__restrict__ raw_ids, const int *__restrict__ active_slots,
+        int top, int k_chunks,
+        __half *__restrict__ mid_h,
+        const int *__restrict__ active_rows = nullptr,
+        const ExpertTransfer *__restrict__ pending = nullptr,
+        const int *__restrict__ pending_count = nullptr,
+        int phase = 0) {
+
+    pdl_wait();
+    const int n_pend = (phase != 0 && pending_count) ? *pending_count : 0;
+    if (phase == 2 && n_pend == 0) {
+        pdl_launch_dependents();
+        return;
+    }
+    const int tid = int(threadIdx.x);
+    const int tok = int(blockIdx.y) / k_chunks;
+    const int chunk_idx = int(blockIdx.y) - tok * k_chunks;
+    if (active_rows && tok >= max(1, *active_rows)) {
+        pdl_launch_dependents();
+        return;
+    }
+    const int k_begin = chunk_idx * 2;
+    const int k_end = min(top, k_begin + 2);
+    if (k_begin >= k_end) {
+        pdl_launch_dependents();
+        return;
+    }
+
+    int c_raw[2] = {-1, -1};
+    int c_slot[2] = {-1, -1};
+    bool any_work = false;
+    #pragma unroll
+    for (int ki = 0; ki < 2; ++ki) {
+        const int k = k_begin + ki;
+        if (k >= k_end) continue;
+        const int job = tok * top + k;
+        const int raw_exp = raw_ids[job];
+        int slot = active_slots ? active_slots[job] : raw_exp;
+        if (slot >= 0 && phase != 0 && pending && n_pend > 0) {
+            const bool is_p = nvfp4_slot_is_pending(slot, pending, n_pend);
+            if ((phase == 1) == is_p) slot = -1;
+        }
+        c_raw[ki] = raw_exp;
+        c_slot[ki] = slot;
+        if (slot >= 0) any_work = true;
+    }
+    if (!any_work) {
+        pdl_launch_dependents();
+        return;
+    }
+
+    extern __shared__ __half2 s_x[]; // K/2 __half2s
+    const float4 *x_src4 = reinterpret_cast<const float4 *>(x + size_t(tok) * K);
+    const int K4 = K >> 2;
+    for (int i = tid; i < K4; i += 256) {
+        const float4 v = x_src4[i];
+        s_x[2 * i + 0] = __floats2half2_rn(v.x, v.y);
+        s_x[2 * i + 1] = __floats2half2_rn(v.z, v.w);
+    }
+    __syncthreads();
+
+    const int sub_warp = tid >> 4; // 0..15
+    const int lane16   = tid & 15; // 0..15
+    const int row = int(blockIdx.x) * 16 + sub_warp;
+    if (row >= N) {
+        pdl_launch_dependents();
+        return;
+    }
+
+    const int K2  = K >> 1;
+    const int K32 = K >> 5;
+    const size_t row_nib = size_t(row) * K2;
+    const size_t row_sc  = size_t(N) * K2 + size_t(row) * (K >> 4);
+
+    for (int ki = 0; ki < 2; ++ki) {
+        const int slot = c_slot[ki];
+        if (slot < 0) continue;
+        const int k = k_begin + ki;
+        const int job = tok * top + k;
+        const int raw_exp = c_raw[ki];
+
+        const uint8_t *g_base = reinterpret_cast<const uint8_t *>(gate_gpu + size_t(slot) * expert_bytes);
+        const uint8_t *u_base = reinterpret_cast<const uint8_t *>(up_gpu   + size_t(slot) * expert_bytes);
+        const uint4    *g_nib = reinterpret_cast<const uint4 *>(g_base + row_nib);
+        const uint16_t *g_sc  = reinterpret_cast<const uint16_t *>(g_base + row_sc);
+        const uint4    *u_nib = reinterpret_cast<const uint4 *>(u_base + row_nib);
+        const uint16_t *u_sc  = reinterpret_cast<const uint16_t *>(u_base + row_sc);
+
+        float sum_g = 0.0f, sum_u = 0.0f;
+        uint4    gn = __ldg(g_nib + lane16);
+        uint16_t gs = __ldg(g_sc  + lane16);
+        uint4    un = __ldg(u_nib + lane16);
+        uint16_t us = __ldg(u_sc  + lane16);
+        for (int p = lane16; p < K32; p += 16) {
+            const int pn = p + 16;
+            uint4 gn_n{}, un_n{};
+            uint16_t gs_n = 0, us_n = 0;
+            if (pn < K32) {
+                gn_n = __ldg(g_nib + pn);
+                gs_n = __ldg(g_sc  + pn);
+                un_n = __ldg(u_nib + pn);
+                us_n = __ldg(u_sc  + pn);
+            }
+            const __half2 *x16 = s_x + (p << 4);
+            sum_g += nvfp4_dot_pair32_f16(gn, gs, x16);
+            sum_u += nvfp4_dot_pair32_f16(un, us, x16);
+            gn = gn_n; gs = gs_n; un = un_n; us = us_n;
+        }
+        #pragma unroll
+        for (int off = 8; off > 0; off >>= 1) {
+            sum_g += __shfl_down_sync(0xFFFFFFFFu, sum_g, off, 16);
+            sum_u += __shfl_down_sync(0xFFFFFFFFu, sum_u, off, 16);
+        }
+        if (lane16 == 0) {
+            const float gv = sum_g * gate_sc2[raw_exp];
+            const float uv = sum_u * up_sc2[raw_exp];
+            const float silu = gv / (1.0f + __expf(-gv));
+            mid_h[size_t(job) * N + row] = __float2half_rn(silu * uv);
+        }
+    }
+    pdl_launch_dependents();
+}
+
+// 16 rows/CTA (128 threads = 8 sub-warps x 2 rows, dim3((N+15)/16, rows))
+// + specialized K32=20 & Hit-Before-Demand phases (phase=0 all, 1 hits, 2 misses).
+__global__ void __launch_bounds__(128, 4) nvfp4_decode_down_det_kernel(
         const char *__restrict__ down_gpu, const float *__restrict__ down_sc2,
         int K, int N, size_t expert_bytes,
         const __half *__restrict__ mid_h,
         const int *__restrict__ raw_ids, const int *__restrict__ active_slots,
         const float *__restrict__ route_weights, int top,
         float *__restrict__ output,
-        const int *__restrict__ active_rows = nullptr) {
+        const int *__restrict__ active_rows = nullptr,
+        const ExpertTransfer *__restrict__ pending = nullptr,
+        const int *__restrict__ pending_count = nullptr,
+        int phase = 0) {
 
     pdl_wait();
+    const int n_pend = (phase != 0 && pending_count) ? *pending_count : 0;
+    if (phase == 2 && n_pend == 0) {
+        pdl_launch_dependents();
+        return;
+    }
     const int tok = int(blockIdx.y);
     if (active_rows && tok >= max(1, *active_rows)) {
         pdl_launch_dependents();
         return;
     }
 
-    extern __shared__ __half2 s_mid[]; // top * (K/2) __half2s (8 KB for top=8, K=512)
+    extern __shared__ __half2 s_mid[]; // top * (K/2) __half2s
     __shared__ int   s_slot[16];
     __shared__ float s_w[16];
+    __shared__ int   s_any;
 
     const int tid = int(threadIdx.x);
     const int job0 = tok * top;
+    if (tid == 0) s_any = 0;
+    __syncthreads();
     if (tid < top) {
         const int job = job0 + tid;
         const int raw_exp = raw_ids[job];
-        const int slot = active_slots ? active_slots[job] : raw_exp;
+        int slot = active_slots ? active_slots[job] : raw_exp;
+        if (slot >= 0 && phase != 0 && pending && n_pend > 0) {
+            const bool is_p = nvfp4_slot_is_pending(slot, pending, n_pend);
+            if ((phase == 1) == is_p) slot = -1;
+        }
         s_slot[tid] = slot;
         s_w[tid] = (slot >= 0) ? (down_sc2[raw_exp] * route_weights[job]) : 0.0f;
+        if (slot >= 0) atomicOr(&s_any, 1);
+    }
+    __syncthreads();
+    if (phase == 2 && s_any == 0) {
+        pdl_launch_dependents();
+        return;
     }
 
-    const int total_u4 = (top * K) >> 3;
-    const uint4 *src4 = reinterpret_cast<const uint4 *>(mid_h + size_t(job0) * K);
-    uint4 *dst4 = reinterpret_cast<uint4 *>(s_mid);
-    for (int i = tid; i < total_u4; i += 256) {
-        dst4[i] = src4[i];
+    if (s_any) {
+        const int row_u4 = K >> 3;
+        if (phase == 2) {
+            for (int k = 0; k < top; ++k) {
+                if (s_slot[k] < 0) continue;
+                const uint4 *src4 = reinterpret_cast<const uint4 *>(mid_h + size_t(job0 + k) * K);
+                uint4 *dst4 = reinterpret_cast<uint4 *>(s_mid + size_t(k) * (K >> 1));
+                for (int i = tid; i < row_u4; i += 128) dst4[i] = src4[i];
+            }
+        } else {
+            const int total_u4 = (top * K) >> 3;
+            const uint4 *src4 = reinterpret_cast<const uint4 *>(mid_h + size_t(job0) * K);
+            uint4 *dst4 = reinterpret_cast<uint4 *>(s_mid);
+            for (int i = tid; i < total_u4; i += 128) dst4[i] = src4[i];
+        }
     }
     __syncthreads();
 
-    const int sub_warp = tid >> 4; // 0..15
+    const int sub_warp = tid >> 4; // 0..7
     const int lane16   = tid & 15; // 0..15
-    const int row0 = int(blockIdx.x) * 32 + sub_warp;
-    const int row1 = row0 + 16;
+    const int row0 = int(blockIdx.x) * 16 + sub_warp;
+    const int row1 = row0 + 8;
     if (row0 >= N) {
         pdl_launch_dependents();
         return;
@@ -1017,41 +1161,78 @@ __global__ void __launch_bounds__(256, 4) nvfp4_decode_down_det_kernel(
     const size_t r1_sc  = size_t(N) * K2 + size_t(row1) * (K >> 4);
 
     float tot0 = 0.0f, tot1 = 0.0f;
-    if (K32 == 16 && row1 < N) {
-        for (int k = 0; k < top; ++k) {
-            const int slot = s_slot[k];
-            if (slot < 0) continue;
-            const uint8_t *base = reinterpret_cast<const uint8_t *>(down_gpu + size_t(slot) * expert_bytes);
-            const uint4    n0 = __ldg(reinterpret_cast<const uint4 *>(base + r0_nib) + lane16);
-            const uint16_t s0 = __ldg(reinterpret_cast<const uint16_t *>(base + r0_sc) + lane16);
-            const uint4    n1 = __ldg(reinterpret_cast<const uint4 *>(base + r1_nib) + lane16);
-            const uint16_t s1 = __ldg(reinterpret_cast<const uint16_t *>(base + r1_sc) + lane16);
-            const __half2 *m16 = s_mid + size_t(k) * 256 + (lane16 << 4);
-            const float wk = s_w[k];
-            tot0 = fmaf(nvfp4_dot_pair32_f16(n0, s0, m16), wk, tot0);
-            tot1 = fmaf(nvfp4_dot_pair32_f16(n1, s1, m16), wk, tot1);
-        }
-    } else {
-        for (int k = 0; k < top; ++k) {
-            const int slot = s_slot[k];
-            if (slot < 0) continue;
-            const uint8_t *base = reinterpret_cast<const uint8_t *>(down_gpu + size_t(slot) * expert_bytes);
-            const __half2 *mk = s_mid + size_t(k) * (K >> 1);
-            const float wk = s_w[k];
-            float a0 = 0.0f, a1 = 0.0f;
-            for (int p = lane16; p < K32; p += 16) {
-                const uint4    n0 = __ldg(reinterpret_cast<const uint4 *>(base + r0_nib) + p);
-                const uint16_t s0 = __ldg(reinterpret_cast<const uint16_t *>(base + r0_sc) + p);
-                const __half2 *m16 = mk + (p << 4);
-                a0 += nvfp4_dot_pair32_f16(n0, s0, m16);
-                if (row1 < N) {
-                    const uint4    n1 = __ldg(reinterpret_cast<const uint4 *>(base + r1_nib) + p);
-                    const uint16_t s1 = __ldg(reinterpret_cast<const uint16_t *>(base + r1_sc) + p);
-                    a1 += nvfp4_dot_pair32_f16(n1, s1, m16);
-                }
+    if (s_any) {
+        if (K32 == 16 && row1 < N) {
+            for (int k = 0; k < top; ++k) {
+                const int slot = s_slot[k];
+                if (slot < 0) continue;
+                const uint8_t *base = reinterpret_cast<const uint8_t *>(down_gpu + size_t(slot) * expert_bytes);
+                const uint4    n0 = __ldg(reinterpret_cast<const uint4 *>(base + r0_nib) + lane16);
+                const uint16_t s0 = __ldg(reinterpret_cast<const uint16_t *>(base + r0_sc) + lane16);
+                const uint4    n1 = __ldg(reinterpret_cast<const uint4 *>(base + r1_nib) + lane16);
+                const uint16_t s1 = __ldg(reinterpret_cast<const uint16_t *>(base + r1_sc) + lane16);
+                const __half2 *m16 = s_mid + size_t(k) * 256 + (lane16 << 4);
+                const float wk = s_w[k];
+                tot0 = fmaf(nvfp4_dot_pair32_f16(n0, s0, m16), wk, tot0);
+                tot1 = fmaf(nvfp4_dot_pair32_f16(n1, s1, m16), wk, tot1);
             }
-            tot0 = fmaf(a0, wk, tot0);
-            tot1 = fmaf(a1, wk, tot1);
+        } else if (K32 == 20 && row1 < N) {
+            const bool has_hi = (lane16 < 4);
+            for (int k = 0; k < top; ++k) {
+                const int slot = s_slot[k];
+                if (slot < 0) continue;
+                const uint8_t *base = reinterpret_cast<const uint8_t *>(down_gpu + size_t(slot) * expert_bytes);
+                const uint4    *p0n = reinterpret_cast<const uint4 *>(base + r0_nib);
+                const uint16_t *p0s = reinterpret_cast<const uint16_t *>(base + r0_sc);
+                const uint4    *p1n = reinterpret_cast<const uint4 *>(base + r1_nib);
+                const uint16_t *p1s = reinterpret_cast<const uint16_t *>(base + r1_sc);
+                const uint4    n0 = __ldg(p0n + lane16);
+                const uint16_t s0 = __ldg(p0s + lane16);
+                const uint4    n1 = __ldg(p1n + lane16);
+                const uint16_t s1 = __ldg(p1s + lane16);
+                uint4 n0h{}, n1h{};
+                uint16_t s0h = 0, s1h = 0;
+                if (has_hi) {
+                    n0h = __ldg(p0n + lane16 + 16);
+                    s0h = __ldg(p0s + lane16 + 16);
+                    n1h = __ldg(p1n + lane16 + 16);
+                    s1h = __ldg(p1s + lane16 + 16);
+                }
+                const __half2 *mk = s_mid + size_t(k) * 320;
+                const __half2 *m0 = mk + (lane16 << 4);
+                float a0 = nvfp4_dot_pair32_f16(n0, s0, m0);
+                float a1 = nvfp4_dot_pair32_f16(n1, s1, m0);
+                if (has_hi) {
+                    const __half2 *m1 = mk + ((lane16 + 16) << 4);
+                    a0 += nvfp4_dot_pair32_f16(n0h, s0h, m1);
+                    a1 += nvfp4_dot_pair32_f16(n1h, s1h, m1);
+                }
+                const float wk = s_w[k];
+                tot0 = fmaf(a0, wk, tot0);
+                tot1 = fmaf(a1, wk, tot1);
+            }
+        } else {
+            for (int k = 0; k < top; ++k) {
+                const int slot = s_slot[k];
+                if (slot < 0) continue;
+                const uint8_t *base = reinterpret_cast<const uint8_t *>(down_gpu + size_t(slot) * expert_bytes);
+                const __half2 *mk = s_mid + size_t(k) * (K >> 1);
+                const float wk = s_w[k];
+                float a0 = 0.0f, a1 = 0.0f;
+                for (int p = lane16; p < K32; p += 16) {
+                    const uint4    n0 = __ldg(reinterpret_cast<const uint4 *>(base + r0_nib) + p);
+                    const uint16_t s0 = __ldg(reinterpret_cast<const uint16_t *>(base + r0_sc) + p);
+                    const __half2 *m16 = mk + (p << 4);
+                    a0 += nvfp4_dot_pair32_f16(n0, s0, m16);
+                    if (row1 < N) {
+                        const uint4    n1 = __ldg(reinterpret_cast<const uint4 *>(base + r1_nib) + p);
+                        const uint16_t s1 = __ldg(reinterpret_cast<const uint16_t *>(base + r1_sc) + p);
+                        a1 += nvfp4_dot_pair32_f16(n1, s1, m16);
+                    }
+                }
+                tot0 = fmaf(a0, wk, tot0);
+                tot1 = fmaf(a1, wk, tot1);
+            }
         }
     }
 
@@ -1063,8 +1244,13 @@ __global__ void __launch_bounds__(256, 4) nvfp4_decode_down_det_kernel(
 
     pdl_launch_dependents();
     if (lane16 == 0) {
-        output[size_t(tok) * N + row0] = tot0;
-        if (row1 < N) output[size_t(tok) * N + row1] = tot1;
+        if (phase == 2) {
+            output[size_t(tok) * N + row0] += tot0;
+            if (row1 < N) output[size_t(tok) * N + row1] += tot1;
+        } else {
+            output[size_t(tok) * N + row0] = tot0;
+            if (row1 < N) output[size_t(tok) * N + row1] = tot1;
+        }
     }
 }
 

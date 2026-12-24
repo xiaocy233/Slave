@@ -371,7 +371,7 @@ inline bool has_proxy2(const void *data) {
     return it != proxy2_map().end() && it->second.wq != nullptr;
 }
 
-inline bool ensure_proxy2(const void *data, int rows, int blocks) {
+inline bool ensure_proxy2(const void *data, int rows, int blocks, size_t min_headroom = (640ull << 20)) {
     if (!data || (blocks != 64 && blocks != 80) || rows < 65536) return false;
     ensure_repacked(const_cast<void *>(data), rows, blocks);
     std::lock_guard<std::mutex> lk(repack_mutex());
@@ -384,7 +384,7 @@ inline bool ensure_proxy2(const void *data, int rows, int blocks) {
     const size_t sc_bytes = size_t(n_tiles) * k_quads * 8  * sizeof(uint4);
     const size_t total_bytes = wq_bytes + sc_bytes;
     size_t free_b = 0, total_b = 0;
-    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess || free_b < total_bytes + (640ull << 20)) {
+    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess || free_b < total_bytes + min_headroom) {
         return false;
     }
     Proxy2 p;

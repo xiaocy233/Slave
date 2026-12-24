@@ -113,7 +113,7 @@ Tensor *Plan::ffn(int i, Tensor *x, Tensor **shared, Tensor **shared_gate) {
         expert = fit->second.ids;
         weights = fit->second.weights;
         logits = ggml_view_2d(c, full_logits, rw_raw->ne[1], n, full_logits->nb[1], 0);
-    } else if (pass == Pass::Verify && (model.resident_backbone || split) && devices.gpu && n <= 8 &&
+    } else if (((pass == Pass::Verify && (model.resident_backbone || split)) || (q4_mtp && n == 1)) && devices.gpu && n <= 8 &&
         ((s.experts == 256 && s.used == 8) || (s.experts == 512 && s.used == 10)) &&
         x->type == GGML_TYPE_F32 && x->nb[0] == sizeof(float)) {
         auto *rw_raw = weight(i, "ffn_gate_inp.weight");
@@ -356,6 +356,7 @@ Tensor *Plan::ffn(int i, Tensor *x, Tensor **shared, Tensor **shared_gate) {
     auto *up_w = weight(i, routed_names.up);
     auto *down_w = weight(i, routed_names.down);
 #ifdef QWENEDGE_HAS_CUDA
+    Tensor *raw_expert = expert;
     if (q4_mtp && model.mtp_cache) {
         expert = model.mtp_cache->gather(c, expert, gate_w, up_w, down_w);
         ggml_backend_sched_set_tensor_backend(sched, expert, devices.fast());
@@ -379,6 +380,29 @@ Tensor *Plan::ffn(int i, Tensor *x, Tensor **shared, Tensor **shared_gate) {
         auto *out = draft_q4_experts(c, gate_w, up_w, down_w, packed, expert, weights, shared_expert());
         for (auto *node : {out->src[0], out}) ggml_backend_sched_set_tensor_backend(sched, node, devices.fast());
         return out;
+    }
+    if (q4_mtp && devices.gpu && n == 1 && s.used > 0 && s.used <= 16 &&
+        gate_w->type == GGML_TYPE_I8 && up_w->type == GGML_TYPE_I8 && down_w->type == GGML_TYPE_I8 &&
+        gate_w->buffer && !ggml_backend_buffer_is_host(gate_w->buffer) &&
+        up_w->buffer && !ggml_backend_buffer_is_host(up_w->buffer) &&
+        down_w->buffer && !ggml_backend_buffer_is_host(down_w->buffer) &&
+        ggml_is_contiguous(gate_w) && ggml_is_contiguous(up_w) && ggml_is_contiguous(down_w)) {
+        auto *g_sc2 = model.find(model.layer_name(i + s.first_layer, "ffn_gate_exps.scale2"));
+        auto *u_sc2 = model.find(model.layer_name(i + s.first_layer, "ffn_up_exps.scale2"));
+        auto *d_sc2 = model.find(model.layer_name(i + s.first_layer, "ffn_down_exps.scale2"));
+        if (g_sc2 && u_sc2 && d_sc2 && g_sc2->buffer && !ggml_backend_buffer_is_host(g_sc2->buffer)) {
+            Tensor *xc = ggml_is_contiguous(x) ? x : ggml_cont(c, x);
+            if (xc != x) ggml_backend_sched_set_tensor_backend(sched, xc, devices.fast());
+            auto *sh = shared_expert();
+            if (!ggml_is_contiguous(sh)) {
+                sh = ggml_cont(c, sh);
+                ggml_backend_sched_set_tensor_backend(sched, sh, devices.fast());
+            }
+            auto *out = draft_nvfp4_experts(c, gate_w, up_w, down_w, g_sc2, u_sc2, d_sc2,
+                                            xc, raw_expert, expert, weights, sh);
+            for (auto *node : {out->src[0], out}) ggml_backend_sched_set_tensor_backend(sched, node, devices.fast());
+            return out;
+        }
     }
 #endif
 #ifdef QWENEDGE_HAS_METAL

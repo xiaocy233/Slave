@@ -102,7 +102,7 @@ Tensor *vocabulary_tile_ids(ggml_context *, Tensor *tiles, int width);
 Tensor *vocabulary_subset(ggml_context *, Tensor *weight, Tensor *q8, Tensor *tiles, int width);
 Tensor *vocabulary_token(ggml_context *, Tensor *local, Tensor *tiles, int width);
 void q80p_ensure_repacked(Tensor *weight);
-void q80p_ensure_proxy2(Tensor *weight);
+void q80p_ensure_proxy2(Tensor *weight, size_t min_headroom = (640ull << 20));
 bool q80p_has_proxy2(Tensor *weight);
 void q80p_ensure_unpacked(Tensor *weight);
 bool dense_vocabulary_top16_supported(const Tensor *weight, int rows);

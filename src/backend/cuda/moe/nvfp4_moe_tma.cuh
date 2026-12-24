@@ -48,6 +48,7 @@ struct LayerTmaCache {
     size_t dn_eb = 0;
     bool gu_ok = false;
     bool dn_ok = false;
+    bool dn_sc_tma = false;
 };
 
 using EncodeTiledFn = CUresult (*)(
@@ -117,7 +118,7 @@ inline bool ensure_layer_maps(LayerTmaCache &c,
                               int cap_l, int width, int inner,
                               size_t gu_eb, size_t dn_eb, bool for_gu) {
     if (sm120_sm_count() <= 0) return false;
-    if (cap_l <= 0 || (width % kBK) != 0 || (inner % kBK) != 0 || (inner % 64) != 0 || (width % 128) != 0)
+    if (cap_l <= 0 || (width % kBK) != 0 || (inner % 128) != 0 || (inner % 64) != 0 || (width % 128) != 0)
         return false;
     if (c.gate_ptr != gate_gpu || c.up_ptr != up_gpu || c.down_ptr != down_gpu ||
         c.cap_l != cap_l || c.width != width || c.inner != inner ||
@@ -132,6 +133,7 @@ inline bool ensure_layer_maps(LayerTmaCache &c,
         c.dn_eb    = dn_eb;
         c.gu_ok    = false;
         c.dn_ok    = false;
+        c.dn_sc_tma = false;
         if (gate_gpu && up_gpu) {
             const uint64_t k2  = uint64_t(width >> 1);
             const uint64_t k16 = uint64_t(width >> 4);
@@ -150,11 +152,18 @@ inline bool ensure_layer_maps(LayerTmaCache &c,
             const uint64_t k2  = uint64_t(inner >> 1);
             const uint64_t k16 = uint64_t(inner >> 4);
             const size_t sc_off = size_t(width) * k2;
-            c.dn_ok =
+            const bool nib_ok =
                 encode_3d(&c.dn.d_nib, down_gpu, k2, width, cap_l, k2, dn_eb, 128, 128,
-                          CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_NONE) &&
-                encode_3d(&c.dn.d_sc, down_gpu + sc_off, k16, width, cap_l, k16, dn_eb, 16, 128,
-                          CU_TENSOR_MAP_SWIZZLE_NONE, CU_TENSOR_MAP_L2_PROMOTION_NONE);
+                          CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_NONE);
+            if ((inner % kBK) == 0) {
+                c.dn_sc_tma = nib_ok &&
+                    encode_3d(&c.dn.d_sc, down_gpu + sc_off, k16, width, cap_l, k16, dn_eb, 16, 128,
+                              CU_TENSOR_MAP_SWIZZLE_NONE, CU_TENSOR_MAP_L2_PROMOTION_NONE);
+                c.dn_ok = c.dn_sc_tma;
+            } else {
+                c.dn_sc_tma = false;
+                c.dn_ok = nib_ok;
+            }
         }
     }
     return for_gu ? c.gu_ok : c.dn_ok;
@@ -516,9 +525,11 @@ struct DnLayout {
     static_assert((kStageBytes % 1024) == 0 && kSmemBytes <= 100 * 1024);
 };
 
-template <bool OutBF16 = false>
+template <bool OutBF16 = false, bool FullBK = true>
 __global__ void __launch_bounds__(DnLayout::kThreads, 1)
 nvfp4_tma_down_kernel(const __grid_constant__ DownMaps maps,
+                      const uint8_t *__restrict__ down_sc_base,
+                      size_t dn_expert_bytes,
                       const float *__restrict__ down_sc2,
                       int K, int N, int cap_l, int max_tiles, int top,
                       const int *__restrict__ dual_map,
@@ -551,7 +562,7 @@ nvfp4_tma_down_kernel(const __grid_constant__ DownMaps maps,
 
     const int row_tiles   = N >> 7; // N / 128
     const int total_tasks = max_tiles * row_tiles;
-    const int k_steps     = K >> 8; // K / 256
+    const int k_steps     = FullBK ? (K >> 8) : ((K + 255) >> 8);
     const int K2          = K >> 1;
     const int K16         = K >> 4;
 
@@ -585,22 +596,60 @@ nvfp4_tma_down_kernel(const __grid_constant__ DownMaps maps,
                 uint8_t *sB_s   = sB_n   + L::kBNibBytes;
 
                 if (tid == 0) {
-                    mbar_expect_tx(full + st, L::kTmaBytes);
-                    tma_3d(sB_n, &maps.d_nib, ks << 7, col0, loc, full + st);
-                    tma_3d(sB_s, &maps.d_sc,  ks << 4, col0, loc, full + st);
+                    if constexpr (FullBK) {
+                        mbar_expect_tx(full + st, L::kTmaBytes);
+                        tma_3d(sB_n, &maps.d_nib, ks << 7, col0, loc, full + st);
+                        tma_3d(sB_s, &maps.d_sc,  ks << 4, col0, loc, full + st);
+                    } else {
+                        mbar_expect_tx(full + st, L::kBNibBytes);
+                        tma_3d(sB_n, &maps.d_nib, ks << 7, col0, loc, full + st);
+                    }
+                }
+                const int k2_off = ks << 7;
+                const int k16_off = ks << 4;
+                const bool partial_k = !FullBK && (k2_off + 128 > K2);
+                if constexpr (!FullBK) {
+                    const uint8_t *dsc_row = down_sc_base + size_t(loc) * dn_expert_bytes + size_t(col0 + tid) * K16 + k16_off;
+                    uint64_t *sbs_u64 = reinterpret_cast<uint64_t *>(sB_s + (tid << 4));
+                    if (partial_k) {
+                        sbs_u64[0] = *reinterpret_cast<const uint64_t *>(dsc_row);
+                        sbs_u64[1] = 0ull;
+                    } else {
+                        sbs_u64[0] = *reinterpret_cast<const uint64_t *>(dsc_row);
+                        sbs_u64[1] = *reinterpret_cast<const uint64_t *>(dsc_row + 8);
+                    }
                 }
 
                 #pragma unroll
                 for (int i = 0; i < 6; ++i) {
                     const int r = r_base + (i << 5);
                     if (r < cnt) {
-                        const uint8_t *src = mid_nib + size_t(off0 + r) * K2 + (ks << 7);
-                        cp16_cg(sA_nib + sw128_off(r, c4),     src + (c4 << 4));
-                        cp16_cg(sA_nib + sw128_off(r, c4 + 4), src + ((c4 + 4) << 4));
+                        const uint8_t *src = mid_nib + size_t(off0 + r) * K2 + k2_off;
+                        cp16_cg(sA_nib + sw128_off(r, c4), src + (c4 << 4));
+                        if (!partial_k) {
+                            cp16_cg(sA_nib + sw128_off(r, c4 + 4), src + ((c4 + 4) << 4));
+                        } else {
+                            *reinterpret_cast<uint4 *>(sA_nib + sw128_off(r, c4 + 4)) = make_uint4(0u, 0u, 0u, 0u);
+                        }
                     }
                 }
-                if (sc_r0 < cnt) cp16_cg(sA_sc + (sc_r0 << 4), mid_sc + size_t(off0 + sc_r0) * K16 + (ks << 4));
-                if (sc_r1 < cnt) cp16_cg(sA_sc + (sc_r1 << 4), mid_sc + size_t(off0 + sc_r1) * K16 + (ks << 4));
+                if constexpr (FullBK) {
+                    if (sc_r0 < cnt) cp16_cg(sA_sc + (sc_r0 << 4), mid_sc + size_t(off0 + sc_r0) * K16 + k16_off);
+                    if (sc_r1 < cnt) cp16_cg(sA_sc + (sc_r1 << 4), mid_sc + size_t(off0 + sc_r1) * K16 + k16_off);
+                } else {
+                    if (sc_r0 < cnt) {
+                        const uint8_t *src_s = mid_sc + size_t(off0 + sc_r0) * K16 + k16_off;
+                        uint64_t *dst_s = reinterpret_cast<uint64_t *>(sA_sc + (sc_r0 << 4));
+                        dst_s[0] = *reinterpret_cast<const uint64_t *>(src_s);
+                        dst_s[1] = partial_k ? 0ull : *reinterpret_cast<const uint64_t *>(src_s + 8);
+                    }
+                    if (sc_r1 < cnt) {
+                        const uint8_t *src_s = mid_sc + size_t(off0 + sc_r1) * K16 + k16_off;
+                        uint64_t *dst_s = reinterpret_cast<uint64_t *>(sA_sc + (sc_r1 << 4));
+                        dst_s[0] = *reinterpret_cast<const uint64_t *>(src_s);
+                        dst_s[1] = partial_k ? 0ull : *reinterpret_cast<const uint64_t *>(src_s + 8);
+                    }
+                }
                 cp_arrive(full + st);
             }
         }
@@ -789,16 +838,19 @@ inline bool launch_down(LayerTmaCache &cache,
                         cudaStream_t stream, bool out_bf16 = false) {
     if (!ensure_layer_maps(cache, cache.gate_ptr, cache.up_ptr, down_gpu, cap_l, N, K, cache.gu_eb, expert_bytes, false))
         return false;
-    static std::atomic<int> smem_set[2][16];
+    const bool full_bk = cache.dn_sc_tma;
+    static std::atomic<int> smem_set[4][16];
     int dev = 0;
     cudaGetDevice(&dev);
     if (dev < 0 || dev >= 16) return false;
-    const int idx = out_bf16 ? 1 : 0;
+    const int idx = (out_bf16 ? 2 : 0) + (full_bk ? 0 : 1);
     if (smem_set[idx][dev].load(std::memory_order_acquire) == 0) {
-        const bool ok = (out_bf16
-            ? cudaFuncSetAttribute(nvfp4_tma_down_kernel<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, DnLayout::kSmemBytes)
-            : cudaFuncSetAttribute(nvfp4_tma_down_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, DnLayout::kSmemBytes)) == cudaSuccess;
-        if (!ok) {
+        cudaError_t err = cudaSuccess;
+        if (out_bf16 && full_bk)       err = cudaFuncSetAttribute(nvfp4_tma_down_kernel<true, true>,   cudaFuncAttributeMaxDynamicSharedMemorySize, DnLayout::kSmemBytes);
+        else if (out_bf16 && !full_bk) err = cudaFuncSetAttribute(nvfp4_tma_down_kernel<true, false>,  cudaFuncAttributeMaxDynamicSharedMemorySize, DnLayout::kSmemBytes);
+        else if (!out_bf16 && full_bk) err = cudaFuncSetAttribute(nvfp4_tma_down_kernel<false, true>,  cudaFuncAttributeMaxDynamicSharedMemorySize, DnLayout::kSmemBytes);
+        else                           err = cudaFuncSetAttribute(nvfp4_tma_down_kernel<false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, DnLayout::kSmemBytes);
+        if (err != cudaSuccess) {
             cudaGetLastError();
             smem_set[idx][dev].store(-1, std::memory_order_release);
             return false;
@@ -810,13 +862,22 @@ inline bool launch_down(LayerTmaCache &cache,
     const int total_tasks = max_tiles * (N >> 7);
     const int grid = total_tasks < sms ? total_tasks : sms;
     if (grid <= 0) return true;
-    if (out_bf16) {
-        nvfp4_tma_down_kernel<true><<<grid, DnLayout::kThreads, DnLayout::kSmemBytes, stream>>>(
-            cache.dn, down_sc2, K, N, cap_l, max_tiles, top,
+    const uint8_t *down_sc_base = reinterpret_cast<const uint8_t *>(down_gpu) + size_t(N) * size_t(K >> 1);
+    if (out_bf16 && full_bk) {
+        nvfp4_tma_down_kernel<true, true><<<grid, DnLayout::kThreads, DnLayout::kSmemBytes, stream>>>(
+            cache.dn, down_sc_base, expert_bytes, down_sc2, K, N, cap_l, max_tiles, top,
+            dual_map, mid_nib, mid_sc, tiles, sorted_jobs, route_weights, output);
+    } else if (out_bf16 && !full_bk) {
+        nvfp4_tma_down_kernel<true, false><<<grid, DnLayout::kThreads, DnLayout::kSmemBytes, stream>>>(
+            cache.dn, down_sc_base, expert_bytes, down_sc2, K, N, cap_l, max_tiles, top,
+            dual_map, mid_nib, mid_sc, tiles, sorted_jobs, route_weights, output);
+    } else if (!out_bf16 && full_bk) {
+        nvfp4_tma_down_kernel<false, true><<<grid, DnLayout::kThreads, DnLayout::kSmemBytes, stream>>>(
+            cache.dn, down_sc_base, expert_bytes, down_sc2, K, N, cap_l, max_tiles, top,
             dual_map, mid_nib, mid_sc, tiles, sorted_jobs, route_weights, output);
     } else {
-        nvfp4_tma_down_kernel<false><<<grid, DnLayout::kThreads, DnLayout::kSmemBytes, stream>>>(
-            cache.dn, down_sc2, K, N, cap_l, max_tiles, top,
+        nvfp4_tma_down_kernel<false, false><<<grid, DnLayout::kThreads, DnLayout::kSmemBytes, stream>>>(
+            cache.dn, down_sc_base, expert_bytes, down_sc2, K, N, cap_l, max_tiles, top,
             dual_map, mid_nib, mid_sc, tiles, sorted_jobs, route_weights, output);
     }
     return cudaPeekAtLastError() == cudaSuccess;

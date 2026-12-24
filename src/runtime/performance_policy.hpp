@@ -187,11 +187,11 @@ class JoinedLiveController {
         active_ = enabled;
         if (is_offload) {
             const double offload_frac =
-                total_experts > 0 ? std::clamp(1.0 - double(resident_slots) / double(total_experts), 0.05, 0.95) : 0.40;
-            r0_ = std::clamp(0.050 + 0.35 * offload_frac, 0.08, 0.35);
-            r_min_ = 0.05;
-            r_max_ = 0.45;
-            acc_min_ = 0.72;
+                total_experts > 0 ? std::clamp(1.0 - double(resident_slots) / double(total_experts), 0.0, 0.95) : 0.40;
+            r0_ = std::clamp(0.025 + 0.35 * offload_frac, 0.025, 0.35);
+            r_min_ = std::clamp(0.015 + 0.20 * offload_frac, 0.015, 0.05);
+            r_max_ = std::clamp(0.050 + 0.80 * offload_frac, 0.050, 0.45);
+            acc_min_ = (offload_frac <= 0.10) ? 0.85 : 0.72;
         } else {
             r0_ = 0.025;
             r_min_ = 0.015;

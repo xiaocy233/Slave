@@ -364,6 +364,34 @@ CudaKvExpertPlan solve_cuda_kv_expert_plan(const CudaKvExpertPlanInput &in) {
     if (full_kv_bytes <= vram_for_kv_and_experts) {
         const int slots_all_gpu = compute_slots(vram_for_kv_and_experts - full_kv_bytes);
         const int healthy_slots = std::min(in.experts_per_layer, std::max(96, in.experts_per_layer / 4));
+        if (can_spill_host && in.experts_per_layer > 0 && in.avg_expert_slot_bytes > 0 &&
+            slots_all_gpu < in.experts_per_layer && full_kv_mb >= 512) {
+            constexpr uint64_t kDecodeReclaimBytes = 1024ull * kMiB;
+            const uint64_t decode_pool = vram_for_kv_and_experts + kDecodeReclaimBytes;
+            const int decode_slots_all_gpu = compute_slots(decode_pool > full_kv_bytes ? (decode_pool - full_kv_bytes) : 0ull);
+            if (decode_slots_all_gpu < in.experts_per_layer && decode_pool > all_experts_bytes) {
+                const uint64_t hot_avail = decode_pool - all_experts_bytes;
+                const uint64_t slack = std::min<uint64_t>(256ull * kMiB, hot_avail / 6ull);
+                const uint64_t hot_raw = hot_avail > slack ? (hot_avail - slack) : 0ull;
+                const int hot_mb = std::clamp(align_down_64_mib(hot_raw), 0, std::max(0, full_kv_mb - 64));
+                if (hot_mb >= 512 && uint64_t(hot_mb) * 2ull >= uint64_t(full_kv_mb)) {
+                    out.mode = CudaKvPlanMode::GpuHotPlusPinnedHost;
+                    out.resolved_kv_gpu_mb = hot_mb;
+                    out.estimated_gpu_kv_bytes = uint64_t(hot_mb) << 20;
+                    const uint64_t rem_prefill =
+                        vram_for_kv_and_experts > out.estimated_gpu_kv_bytes
+                            ? (vram_for_kv_and_experts - out.estimated_gpu_kv_bytes)
+                            : 0ull;
+                    out.estimated_gpu_experts = compute_slots(rem_prefill);
+                    char buf[224];
+                    std::snprintf(buf, sizeof(buf),
+                                  "near-resident unlock: %d/%d MiB GPU hot KV unlocks %d/%d full decode residency",
+                                  hot_mb, full_kv_mb, in.experts_per_layer, in.experts_per_layer);
+                    out.rationale = buf;
+                    return out;
+                }
+            }
+        }
         if (slots_all_gpu >= healthy_slots && full_kv_bytes * 100ull <= vram_for_kv_and_experts * 35ull) {
             out.mode = CudaKvPlanMode::AllGpu;
             out.resolved_kv_gpu_mb = QWENEDGE_KV_BUDGET_UNLIMITED;

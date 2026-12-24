@@ -99,6 +99,9 @@ struct Session::State {
     bool uses_mtp_chain(int steps) const;
 #endif
 #ifdef QWENEDGE_HAS_CUDA
+    const std::shared_ptr<native::DraftExpertCache> &draft_mtp_cache() const {
+        return drafter ? drafter->mtp_cache : model.mtp_cache;
+    }
     bool releases_mtp_cache(int new_rows) const;
     void allocate_sampler(const native::Weights *draft_weights);
 #endif

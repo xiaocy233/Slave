@@ -1323,7 +1323,6 @@ struct Split final : Experts {
     Storage<block_q8_1> gpu_x, gpu_mid;
     Storage<uint8_t> nvfp4_x_nib, nvfp4_x_sc, nvfp4_mid_nib, nvfp4_mid_sc;
     Storage<float> nvfp4_x_sc2, nvfp4_mid_sc2;
-    Storage<__half> nvfp4_mid_f16;
     Storage<char> iq_scratch;
     Storage<int> resident_ids;
     Storage<float> resident_weights;
@@ -1731,10 +1730,16 @@ struct Split final : Experts {
             cudaFuncSetAttribute(nvfp4_tma::nvfp4_tma_gate_up_kernel,
                                  cudaFuncAttributeMaxDynamicSharedMemorySize,
                                  nvfp4_tma::GuLayout::kSmemBytes);
-            cudaFuncSetAttribute(nvfp4_tma::nvfp4_tma_down_kernel<true>,
+            cudaFuncSetAttribute(nvfp4_tma::nvfp4_tma_down_kernel<true, true>,
                                  cudaFuncAttributeMaxDynamicSharedMemorySize,
                                  nvfp4_tma::DnLayout::kSmemBytes);
-            cudaFuncSetAttribute(nvfp4_tma::nvfp4_tma_down_kernel<false>,
+            cudaFuncSetAttribute(nvfp4_tma::nvfp4_tma_down_kernel<true, false>,
+                                 cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                 nvfp4_tma::DnLayout::kSmemBytes);
+            cudaFuncSetAttribute(nvfp4_tma::nvfp4_tma_down_kernel<false, true>,
+                                 cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                 nvfp4_tma::DnLayout::kSmemBytes);
+            cudaFuncSetAttribute(nvfp4_tma::nvfp4_tma_down_kernel<false, false>,
                                  cudaFuncAttributeMaxDynamicSharedMemorySize,
                                  nvfp4_tma::DnLayout::kSmemBytes);
             cudaGetLastError();
@@ -1788,7 +1793,6 @@ struct Split final : Experts {
                 nvfp4_x_nib.replace(size_t(rows) * size_t(width >> 1));
                 nvfp4_x_sc.replace(size_t(rows) * size_t(width >> 4));
                 nvfp4_x_sc2.replace(size_t(rows));
-                nvfp4_mid_f16.replace(max_jobs * size_t(inner));
                 nvfp4_mid_nib.replace(max_jobs * size_t(inner >> 1));
                 nvfp4_mid_sc.replace(max_jobs * size_t(inner >> 4));
                 nvfp4_mid_sc2.replace(max_jobs);
@@ -2008,7 +2012,17 @@ struct Split final : Experts {
         const int cap_rows = (prefill_row_limit >= 8192 && total_new_rows <= prefill_row_limit + 1024)
                                  ? total_new_rows : std::min(total_new_rows, prefill_row_limit);
         const int max_rows = std::max(workspace_rows, cap_rows);
-        if (max_rows > workspace_rows) reserve_rows(max_rows);
+        if (max_rows > workspace_rows) {
+            reserve_rows(max_rows);
+        } else if (resident && nvfp4_model && !nvfp4_x_nib.ptr && max_rows > 0) {
+            const size_t max_j = size_t(max_rows) * top;
+            nvfp4_x_nib.replace(size_t(max_rows) * size_t(width >> 1));
+            nvfp4_x_sc.replace(size_t(max_rows) * size_t(width >> 4));
+            nvfp4_x_sc2.replace(size_t(max_rows));
+            nvfp4_mid_nib.replace(max_j * size_t(inner >> 1));
+            nvfp4_mid_sc.replace(max_j * size_t(inner >> 4));
+            nvfp4_mid_sc2.replace(max_j);
+        }
         const int max_jobs = max_rows * top;
         const int max_tiles = (max_jobs + kDualSuperTokens - 1) / kDualSuperTokens + total;
         const size_t meta_bytes = dual_metadata_bytes(max_rows);
@@ -2067,19 +2081,33 @@ struct Split final : Experts {
             }
         }
         cuda_moe_batch_chunks_ = cuda_group_chunks_ > 1 ? chosen_mb : 1;
-        if (!nvfp4_model && resident && cuda_moe_batch_chunks_ > 1 && prefill_row_limit > 0) {
+        if (resident && cuda_moe_batch_chunks_ > 1 && prefill_row_limit > 0) {
             const int want_rows = cuda_moe_batch_chunks_ * prefill_row_limit + 64;
-            const size_t cur_bytes = size_t(dual_alloc_rows) * (size_t(width) + size_t(top) * size_t(inner)) / 32 * sizeof(block_q8_1);
-            const size_t new_bytes = size_t(want_rows) * (size_t(width) + size_t(top) * size_t(inner)) / 32 * sizeof(block_q8_1);
+            const size_t row_bytes = nvfp4_model
+                ? (size_t(width >> 1) + size_t(width >> 4) + sizeof(float) +
+                   size_t(top) * (size_t(inner >> 1) + size_t(inner >> 4) + sizeof(float)))
+                : ((size_t(width) + size_t(top) * size_t(inner)) / 32 * sizeof(block_q8_1));
+            const int cur_rows = nvfp4_model ? std::max(workspace_rows, dual_alloc_rows) : dual_alloc_rows;
+            const size_t cur_bytes = size_t(cur_rows) * row_bytes;
+            const size_t new_bytes = size_t(want_rows) * row_bytes;
             const size_t add_b = new_bytes > cur_bytes ? (new_bytes - cur_bytes) : 0;
             size_t fb2 = 0, tb2 = 0;
             if (cudaMemGetInfo(&fb2, &tb2) == cudaSuccess && fb2 > add_b + (512ull << 20)) {
-                if (want_rows > dual_alloc_rows) {
-                    gpu_x.replace(size_t(want_rows) * width / 32);
-                    gpu_mid.replace(size_t(want_rows) * top * inner / 32);
+                if (want_rows > cur_rows) {
+                    const size_t max_j = size_t(want_rows) * top;
+                    if (nvfp4_model) {
+                        nvfp4_x_nib.replace(size_t(want_rows) * size_t(width >> 1));
+                        nvfp4_x_sc.replace(size_t(want_rows) * size_t(width >> 4));
+                        nvfp4_x_sc2.replace(size_t(want_rows));
+                        nvfp4_mid_nib.replace(max_j * size_t(inner >> 1));
+                        nvfp4_mid_sc.replace(max_j * size_t(inner >> 4));
+                        nvfp4_mid_sc2.replace(max_j);
+                    } else {
+                        gpu_x.replace(size_t(want_rows) * width / 32);
+                        gpu_mid.replace(max_j * inner / 32);
+                    }
                     dual_alloc_rows = want_rows;
-                    const int max_j = want_rows * top;
-                    ensure_dual_metadata(max_j, (max_j + kDualSuperTokens - 1) / kDualSuperTokens + total);
+                    ensure_dual_metadata(int(max_j), (int(max_j) + kDualSuperTokens - 1) / kDualSuperTokens + total);
                 }
             } else {
                 cuda_moe_batch_chunks_ = 1;
@@ -3398,10 +3426,13 @@ struct Split final : Experts {
             (gate == GGML_TYPE_Q4_K || gate == GGML_TYPE_Q5_K) &&
             (down == GGML_TYPE_Q5_1 || down == GGML_TYPE_Q8_0))
             return true;
-        if (w.layer->dynamic() && resident_ids.ptr && nvfp4_x_f32.ptr && nvfp4_raw_ids.ptr &&
+        if (w.layer->dynamic() && !layer_all_resident(*w.layer) && resident_ids.ptr && nvfp4_x_f32.ptr && nvfp4_raw_ids.ptr &&
             w.layer->gate.is_nvfp4 && w.layer->up.is_nvfp4 && w.layer->down.is_nvfp4)
             return true;
         return false;
+    }
+    bool layer_all_resident(const Layer &l) const {
+        return int(l.contents.size()) == total && l.borrowed == 0;
     }
     bool parallel_nvfp4_resident(const Work &) const {
         return false;
@@ -3431,7 +3462,7 @@ struct Split final : Experts {
     }
     bool async_deferred_demand(const Work &w) const {
         const auto &l = *w.layer;
-        return l.dynamic() && w.rows <= 8 && signal.ptr != nullptr && mapped_parts.ptr != nullptr &&
+        return l.dynamic() && !layer_all_resident(l) && w.rows <= 8 && signal.ptr != nullptr && mapped_parts.ptr != nullptr &&
                supports_fused_b32_layer(l) && shadow_tune_valid && !tunable_graph &&
                shadow_tune_ctrl.cpu_cap >= 16 && shadow_tune_ctrl.demand_load_cap > 0;
     }
@@ -3440,7 +3471,7 @@ struct Split final : Experts {
             shadow_tune_ctrl.cpu_cap < 16 || shadow_tune_ctrl.demand_load_cap <= 0)
             return -1;
         for (int i = int(layers.size()) - 1; i >= 0; --i) {
-            if (layers[i]->dynamic() && supports_fused_b32_layer(*layers[i])) return i;
+            if (layers[i]->dynamic() && !layer_all_resident(*layers[i]) && supports_fused_b32_layer(*layers[i])) return i;
         }
         return -1;
     }
@@ -3448,6 +3479,7 @@ struct Split final : Experts {
         auto &w = *static_cast<Work *>(opaque);
         auto &s = *w.owner;
         auto &l = *w.layer;
+        if (s.layer_all_resident(l)) return;
         auto *routes = static_cast<const int *>(t->src[1]->data);
         const auto *act = t->src[3] ? static_cast<const int *>(t->src[3]->data) : nullptr;
         if (t->op_params[7] & WaitForProducer)
@@ -3494,13 +3526,13 @@ struct Split final : Experts {
             return;
         }
         w.used_dual = false;
-        const bool full_res = !l.dynamic() && int(l.contents.size()) == s.total;
+        const bool full_res = s.layer_all_resident(l);
         w.full_resident = full_res;
-        if (t->op_params[7] & WaitForProducer)
+        if (!full_res && (t->op_params[7] & WaitForProducer))
             require_cuda(cudaStreamWaitEvent(stream, l.ready, 0));
-        const bool staged = t->src[4] != nullptr;
-        const bool async_def = s.async_deferred_demand(w);
-        if (!staged && l.dynamic() && !async_def) s.plan_cache(l, ids, rows, false, stream, nullptr, 256, act);
+        const bool staged = !full_res && t->src[4] != nullptr;
+        const bool async_def = !full_res && s.async_deferred_demand(w);
+        if (!staged && !full_res && l.dynamic() && !async_def) s.plan_cache(l, ids, rows, false, stream, nullptr, 256, act);
         // Capture both branches in the same graph. The main stream can execute
         // the resident and shared experts while PCIe and the CPU pool are busy.
         auto copy = s.branch.stream;
@@ -3531,9 +3563,9 @@ struct Split final : Experts {
         }
         const int *active_ids = (full_res && l.identity_map) ? ids : s.resident_ids.ptr;
         const bool packed_iq2 = s.has_iq2(w);
-        const bool branch_demand = !async_def && s.mixed_iq_cache && s.demand.stream && s.resident_branch.stream &&
+        const bool branch_demand = !full_res && !async_def && s.mixed_iq_cache && s.demand.stream && s.resident_branch.stream &&
                                    (packed_iq2 || s.parallel_mixed(w)) && rows <= 8 && l.dynamic();
-        if (!staged && l.dynamic()) {
+        if (!staged && !full_res && l.dynamic()) {
             if (async_def) {
                 require_cuda(cudaEventRecord(s.demand.ready, stream));
                 require_cuda(cudaStreamWaitEvent(s.demand.stream, s.demand.ready, 0));
@@ -3547,7 +3579,7 @@ struct Split final : Experts {
                 s.load_cache(l, stream);
             }
         }
-        if (t->src[3]) {
+        if (t->src[3] && !s.layer_all_resident(*s.layers[w.index + 1])) {
             auto &next = *s.layers[w.index + 1];
             const bool raw = t->src[3]->type == GGML_TYPE_F32;
             const int raw_stride = raw ? int(t->src[3]->nb[1] / sizeof(float)) : 256;
@@ -3586,6 +3618,11 @@ struct Split final : Experts {
             if (l.gate.is_nvfp4 && l.up.is_nvfp4 && l.down.is_nvfp4) {
                 const bool parallel_res = full_res && s.parallel_nvfp4_resident(w);
                 const bool parallel = s.parallel_mixed(w) || parallel_res;
+                const bool use_det = (s.width % 4) == 0 && (s.inner % 8) == 0 &&
+                    (s.top <= 16) && (size_t(s.top) * size_t(s.inner) * sizeof(__half) <= 32768);
+                const bool use_v4 = use_det && s.top >= 4 && (s.width % 512) == 0 && (s.inner % 16) == 0;
+                const bool nvfp4_hbd = parallel && branch_demand && l.dynamic() && !full_res &&
+                                       active_ids && use_v4 && rows <= 8;
                 if (parallel) {
                     nvfp4_copy_decode_inputs_kernel<<<std::min(32, ((elements >> 2) + 255) / 256), 256, 0, stream>>>(
                         x, s.nvfp4_x_f32.ptr, elements, ids, s.nvfp4_raw_ids.ptr,
@@ -3593,15 +3630,50 @@ struct Split final : Experts {
                     require_cuda(cudaEventRecord(s.resident_branch.ready, stream));
                     stream = s.resident_branch.stream;
                     require_cuda(cudaStreamWaitEvent(stream, s.resident_branch.ready, 0));
-                    if (branch_demand) require_cuda(cudaStreamWaitEvent(stream, s.demand.done, 0));
+                    if (branch_demand && !nvfp4_hbd) require_cuda(cudaStreamWaitEvent(stream, s.demand.done, 0));
                     x = s.nvfp4_x_f32.ptr;
                     ids = s.nvfp4_raw_ids.ptr;
                     weights = s.resident_weights.ptr;
                 }
                 const int *slot_ids = (full_res && l.identity_map) ? ids : active_ids;
-                const bool use_det = (s.width % 4) == 0 && (s.inner % 8) == 0 &&
-                    (s.top <= 16) && (size_t(s.top) * size_t(s.inner) * sizeof(__half) <= 32768);
-                if (use_det && s.top >= 4) {
+                if (nvfp4_hbd) {
+                    const int k_chunks = (s.top + 1) >> 1;
+                    // Phase 1: compute ALL resident hits immediately, overlapped 100% with PCIe Gen5 demand copies + Shared FFN!
+                    launch_pdl(nvfp4_decode_gate_up_v4_kernel, dim3(s.inner / 16, rows * k_chunks), dim3(256),
+                        size_t(s.width) * sizeof(__half), stream,
+                        l.gate.gpu.ptr, l.up.gpu.ptr, l.gate.scale2_gpu.ptr, l.up.scale2_gpu.ptr,
+                        s.width, s.inner, l.gate.t->nb[2], x, ids, slot_ids, s.top, k_chunks,
+                        reinterpret_cast<__half *>(s.mid.ptr), act, l.cache.copies, l.cache.count, 1);
+                    launch_pdl(nvfp4_decode_down_det_kernel, dim3((s.width + 15) / 16, rows), dim3(128),
+                        size_t(s.top) * size_t(s.inner) * sizeof(__half), stream,
+                        l.down.gpu.ptr, l.down.scale2_gpu.ptr, s.inner, s.width, l.down.t->nb[2],
+                        reinterpret_cast<const __half *>(s.mid.ptr), ids, slot_ids, weights, s.top, output, act,
+                        l.cache.copies, l.cache.count, 1);
+                    // Wait for demand.stream copies, then compute ONLY newly-promoted misses (zero-DRAM early exit if 0 misses).
+                    require_cuda(cudaStreamWaitEvent(stream, s.demand.done, 0));
+                    launch_pdl(nvfp4_decode_gate_up_v4_kernel, dim3(s.inner / 16, rows * k_chunks), dim3(256),
+                        size_t(s.width) * sizeof(__half), stream,
+                        l.gate.gpu.ptr, l.up.gpu.ptr, l.gate.scale2_gpu.ptr, l.up.scale2_gpu.ptr,
+                        s.width, s.inner, l.gate.t->nb[2], x, ids, slot_ids, s.top, k_chunks,
+                        reinterpret_cast<__half *>(s.mid.ptr), act, l.cache.copies, l.cache.count, 2);
+                    launch_pdl(nvfp4_decode_down_det_kernel, dim3((s.width + 15) / 16, rows), dim3(128),
+                        size_t(s.top) * size_t(s.inner) * sizeof(__half), stream,
+                        l.down.gpu.ptr, l.down.scale2_gpu.ptr, s.inner, s.width, l.down.t->nb[2],
+                        reinterpret_cast<const __half *>(s.mid.ptr), ids, slot_ids, weights, s.top, output, act,
+                        l.cache.copies, l.cache.count, 2);
+                    require_cuda(cudaPeekAtLastError());
+                    require_cuda(cudaEventRecord(s.resident_branch.done, stream));
+                    return;
+                }
+                if (use_v4) {
+                    const int k_chunks = (s.top + 1) >> 1;
+                    launch_pdl(nvfp4_decode_gate_up_v4_kernel, dim3(s.inner / 16, rows * k_chunks), dim3(256),
+                        size_t(s.width) * sizeof(__half), stream,
+                        l.gate.gpu.ptr, l.up.gpu.ptr, l.gate.scale2_gpu.ptr, l.up.scale2_gpu.ptr,
+                        s.width, s.inner, l.gate.t->nb[2], x, ids, slot_ids, s.top, k_chunks,
+                        reinterpret_cast<__half *>(s.mid.ptr), act,
+                        static_cast<const ExpertTransfer *>(nullptr), static_cast<const int *>(nullptr), 0);
+                } else if (use_det && s.top >= 4) {
                     launch_pdl(nvfp4_decode_gate_up_v3_kernel, dim3((s.inner + 7) / 8, rows * 2), dim3(256),
                         size_t(s.width) * sizeof(__half), stream,
                         l.gate.gpu.ptr, l.up.gpu.ptr, l.gate.scale2_gpu.ptr, l.up.scale2_gpu.ptr,
@@ -3617,10 +3689,11 @@ struct Split final : Experts {
                 if (branch_demand && !parallel)
                     require_cuda(cudaStreamWaitEvent(stream, s.demand.done, 0));
                 if (use_det) {
-                    launch_pdl(nvfp4_decode_down_det_kernel, dim3((s.width + 31) / 32, rows), dim3(256),
+                    launch_pdl(nvfp4_decode_down_det_kernel, dim3((s.width + 15) / 16, rows), dim3(128),
                         size_t(s.top) * size_t(s.inner) * sizeof(__half), stream,
                         l.down.gpu.ptr, l.down.scale2_gpu.ptr, s.inner, s.width, l.down.t->nb[2],
-                        reinterpret_cast<const __half *>(s.mid.ptr), ids, slot_ids, weights, s.top, output, act);
+                        reinterpret_cast<const __half *>(s.mid.ptr), ids, slot_ids, weights, s.top, output, act,
+                        static_cast<const ExpertTransfer *>(nullptr), static_cast<const int *>(nullptr), 0);
                 } else {
                     launch_pdl(nvfp4_decode_down_v2_kernel, dim3((s.width + 31) / 32, count), dim3(256),
                         size_t(s.inner) * sizeof(__half), stream,
@@ -3957,7 +4030,7 @@ struct Split final : Experts {
     }
     bool predicts(int i) const override {
         const int eff_prefetch = shadow_tune_valid ? shadow_tune_ctrl.prefetch_budget : prefetch_budget;
-        return (eff_prefetch > 0 || tunable_graph) && layers.at(i)->dynamic();
+        return (eff_prefetch > 0 || tunable_graph) && layers.at(i)->dynamic() && !layer_all_resident(*layers.at(i));
     }
     bool ranks_predictions(int rows) const override {
         return mixed_iq_cache && (total == 256 || total == 512) && top <= 16 && rows <= 8;
@@ -4014,7 +4087,7 @@ struct Split final : Experts {
     Tensor *stage(ggml_context *c, int i, Tensor *x, Tensor *expert, Tensor *weight,
                   Tensor *active_rows = nullptr) override {
         const int rows = int(x->ne[1]);
-        if (!early_demand || !demand.stream || rows > 8 || !layers.at(i)->dynamic()) return nullptr;
+        if (!early_demand || !demand.stream || rows > 8 || !layers.at(i)->dynamic() || layer_all_resident(*layers.at(i))) return nullptr;
         auto &w = work.try_emplace({i, rows}, Work{this, layers.at(i).get(), rows, i}).first->second;
         Tensor *args[]{ensure_cont(c, x), ensure_cont(c, expert), ensure_cont(c, weight), active_rows};
         auto *t = ggml_custom_4d(c, GGML_TYPE_I32, 1, 1, 1, 1, args, active_rows ? 4 : 3, misplaced, 1, nullptr);
@@ -4042,13 +4115,20 @@ struct Split final : Experts {
         qwenedge_cuda_attach(t, start_gpu, &w, rows < kDualMinPrefillRows && (resident >= total || (rows <= 8 && signal.ptr != nullptr)));
         return t;
     }
-    bool fully_resident() const override { return resident >= total; }
+    bool fully_resident() const override {
+        if (resident >= total) return true;
+        if (layers.empty()) return false;
+        for (const auto &lp : layers) {
+            if (!layer_all_resident(*lp)) return false;
+        }
+        return true;
+    }
     bool supports_shared_join(int rows) const override {
         if (!resident || rows < 1) return false;
         if (rows <= 16)
-            return (resident == total) ||
+            return fully_resident() ||
                    (mixed_iq_cache && mapped_parts.ptr && resident_ids.ptr && signal.ptr);
-        return rows >= kDualMinPrefillRows && (resident == total || supports_staged_prefill());
+        return rows >= kDualMinPrefillRows && (fully_resident() || supports_staged_prefill());
     }
     Tensor *finish_gated(ggml_context *c, Tensor *routed, Tensor *shared, Tensor *gate, Tensor *keep_alive = nullptr,
                          Tensor ** = nullptr) override {
@@ -4130,12 +4210,20 @@ struct Split final : Experts {
         if (!all_vmm || n_dyn == 0 || cur_cap <= 0 || cur_cap >= total) return false;
 
         flush_async_restore();
+        if (nvfp4_model) {
+            nvfp4_x_nib.replace(0);
+            nvfp4_x_sc.replace(0);
+            nvfp4_x_sc2.replace(0);
+            nvfp4_mid_nib.replace(0);
+            nvfp4_mid_sc.replace(0);
+            nvfp4_mid_sc2.replace(0);
+        }
         size_t free_b = 0, total_b = 0;
         if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
             cudaGetLastError();
             return false;
         }
-        const size_t reserve_b = (512ull << 20) + extra_state_bytes;
+        const size_t reserve_b = (192ull << 20) + extra_state_bytes;
         if (free_b <= reserve_b) return false;
         const size_t avail_b = free_b - reserve_b;
 

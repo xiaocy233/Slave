@@ -635,12 +635,23 @@ void Weights::place_tensors(Devices &dev, int gpu_layers, bool cpu_experts, bool
     skipped_mtp_bytes = 0;
     int mtp_slots = 0;
 #ifdef QWENEDGE_HAS_CUDA
-    if (dev.gpu && cpu_experts && !draft && !skip_mtp && architecture.graph == BlockGraph::HyperConnection &&
-        dimensions.mtp_blocks == 1 && dimensions.experts == 256 && dimensions.used == 8) {
-        size_t available = 0, total = 0;
-        ggml_backend_dev_memory(ggml_backend_get_device(dev.fast()), &available, &total);
-        if (total > 0 && total <= (size_t(10) << 30))
-            mtp_slots = 256;
+    if (dev.gpu && !skip_mtp && architecture.graph == BlockGraph::HyperConnection && dimensions.mtp_blocks == 1) {
+        const auto mtp_gate_name = layer_name(dimensions.target_blocks(), "ffn_gate_exps.weight");
+        Tensor *mtp_gate = ggml_get_tensor(directory.get(), mtp_gate_name.c_str());
+        for (const auto &part : parts) {
+            if (!mtp_gate) mtp_gate = ggml_get_tensor(part->directory.get(), mtp_gate_name.c_str());
+        }
+        if (mtp_gate && mtp_gate->type == GGML_TYPE_I8 && dimensions.experts > 0 && dimensions.experts <= 512 &&
+            dimensions.used > 0 && dimensions.used <= 16) {
+            // Releasable/resizable NVFP4 MTP expert cache: starts compact (<=256 slots) so target experts
+            // are never starved during setup, releases to 0 during prefill, and expands up to full residency for decode.
+            mtp_slots = std::min(dimensions.experts, 256);
+        } else if (cpu_experts && !draft && dimensions.experts == 256 && dimensions.used == 8) {
+            size_t available = 0, total = 0;
+            ggml_backend_dev_memory(ggml_backend_get_device(dev.fast()), &available, &total);
+            if (total > 0 && total <= (size_t(10) << 30))
+                mtp_slots = 256;
+        }
     }
 #endif
     const int first = draft && !architecture.feature_draft() ? dimensions.target_blocks() : 0;
@@ -783,9 +794,9 @@ void Weights::place_tensors(Devices &dev, int gpu_layers, bool cpu_experts, bool
             }
             if (!by_name.emplace(name, t).second)
                 throw std::runtime_error("Duplicate tensor " + name);
-            bool host_expert = cpu_experts && architecture.routed && architecture.routed->contains(suffix);
-            // Only target layers have CPU jobs. The trained MTP head has its own graph.
-            host_expert = host_expert && (layer < main_layers || (mtp_slots && layer == main_layers));
+            const bool is_routed = architecture.routed && architecture.routed->contains(suffix);
+            // Only target layers have CPU jobs. The trained MTP head uses DraftExpertCache when mtp_slots > 0.
+            bool host_expert = is_routed && ((cpu_experts && layer < main_layers) || (mtp_slots && layer == main_layers));
             bool gpu = dev.gpu && gpu_layers > 0 && layer >= layers - gpu_layers && !host_expert;
 #ifdef QWENEDGE_HAS_METAL
             if (gpu && !draft && skip_mtp && separate_head && name=="token_embd.weight" &&
@@ -941,10 +952,12 @@ void Weights::place_tensors(Devices &dev, int gpu_layers, bool cpu_experts, bool
                     auto *first = members[0]->tensor;
                     if (first->type == GGML_TYPE_I8 && !architecture.dflash2()) continue;
 #ifdef QWENEDGE_HAS_CUDA
-                    if (architecture.dflash2() && count == 3 && std::string_view(names[0]) == "attn_q.weight" &&
+                    if ((architecture.dflash2() ||
+                         (architecture.graph == BlockGraph::HyperConnection && l >= main_layers)) &&
+                        count == 3 && std::string_view(names[0]) == "attn_q.weight" &&
                         first->type == GGML_TYPE_Q8_0) {
-                        // Keep Q standalone (eligible for dense_draft_i4) and merge [K, V] into one disjoint tensor
-                        // shared by both projections & kv_projections (eligible for dense_int8 with zero alias overlap!).
+                        // Keep Q standalone and merge [K, V] into one disjoint tensor shared by both projections &
+                        // kv_projections so in-place INT8 repacking never aliases across Q and KV (prevents NaN in MtpSeed!).
                         auto *key = members[1]->tensor, *value = members[2]->tensor;
                         auto *kv = ggml_new_tensor_2d(projection_views.get(), key->type, key->ne[0], key->ne[1] + value->ne[1]);
                         if (ggml_backend_buft_get_alloc_size(buft, kv) == ggml_nbytes(kv)) {
@@ -954,7 +967,7 @@ void Weights::place_tensors(Devices &dev, int gpu_layers, bool cpu_experts, bool
                             projections.emplace(value, ProjectionSlice{kv, key->ne[1]});
                             kv_projections.emplace(key, ProjectionSlice{kv, 0});
                             kv_projections.emplace(value, ProjectionSlice{kv, key->ne[1]});
-                            for (int j = 0; j < count; ++j) order.push_back(members[j]);
+                            for (int j = 1; j < count; ++j) order.push_back(members[j]);
                             continue;
                         }
                     }

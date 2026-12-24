@@ -126,9 +126,9 @@ Tensor *Plan::mm(Tensor *w, Tensor *x) {
             return out;
         }
     }
-    const bool disjoint_dflash_kv = model.architecture.dflash2() && w->type == GGML_TYPE_Q8_0 &&
-        !std::string_view(w->name).ends_with(".joined");
-    const bool kv_alias = !disjoint_dflash_kv && !model.kv_projections.empty() &&
+    const bool disjoint_kv = (model.architecture.dflash2() || model.architecture.graph == BlockGraph::HyperConnection) &&
+        w->type == GGML_TYPE_Q8_0 && !std::string_view(w->name).ends_with(".joined");
+    const bool kv_alias = !disjoint_kv && !model.kv_projections.empty() &&
         (model.architecture.feature_draft() || pass == Pass::Inject || pass == Pass::MtpSeed) &&
         (std::string_view(w->name).ends_with(".kv") ||
          std::string_view(w->name).find("attn_q.weight") != std::string_view::npos ||
@@ -249,6 +249,17 @@ Tensor *Plan::mm(Tensor *w, Tensor *x) {
         ggml_backend_sched_set_tensor_backend(sched, out, devices.fast());
         return out;
     }
+    if ((pass == Pass::Prefill || pass == Pass::MtpSeed) && devices.gpu && !mem.host_buffer &&
+        w->type == GGML_TYPE_Q8_0 && model.int8_repacked.count(w->data) == 0 &&
+        w->buffer && !ggml_backend_buffer_is_host(w->buffer) &&
+        ggml_is_matrix(w) && ggml_is_contiguous(w) && (w->ne[0] % 32) == 0 && (w->ne[1] % 4) == 0 &&
+        w->ne[1] <= 16384 && ggml_is_matrix(x) && (x->type == GGML_TYPE_F32 || x->type == GGML_TYPE_F16) &&
+        ggml_is_contiguous(x) && x->ne[1] >= 256 && supports_fp16_prefill_gemm()) {
+        auto *out = dense_q8_prefill_fp16(c, w, x);
+        if (out->view_src) ggml_backend_sched_set_tensor_backend(sched, out->view_src, devices.fast());
+        ggml_backend_sched_set_tensor_backend(sched, out, devices.fast());
+        return out;
+    }
     if (pass == Pass::Prefill && devices.gpu && !mem.host_buffer &&
         w->type == GGML_TYPE_Q6_K &&
         w->buffer && !ggml_backend_buffer_is_host(w->buffer) &&
@@ -267,15 +278,17 @@ Tensor *Plan::mm(Tensor *w, Tensor *x) {
         (pass == Pass::Verify || pass == Pass::MtpFirst || pass == Pass::MtpNext || pass == Pass::MtpSeed ||
          pass == Pass::Propose || pass == Pass::ProposeScored || pass == Pass::Inject) &&
         w->buffer && !ggml_backend_buffer_is_host(w->buffer) && ggml_is_contiguous(w) && ggml_is_matrix(w);
-    if (((canonical && dense_q6_weight(w)) || share_q8) && x->ne[1] <= 8 &&
+    const bool mtp_seed_q8 = share_q8 && pass == Pass::MtpSeed && s.hc > 1 && x->ne[1] <= 32 && w->ne[1] <= 16384;
+    if ((((canonical && dense_q6_weight(w)) || share_q8) && x->ne[1] <= 8 || mtp_seed_q8) &&
         x->type == GGML_TYPE_F32 && ggml_is_matrix(x) && x->nb[1] % sizeof(float) == 0) {
         auto &packed = ggml_q8[x];
         if (!packed) {
             packed = round_quantize(c, x);
             ggml_backend_sched_set_tensor_backend(sched, packed, devices.fast());
         }
-        const bool small_q8 = share_q8 && x->ne[1] >= 2 && x->ne[1] <= 8 &&
-            size_t(x->ne[1]) * size_t(w->ne[0] / 32) * 36 <= 49152 && w->ne[1] <= 16384;
+        const bool small_q8 = (share_q8 && x->ne[1] >= 2 && x->ne[1] <= 8 &&
+            size_t(x->ne[1]) * size_t(w->ne[0] / 32) * 36 <= 49152 && w->ne[1] <= 16384) ||
+            (mtp_seed_q8 && x->ne[1] >= 2);
         auto *out = small_q8 ? dense_q8_rows(c, w, packed) : share_q8 ? round_q8_product(c, w, packed) :
             dense_standard(c, w, packed, pass == Pass::Verify ? active_rows : nullptr);
         ggml_backend_sched_set_tensor_backend(sched, out, devices.fast());

@@ -231,11 +231,17 @@ Tensor *Plan::mtp(Tensor *conditioning) {
         h = ggml_concat(c, h, previous, 1);
     }
     x = norm(x, weight(0, "nextn.enorm.weight"));
-    h = ggml_reshape_3d(c, h, s.hidden, s.hc, n);
-    h = norm(h, ggml_reshape_2d(c, weight(0, "nextn.hnorm.weight"), s.hidden, s.hc));
+    if (s.hc > 1) {
+        if (h->ne[0] != hidden) h = ggml_reshape_2d(c, h, hidden, n);
+        h = norm(h, weight(0, "nextn.hnorm.weight"));
+        h = ggml_reshape_3d(c, h, s.hidden, s.hc, n);
+    } else {
+        h = ggml_reshape_3d(c, h, s.hidden, s.hc, n);
+        h = norm(h, ggml_reshape_2d(c, weight(0, "nextn.hnorm.weight"), s.hidden, s.hc));
+    }
     x = ggml_repeat_4d(c, ggml_reshape_3d(c, x, s.hidden, 1, n), s.hidden, s.hc, n, 1);
     auto *xh = ggml_concat(c, x, h, 0);
-    if (s.hc > 1 && n > 8) {
+    if (s.hc > 1) {
         auto *flat = project(0, "nextn.eh_proj.weight", ggml_reshape_2d(c, xh, 2 * s.hidden, s.hc * n));
         x = ggml_reshape_3d(c, flat, s.hidden, s.hc, n);
     } else {

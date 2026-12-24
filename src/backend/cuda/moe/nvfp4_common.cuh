@@ -167,4 +167,33 @@ __device__ __forceinline__ int nvfp4_swz_u32(int row, int u32_col) {
     return u32_col ^ ((row & 3) << 2);
 }
 
+
+__device__ __forceinline__ float nvfp4_dot_pair32_f16(uint4 nib16, uint16_t sc_pair, const __half2 *__restrict__ x16) {
+    const __half2 sc2 = nvfp4_e4m3x2_to_f16x2(sc_pair);
+    // Group 0 (bytes 0..7 -> nib16.x, nib16.y -> 8 __half2)
+    __half2 acc0 = __float2half2_rn(0.0f);
+    acc0 = __hfma2(nvfp4_e2m1x2_to_f16x2(uint8_t(nib16.x >>  0)), x16[0], acc0);
+    acc0 = __hfma2(nvfp4_e2m1x2_to_f16x2(uint8_t(nib16.x >>  8)), x16[1], acc0);
+    acc0 = __hfma2(nvfp4_e2m1x2_to_f16x2(uint8_t(nib16.x >> 16)), x16[2], acc0);
+    acc0 = __hfma2(nvfp4_e2m1x2_to_f16x2(uint8_t(nib16.x >> 24)), x16[3], acc0);
+    acc0 = __hfma2(nvfp4_e2m1x2_to_f16x2(uint8_t(nib16.y >>  0)), x16[4], acc0);
+    acc0 = __hfma2(nvfp4_e2m1x2_to_f16x2(uint8_t(nib16.y >>  8)), x16[5], acc0);
+    acc0 = __hfma2(nvfp4_e2m1x2_to_f16x2(uint8_t(nib16.y >> 16)), x16[6], acc0);
+    acc0 = __hfma2(nvfp4_e2m1x2_to_f16x2(uint8_t(nib16.y >> 24)), x16[7], acc0);
+    // Group 1 (bytes 8..15 -> nib16.z, nib16.w -> 8 __half2)
+    __half2 acc1 = __float2half2_rn(0.0f);
+    acc1 = __hfma2(nvfp4_e2m1x2_to_f16x2(uint8_t(nib16.z >>  0)), x16[8],  acc1);
+    acc1 = __hfma2(nvfp4_e2m1x2_to_f16x2(uint8_t(nib16.z >>  8)), x16[9],  acc1);
+    acc1 = __hfma2(nvfp4_e2m1x2_to_f16x2(uint8_t(nib16.z >> 16)), x16[10], acc1);
+    acc1 = __hfma2(nvfp4_e2m1x2_to_f16x2(uint8_t(nib16.z >> 24)), x16[11], acc1);
+    acc1 = __hfma2(nvfp4_e2m1x2_to_f16x2(uint8_t(nib16.w >>  0)), x16[12], acc1);
+    acc1 = __hfma2(nvfp4_e2m1x2_to_f16x2(uint8_t(nib16.w >>  8)), x16[13], acc1);
+    acc1 = __hfma2(nvfp4_e2m1x2_to_f16x2(uint8_t(nib16.w >> 16)), x16[14], acc1);
+    acc1 = __hfma2(nvfp4_e2m1x2_to_f16x2(uint8_t(nib16.w >> 24)), x16[15], acc1);
+
+    const float s0 = (__low2float(acc0) + __high2float(acc0)) * __low2float(sc2);
+    const float s1 = (__low2float(acc1) + __high2float(acc1)) * __high2float(sc2);
+    return s0 + s1;
+}
+
 } // namespace qwenedge::native

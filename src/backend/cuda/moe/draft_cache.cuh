@@ -6,27 +6,31 @@
 
 namespace qwenedge::native {
 namespace {
+constexpr int kMaxDraftExperts = 512;
+constexpr int kMaxDraftTop = 16;
+
 struct DraftPlacement {
-    int map[256], owner[256], copy_count, source[8], destination[8];
-    unsigned touched[256], clock;
+    int map[kMaxDraftExperts], owner[kMaxDraftExperts], copy_count;
+    int source[kMaxDraftTop], destination[kMaxDraftTop];
+    unsigned touched[kMaxDraftExperts], clock;
 };
-// Mark all hits before picking a victim so the current eight routes stay resident.
-__global__ void place_draft_routes(DraftPlacement *p, const int *ids, int *mapped, int slots) {
+// Mark all hits before picking a victim so the current routes stay resident.
+__global__ void place_draft_routes(DraftPlacement *p, const int *ids, int *mapped, int slots, int n_experts, int top_k) {
     const int lane = threadIdx.x;
     if (p->clock == ~0u) {
-        for (int j = lane; j < 256; j += 32) p->touched[j] = 0;
+        for (int j = lane; j < n_experts; j += 32) p->touched[j] = 0;
         __syncwarp();
         if (!lane) p->clock = 0;
         __syncwarp();
     }
     if (!lane) { ++p->clock; p->copy_count = 0; }
     __syncwarp();
-    if (lane < 8) {
+    if (lane < top_k) {
         const int slot = p->map[ids[lane]];
         if (slot >= 0) p->touched[slot] = p->clock;
     }
     __syncwarp();
-    for (int i = 0; i < 8; ++i) {
+    for (int i = 0; i < top_k; ++i) {
         const int expert = ids[i];
         int slot = p->map[expert];
         if (slot < 0) {
@@ -78,6 +82,8 @@ struct CachedDraft final : DraftExpertCache {
     std::array<DraftBank, 3> banks{};
     DraftPlacement *state = nullptr;
     int slots = 0;
+    int n_experts = 0;
+    int top_k = 0;
     bool host_pinned = false;
     ~CachedDraft() override {
         if (state) cudaFree(state);
@@ -105,13 +111,17 @@ struct CachedDraft final : DraftExpertCache {
         host_pinned = true;
     }
     int capacity() const override { return slots; }
+    int max_capacity() const override { return n_experts; }
+    size_t expert_bytes() const override {
+        return original[0]->nb[2] + original[1]->nb[2] + original[2]->nb[2];
+    }
     size_t allocated_device_bytes() const override {
         return releasable_bytes() + (state ? sizeof(*state) : 0);
     }
     size_t releasable_bytes() const override { return buffer ? ggml_backend_buffer_get_size(buffer.get()) : 0; }
     void resize(int requested) override {
         if (requested == slots) return;
-        if (requested != 0 && (requested < 8 || requested > 256))
+        if (requested != 0 && (requested < top_k || requested > n_experts))
             throw std::invalid_argument("Invalid MTP cache size");
         buffer.reset();
         arena_.reset();
@@ -119,7 +129,7 @@ struct CachedDraft final : DraftExpertCache {
         for (auto &bank : banks) bank.dest = nullptr;
         slots = 0;
         if (!requested) return;
-        if (requested < 256) ensure_dynamic_backing();
+        if (requested < n_experts) ensure_dynamic_backing();
         arena_ = arena(3 * ggml_tensor_overhead());
         for (size_t i = 0; i < weights.size(); ++i) {
             const auto *t = original[i];
@@ -129,12 +139,12 @@ struct CachedDraft final : DraftExpertCache {
         if (!buffer) throw std::bad_alloc();
         for (size_t i = 0; i < weights.size(); ++i) {
             banks[i].dest = static_cast<uint4 *>(weights[i]->data);
-            if (requested == 256) {
+            if (requested == n_experts) {
                 const void *host = staging[i] ? staging[i] : original[i]->data;
                 ggml_backend_tensor_set(weights[i], host, 0, ggml_nbytes(weights[i]));
             }
         }
-        if (requested < 256) {
+        if (requested < n_experts) {
             DraftPlacement initial{};
             std::memset(initial.map, -1, sizeof(initial.map));
             std::memset(initial.owner, -1, sizeof(initial.owner));
@@ -145,16 +155,17 @@ struct CachedDraft final : DraftExpertCache {
     Tensor *gather(ggml_context *c, Tensor *ids, Tensor *&gate, Tensor *&up, Tensor *&down) override {
         if (!slots) throw std::logic_error("MTP experts are not allocated");
         gate = weights[0]; up = weights[1]; down = weights[2];
-        if (slots == 256) return ids;
-        auto *out = ggml_custom_4d(c, GGML_TYPE_I32, 8, 1, 1, 1, &ids, 1,
+        if (slots == n_experts) return ids;
+        auto *out = ggml_custom_4d(c, GGML_TYPE_I32, top_k, 1, 1, 1, &ids, 1,
             [](Tensor *, int, int, void *) { GGML_ABORT("MTP expert cache requires CUDA"); }, 1, nullptr);
         qwenedge_cuda_attach(out, [](Tensor *t, cudaStream_t stream, void *opaque) {
             auto &cache = *static_cast<CachedDraft *>(opaque);
             place_draft_routes<<<1, 32, 0, stream>>>(cache.state, static_cast<const int *>(t->src[0]->data),
-                                                     static_cast<int *>(t->data), cache.slots);
-            fill_draft_routes<<<dim3(8, 3), 128, 0, stream>>>(cache.state, cache.banks[0], cache.banks[1], cache.banks[2]);
+                                                     static_cast<int *>(t->data), cache.slots,
+                                                     cache.n_experts, cache.top_k);
+            fill_draft_routes<<<dim3(16, 3), 128, 0, stream>>>(cache.state, cache.banks[0], cache.banks[1], cache.banks[2]);
             draft_check(cudaPeekAtLastError());
-        }, this);
+        }, this, /*capturable=*/true);
         return out;
     }
 };
@@ -164,14 +175,20 @@ std::shared_ptr<DraftExpertCache> make_draft_expert_cache(Weights &w, ggml_backe
     cache->backend = gpu;
     const auto &names = *w.architecture.routed;
     const int layer = w.dimensions.target_blocks();
+    const int n_experts = w.dimensions.experts;
+    const int top_k = w.dimensions.used;
+    if (n_experts < 1 || n_experts > kMaxDraftExperts || top_k < 1 || top_k > kMaxDraftTop)
+        throw std::invalid_argument("Unsupported MTP expert count or top_k");
     std::array<Tensor *, 3> raw{w.get(w.layer_name(layer, names.gate)), w.get(w.layer_name(layer, names.up)),
                                 w.get(w.layer_name(layer, names.down))};
     for (auto *t : raw) {
-        if (!ggml_backend_buffer_is_host(t->buffer) || t->ne[2] != 256 || !ggml_is_contiguous(t) || t->nb[2] % 16)
+        if (!ggml_backend_buffer_is_host(t->buffer) || t->ne[2] != n_experts || !ggml_is_contiguous(t) || t->nb[2] % 16)
             throw std::invalid_argument("Unsupported MTP expert cache layout");
     }
+    cache->n_experts = n_experts;
+    cache->top_k = top_k;
     cache->original = raw;
-    cache->resize(slots);
+    cache->resize(std::min(slots, n_experts));
     return cache;
 }
 } // namespace qwenedge::native
