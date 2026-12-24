@@ -5,6 +5,16 @@
 #include "ggml-cuda/common.cuh"
 #include "ggml-cuda/unary.cuh"
 #include <cub/block/block_radix_sort.cuh>
+#include <cstdio>
+#include <cstring>
+#include <memory>
+#include <mutex>
+#include <unordered_map>
+#include <vector>
+#ifdef __linux__
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace qwenedge::native {
 namespace {
@@ -1102,10 +1112,10 @@ ggml_tensor *round_quantize(ggml_context *c, ggml_tensor *x) {
 
 const PleDevMap *ple_direct_register_cuda(const void *host_ptr, size_t total_bytes) {
     if (!host_ptr || total_bytes == 0) return nullptr;
-    int dev = 0, ro_ok = 0;
+    int dev = 0, can_map = 0;
     if (cudaGetDevice(&dev) != cudaSuccess ||
-        cudaDeviceGetAttribute(&ro_ok, cudaDevAttrHostRegisterReadOnlySupported, dev) != cudaSuccess ||
-        !ro_ok) {
+        cudaDeviceGetAttribute(&can_map, cudaDevAttrCanMapHostMemory, dev) != cudaSuccess ||
+        !can_map) {
         cudaGetLastError();
         return nullptr;
     }
@@ -1119,56 +1129,94 @@ const PleDevMap *ple_direct_register_cuda(const void *host_ptr, size_t total_byt
             return std::hash<const void *>{}(k.ptr) ^ (size_t(k.dev) * 2654435761ull);
         }
     };
+    struct OwnedPleMap {
+        PleDevMap map{};
+        std::vector<void *> host_bufs;
+        ~OwnedPleMap() {
+            for (void *p : host_bufs) {
+                if (p) cudaFreeHost(p);
+            }
+        }
+    };
     static std::mutex mu;
-    static std::unordered_map<Key, std::unique_ptr<PleDevMap>, Hash> cache;
+    static std::unordered_map<Key, std::unique_ptr<OwnedPleMap>, Hash> cache;
     std::lock_guard<std::mutex> lock(mu);
     const Key key{dev, host_ptr};
-    if (auto it = cache.find(key); it != cache.end()) return it->second.get();
+    if (auto it = cache.find(key); it != cache.end()) {
+        return it->second ? &it->second->map : nullptr;
+    }
 
-    const long ps = sysconf(_SC_PAGESIZE);
-    if (ps <= 0) return nullptr;
-    const uintptr_t page = uintptr_t(ps);
-    const uintptr_t base_addr = reinterpret_cast<uintptr_t>(host_ptr);
-    const uintptr_t end_addr = base_addr + total_bytes;
-    constexpr uintptr_t kChunkMax = uintptr_t(4) << 30; // 4 GiB per cudaHostRegister span
-
-    auto map = std::make_unique<PleDevMap>();
-    std::vector<std::pair<void *, size_t>> pinned;
-    uintptr_t cur = (base_addr / page) * page;
-    while (cur < end_addr) {
-        if (map->n_chunks >= PleDevMap::kMaxChunks) {
-            for (auto &[p_addr, _] : pinned) cudaHostUnregister(p_addr);
+#ifdef __linux__
+    {
+        FILE *fp = std::fopen("/proc/meminfo", "r");
+        size_t avail_kb = 0, free_kb = 0;
+        if (fp) {
+            char line[256];
+            while (std::fgets(line, sizeof(line), fp)) {
+                unsigned long long v = 0;
+                if (std::sscanf(line, "MemAvailable: %llu kB", &v) == 1) avail_kb = size_t(v);
+                else if (std::sscanf(line, "MemFree: %llu kB", &v) == 1) free_kb = size_t(v);
+            }
+            std::fclose(fp);
+        }
+        const size_t avail_b = std::max(avail_kb, free_kb) * 1024ull;
+        if (avail_b < total_bytes + (16ull << 30)) {
             cache.emplace(key, nullptr);
             return nullptr;
         }
-        uintptr_t nxt = std::min((end_addr + page - 1) / page * page, cur + kChunkMax);
-        void *addr = reinterpret_cast<void *>(cur);
-        const size_t span = size_t(nxt - cur);
-        if (cudaHostRegister(addr, span, cudaHostRegisterMapped | cudaHostRegisterReadOnly) != cudaSuccess) {
+    }
+#endif
+
+    // Copy PLE table into pure anonymous cudaHostAlloc chunks (NEVER call cudaHostRegister
+    // on file-backed GGUF mmap pages). Overlap chunk boundaries by 4096 B (>= max row_bytes 576 B)
+    // so no N-gram row ever straddles a chunk boundary.
+    constexpr size_t kChunkStep = size_t(2) << 30;
+    constexpr size_t kOverlap = 4096;
+    auto entry = std::make_unique<OwnedPleMap>();
+    const char *src_bytes = static_cast<const char *>(host_ptr);
+    size_t cursor = 0;
+    while (cursor < total_bytes) {
+        if (entry->map.n_chunks >= PleDevMap::kMaxChunks) {
+            cache.emplace(key, nullptr);
+            return nullptr;
+        }
+        const size_t lo = (cursor >= kOverlap) ? (cursor - kOverlap) : 0;
+        const size_t hi = std::min(total_bytes, cursor + kChunkStep);
+        const size_t span = hi - lo;
+        void *h_buf = nullptr;
+        if (cudaHostAlloc(&h_buf, span, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess || !h_buf) {
             cudaGetLastError();
-            for (auto &[p_addr, _] : pinned) cudaHostUnregister(p_addr);
             cache.emplace(key, nullptr);
             return nullptr;
         }
         void *dev_ptr = nullptr;
-        if (cudaHostGetDevicePointer(&dev_ptr, addr, 0) != cudaSuccess) {
+        if (cudaHostGetDevicePointer(&dev_ptr, h_buf, 0) != cudaSuccess || !dev_ptr) {
             cudaGetLastError();
-            cudaHostUnregister(addr);
-            for (auto &[p_addr, _] : pinned) cudaHostUnregister(p_addr);
+            cudaFreeHost(h_buf);
             cache.emplace(key, nullptr);
             return nullptr;
         }
-        pinned.emplace_back(addr, span);
-        const int idx = map->n_chunks++;
-        const size_t lo = (cur > base_addr) ? size_t(cur - base_addr) : 0;
-        const size_t hi = std::min(total_bytes, size_t(nxt - base_addr));
-        map->chunk_start[idx] = lo;
-        map->chunk_end[idx] = hi;
-        map->dev_base[idx] = static_cast<const char *>(dev_ptr) + ((base_addr + lo) - cur);
-        cur = nxt;
+        std::memcpy(h_buf, src_bytes + lo, span);
+        entry->host_bufs.push_back(h_buf);
+        const int idx = entry->map.n_chunks++;
+        entry->map.chunk_start[idx] = lo;
+        entry->map.chunk_end[idx] = hi;
+        entry->map.dev_base[idx] = static_cast<const char *>(dev_ptr);
+        cursor = hi;
     }
-    const PleDevMap *ret = map.get();
-    cache.emplace(key, std::move(map));
+#ifdef __linux__
+    {
+        const long ps = sysconf(_SC_PAGESIZE);
+        if (ps > 0 && total_bytes >= size_t(ps) * 2) {
+            const uintptr_t p = uintptr_t(ps);
+            const uintptr_t a = (reinterpret_cast<uintptr_t>(host_ptr) + p - 1) & ~(p - 1);
+            const uintptr_t b = (reinterpret_cast<uintptr_t>(host_ptr) + total_bytes) & ~(p - 1);
+            if (b > a) (void)madvise(reinterpret_cast<void *>(a), size_t(b - a), MADV_DONTNEED);
+        }
+    }
+#endif
+    const PleDevMap *ret = &entry->map;
+    cache.emplace(key, std::move(entry));
     return ret;
 }
 

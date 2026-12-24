@@ -18,27 +18,36 @@
 #else
 #include <unistd.h>
 #ifdef __linux__
+#include <sched.h>
 #include <sys/mman.h>
-#include <sys/syscall.h>
 #endif
 #endif
 
 namespace qwenedge::native {
-class RegisteredWeights {
-    struct Region { uintptr_t first, end; char *device; };
-    struct ArenaSpan { char *host; char *device; size_t bytes; };
-    std::vector<Region> regions;
-    char *arena_base = nullptr;
-    size_t arena_size = 0;
-    std::vector<std::pair<void *, size_t>> arena_reg_chunks;
-    std::unordered_map<const void *, ArenaSpan> arena_map;
 
-    static size_t numa_node_free_bytes(int node) {
+// Pure anonymous DMA-pinned host weight storage using cudaHostAlloc + cudaFreeHost.
+// NEVER calls cudaHostRegister on file-backed mmap pages (which triggers NVIDIA's
+// os_unlock_user_pages -> set_page_dirty_lock -> ext4_set_page_dirty kernel bug on Linux).
+class RegisteredWeights {
+    struct Span {
+        uintptr_t src_begin;
+        uintptr_t src_end;
+        char *host;
+        char *device;
+        size_t bytes;
+    };
+    std::vector<std::pair<void *, size_t>> host_chunks;
+    std::vector<Span> spans;
+    std::unordered_map<const void *, size_t> exact_index;
+    size_t total_pinned_bytes = 0;
+
+    static size_t host_available_bytes(int node) {
 #ifdef __linux__
         std::string path = node >= 0
             ? ("/sys/devices/system/node/node" + std::to_string(node) + "/meminfo")
             : "/proc/meminfo";
         std::ifstream f(path);
+        if (!f.is_open() && node >= 0) f.open("/proc/meminfo");
         std::string line;
         size_t free_kb = 0, avail_kb = 0;
         while (std::getline(f, line)) {
@@ -50,6 +59,7 @@ class RegisteredWeights {
                 avail_kb = std::strtoull(line.c_str() + pos + 13, nullptr, 10);
             }
         }
+        if (avail_kb == 0 && free_kb == 0 && node >= 0) return host_available_bytes(-1);
         return std::max(free_kb, avail_kb) * 1024ull;
 #else
         (void)node;
@@ -57,63 +67,105 @@ class RegisteredWeights {
 #endif
     }
 
+    static void release_source_page_cache(const void *src, size_t bytes) {
+#ifdef __linux__
+        const long ps = sysconf(_SC_PAGESIZE);
+        if (ps <= 0 || !src || bytes < size_t(ps) * 2) return;
+        const uintptr_t p = uintptr_t(ps);
+        const uintptr_t a = (reinterpret_cast<uintptr_t>(src) + p - 1) & ~(p - 1);
+        const uintptr_t b = (reinterpret_cast<uintptr_t>(src) + bytes) & ~(p - 1);
+        if (b > a) (void)madvise(reinterpret_cast<void *>(a), size_t(b - a), MADV_DONTNEED);
+#else
+        (void)src;
+        (void)bytes;
+#endif
+    }
+
   public:
     RegisteredWeights() = default;
     RegisteredWeights(const RegisteredWeights &) = delete;
+    RegisteredWeights &operator=(const RegisteredWeights &) = delete;
     ~RegisteredWeights() {
-        for (const auto &ch : arena_reg_chunks) cudaHostUnregister(ch.first);
-#ifdef __linux__
-        if (arena_base) munmap(arena_base, arena_size);
-#endif
-        for (const auto &r : regions) cudaHostUnregister(reinterpret_cast<void *>(r.first));
+        for (const auto &ch : host_chunks) {
+            if (ch.first) cudaFreeHost(ch.first);
+        }
     }
 
-    // Allocate a NUMA-local 2 MiB THP anonymous pinned arena for host-resident experts when the
-    // GPU's local NUMA node has ample free RAM, eliminating cross-NUMA UPI traffic during PCIe H2D
-    // and local-NUMA CPU expert evaluation. Falls back transparently to mmap ReadOnly pinning.
-    bool pin_numa_arena(const std::vector<std::pair<const void *, size_t>> &tensors,
-                        int gpu_numa_node, unsigned long interleave_nodemask = 0) {
-#ifdef __linux__
-        const bool multi_node = (interleave_nodemask && (interleave_nodemask & (interleave_nodemask - 1)) != 0);
-        if (tensors.empty() || (!multi_node && (gpu_numa_node < 0 || gpu_numa_node >= 64))) return false;
-        size_t total = 0;
-        struct Item { const void *src; size_t bytes; size_t off; };
-        std::vector<Item> items;
+    void pin(const std::vector<std::pair<const void *, size_t>> &tensors,
+             unsigned long interleave_nodemask = 0, int gpu_numa_node = -1) {
+        (void)interleave_nodemask;
+        if (tensors.empty() || !host_chunks.empty()) return;
+
+        int dev_id = 0;
+        int can_map = 0;
+        if (cudaGetDevice(&dev_id) != cudaSuccess ||
+            cudaDeviceGetAttribute(&can_map, cudaDevAttrCanMapHostMemory, dev_id) != cudaSuccess ||
+            !can_map) {
+            cudaGetLastError();
+            return;
+        }
+
+        constexpr size_t kAlign = 256;
+        constexpr size_t kChunkMax = size_t(2) << 30; // 2 GiB per cudaHostAlloc chunk
+        struct PendingItem {
+            const void *src;
+            size_t bytes;
+            size_t chunk_idx;
+            size_t chunk_off;
+        };
+        std::vector<PendingItem> items;
         items.reserve(tensors.size());
-        constexpr size_t kAlign = 4096;
-        constexpr size_t kChunk = size_t(2) << 30;
+        std::vector<size_t> chunk_sizes;
+
+        size_t cur_off = 0;
         for (const auto &[data, bytes] : tensors) {
             if (!data || !bytes) continue;
-            total = (total + kAlign - 1) & ~(kAlign - 1);
-            if (bytes <= kChunk && (total % kChunk) + bytes > kChunk) {
-                total = ((total + kChunk - 1) / kChunk) * kChunk;
+            const size_t aligned_off = (cur_off + kAlign - 1) & ~(kAlign - 1);
+            if (!chunk_sizes.empty() && bytes <= kChunkMax && aligned_off + bytes <= kChunkMax) {
+                items.push_back({data, bytes, chunk_sizes.size() - 1, aligned_off});
+                cur_off = aligned_off + bytes;
+                chunk_sizes.back() = (cur_off + kAlign - 1) & ~(kAlign - 1);
+            } else {
+                const size_t c_size = (bytes + kAlign - 1) & ~(kAlign - 1);
+                chunk_sizes.push_back(c_size);
+                items.push_back({data, bytes, chunk_sizes.size() - 1, 0});
+                cur_off = bytes;
             }
-            items.push_back({data, bytes, total});
-            total += bytes;
         }
-        total = (total + (2ull << 20) - 1) & ~((2ull << 20) - 1);
-        if (total == 0) return false;
-        const size_t free_b = numa_node_free_bytes(multi_node ? -1 : gpu_numa_node);
-        if (free_b < total + (16ull << 30)) return false;
+        if (items.empty()) return;
 
-        void *mem = mmap(nullptr, total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        if (mem == MAP_FAILED) return false;
-#ifdef MADV_HUGEPAGE
-        (void)madvise(mem, total, MADV_HUGEPAGE);
+        size_t total = 0;
+        for (size_t cs : chunk_sizes) total += cs;
+#ifdef __linux__
+        // Require at least 16 GiB safety headroom in host RAM before pinning into DRAM.
+        const size_t avail = host_available_bytes(-1);
+        if (avail < total + (16ull << 30)) return;
+        (void)gpu_numa_node;
+#else
+        (void)gpu_numa_node;
 #endif
-#ifdef __NR_mbind
-        if (multi_node) {
-            unsigned long mask = interleave_nodemask;
-            // MPOL_INTERLEAVE (3): stripe 2 MiB THP pages across all NUMA sockets for 2x DDR5 bandwidth.
-            (void)syscall(__NR_mbind, mem, total, 3, &mask, 64ul, 0u);
-        } else {
-            unsigned long mask = 1ul << gpu_numa_node;
-            // MPOL_BIND (2): bind 2 MiB THP pages strictly to the GPU local NUMA node.
-            (void)syscall(__NR_mbind, mem, total, 2, &mask, 64ul, 0u);
+
+        std::vector<std::pair<void *, size_t>> allocs(chunk_sizes.size(), {nullptr, 0});
+        std::vector<char *> dev_ptrs(chunk_sizes.size(), nullptr);
+        for (size_t ci = 0; ci < chunk_sizes.size(); ++ci) {
+            void *h_ptr = nullptr;
+            if (cudaHostAlloc(&h_ptr, chunk_sizes[ci], cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess || !h_ptr) {
+                cudaGetLastError();
+                for (auto &a : allocs) if (a.first) cudaFreeHost(a.first);
+                return;
+            }
+            char *d_ptr = nullptr;
+            if (cudaHostGetDevicePointer(&d_ptr, h_ptr, 0) != cudaSuccess || !d_ptr) {
+                cudaGetLastError();
+                cudaFreeHost(h_ptr);
+                for (auto &a : allocs) if (a.first) cudaFreeHost(a.first);
+                return;
+            }
+            allocs[ci] = {h_ptr, chunk_sizes[ci]};
+            dev_ptrs[ci] = d_ptr;
         }
-#endif
-        char *base = static_cast<char *>(mem);
-        // Parallel fault + copy from GGUF page cache into local NUMA arena.
+
+        // Parallel copy from GGUF mmap into anonymous cudaHostAlloc buffers, then drop clean file cache.
         {
             const size_t n_thr = std::min<size_t>(16, std::max<size_t>(1, items.size()));
             std::atomic<size_t> next{0};
@@ -124,154 +176,60 @@ class RegisteredWeights {
                     for (;;) {
                         const size_t i = next.fetch_add(1, std::memory_order_relaxed);
                         if (i >= items.size()) break;
-                        std::memcpy(base + items[i].off, items[i].src, items[i].bytes);
+                        const auto &it = items[i];
+                        char *dst = static_cast<char *>(allocs[it.chunk_idx].first) + it.chunk_off;
+                        std::memcpy(dst, it.src, it.bytes);
                     }
                 });
             }
             for (auto &th : ts) th.join();
         }
-        // Register in 2 GiB chunks in parallel (matches cudaHostRegister limit and cuts startup latency).
-        std::vector<std::pair<void *, size_t>> chunks;
-        for (size_t off = 0; off < total; off += kChunk) {
-            chunks.emplace_back(base + off, std::min(kChunk, total - off));
-        }
-        std::vector<char *> chunk_devs(chunks.size(), nullptr);
-        std::atomic<bool> reg_ok{true};
-        {
-            int dev_id = 0;
-            cudaGetDevice(&dev_id);
-            const size_t n_thr = std::min<size_t>(6, chunks.size());
-            std::atomic<size_t> next{0};
-            std::vector<std::thread> ts;
-            ts.reserve(n_thr);
-            for (size_t t = 0; t < n_thr; ++t) {
-                ts.emplace_back([&, dev_id]() {
-                    cudaSetDevice(dev_id);
-                    for (;;) {
-                        const size_t i = next.fetch_add(1, std::memory_order_relaxed);
-                        if (i >= chunks.size()) break;
-                        if (cudaHostRegister(chunks[i].first, chunks[i].second,
-                                             cudaHostRegisterMapped | cudaHostRegisterPortable) != cudaSuccess) {
-                            cudaGetLastError();
-                            reg_ok.store(false, std::memory_order_relaxed);
-                            return;
-                        }
-                        char *alias = nullptr;
-                        if (cudaHostGetDevicePointer(&alias, chunks[i].first, 0) != cudaSuccess) {
-                            cudaGetLastError();
-                            cudaHostUnregister(chunks[i].first);
-                            reg_ok.store(false, std::memory_order_relaxed);
-                            return;
-                        }
-                        chunk_devs[i] = alias;
-                    }
-                });
-            }
-            for (auto &th : ts) th.join();
-        }
-        if (!reg_ok.load()) {
-            for (size_t i = 0; i < chunks.size(); ++i)
-                if (chunk_devs[i]) cudaHostUnregister(chunks[i].first);
-            munmap(mem, total);
-            return false;
-        }
-        arena_base = base;
-        arena_size = total;
-        arena_reg_chunks = std::move(chunks);
-        arena_map.reserve(items.size() * 2);
+
+        host_chunks = std::move(allocs);
+        total_pinned_bytes = total;
+        spans.reserve(items.size());
+        exact_index.reserve(items.size() * 2);
         for (const auto &it : items) {
-            const size_t ci = it.off / kChunk;
-            const size_t in_c = it.off - ci * kChunk;
-            // Only store alias if the tensor lies within a single registered chunk (always true for < 2 GiB tensors).
-            char *dev_ptr = (in_c + it.bytes <= arena_reg_chunks[ci].second) ? (chunk_devs[ci] + in_c) : nullptr;
-            arena_map[it.src] = {base + it.off, dev_ptr, it.bytes};
+            char *h_base = static_cast<char *>(host_chunks[it.chunk_idx].first) + it.chunk_off;
+            char *d_base = dev_ptrs[it.chunk_idx] + it.chunk_off;
+            const uintptr_t sb = reinterpret_cast<uintptr_t>(it.src);
+            const size_t idx = spans.size();
+            spans.push_back({sb, sb + it.bytes, h_base, d_base, it.bytes});
+            exact_index.emplace(it.src, idx);
         }
-        return true;
-#else
-        (void)tensors;
-        (void)gpu_numa_node;
-        return false;
-#endif
     }
 
-    void pin(const std::vector<std::pair<const void *, size_t>> &tensors,
-             unsigned long interleave_nodemask = 0, int gpu_numa_node = -1) {
-        if ((gpu_numa_node >= 0 || interleave_nodemask) &&
-            pin_numa_arena(tensors, gpu_numa_node, interleave_nodemask)) {
-            return;
-        }
-        int supported = 0, device = 0;
-        if (cudaGetDevice(&device) != cudaSuccess ||
-            cudaDeviceGetAttribute(&supported,cudaDevAttrHostRegisterReadOnlySupported,device) != cudaSuccess ||
-            !supported) return;
-#ifdef _WIN32
-        SYSTEM_INFO info;
-        GetSystemInfo(&info);
-        const uintptr_t page = info.dwPageSize;
-#else
-        const long page_size = sysconf(_SC_PAGESIZE);
-        if (page_size <= 0) return;
-        const uintptr_t page = uintptr_t(page_size);
-#endif
-        std::vector<std::pair<uintptr_t, uintptr_t>> ranges;
-        for (const auto &[data,bytes] : tensors) {
-            const auto at = reinterpret_cast<uintptr_t>(data);
-            ranges.emplace_back(at/page*page,(at+bytes+page-1)/page*page);
-        }
-        std::sort(ranges.begin(),ranges.end());
-        regions.reserve(ranges.size());
-        for (size_t k=0; k<ranges.size();) {
-            auto [first,end] = ranges[k++];
-            constexpr uintptr_t kMaxPinSpan = uintptr_t(4) << 30;
-            while (k<ranges.size() && ranges[k].first<=end &&
-                   (std::max(end, ranges[k].second) - first) <= kMaxPinSpan) {
-                end = std::max(end,ranges[k].second);
-                ++k;
-            }
-            void *addr = reinterpret_cast<void *>(first);
-#if defined(__linux__) && defined(__NR_mbind)
-            if (interleave_nodemask && (interleave_nodemask & (interleave_nodemask - 1)) != 0) {
-                unsigned long mask = interleave_nodemask;
-                (void)syscall(__NR_mbind, addr, size_t(end - first), 3, &mask, 64ul, 2u);
-            }
-#else
-            (void)interleave_nodemask;
-#endif
-            if (cudaHostRegister(addr,end-first,cudaHostRegisterMapped|cudaHostRegisterReadOnly) != cudaSuccess) {
-                cudaGetLastError();
-                continue;
-            }
-            char *alias = nullptr;
-            if (cudaHostGetDevicePointer(&alias,addr,0) != cudaSuccess) {
-                cudaGetLastError();
-                cudaHostUnregister(addr);
-                continue;
-            }
-            regions.push_back({first,end,alias});
-        }
-    }
     const char *host_ptr(const void *data, size_t bytes) const {
-        if (!arena_map.empty()) {
-            auto it = arena_map.find(data);
-            if (it != arena_map.end() && bytes <= it->second.bytes) return it->second.host;
-        }
-        return nullptr;
-    }
-    const char *alias(const void *data, size_t bytes) const {
-        if (!arena_map.empty()) {
-            auto it = arena_map.find(data);
-            if (it != arena_map.end() && bytes <= it->second.bytes && it->second.device) return it->second.device;
+        auto it = exact_index.find(data);
+        if (it != exact_index.end() && bytes <= spans[it->second].bytes) {
+            return spans[it->second].host;
         }
         const auto at = reinterpret_cast<uintptr_t>(data);
-        for (const auto &region : regions)
-            if (region.first<=at && at+bytes<=region.end) return region.device+(at-region.first);
+        for (const auto &s : spans) {
+            if (s.src_begin <= at && at + bytes <= s.src_end) {
+                return s.host + (at - s.src_begin);
+            }
+        }
         return nullptr;
     }
+
+    const char *alias(const void *data, size_t bytes) const {
+        auto it = exact_index.find(data);
+        if (it != exact_index.end() && bytes <= spans[it->second].bytes) {
+            return spans[it->second].device;
+        }
+        const auto at = reinterpret_cast<uintptr_t>(data);
+        for (const auto &s : spans) {
+            if (s.src_begin <= at && at + bytes <= s.src_end) {
+                return s.device + (at - s.src_begin);
+            }
+        }
+        return nullptr;
+    }
+
     size_t bytes() const {
-        if (arena_size) return arena_size;
-        size_t total = 0;
-        for (const auto &region : regions) total += region.end-region.first;
-        return total;
+        return total_pinned_bytes;
     }
 };
+
 } // namespace qwenedge::native
