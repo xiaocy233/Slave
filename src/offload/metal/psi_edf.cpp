@@ -119,9 +119,7 @@ void MetalExperts::init_psi_calibrator() noexcept {
     ema_pref_cnt = 2.0f;
 }
 
-void MetalExperts::edf_notify_layer_progress() {}
-void MetalExperts::edf_pause_and_drain() {}
-void MetalExperts::edf_worker_loop() {}
+
 
 void MetalExperts::psi_wait_idle() {
     std::unique_lock lock(psi_mtx);
@@ -145,7 +143,7 @@ void MetalExperts::release_psi_metal() {
     }
 }
 
-void MetalExperts::edf_shutdown() {
+void MetalExperts::psi_shutdown() {
     release_psi_metal();
     if (psi_worker.joinable()) {
         {
@@ -254,7 +252,6 @@ void MetalExperts::psi_eval_token_only_round(std::span<const int> block_tokens, 
     for (int i = 0; i < n; ++i) psi_req_block[i] = block_tokens[i];
     psi_req_live = n;
     psi_req_prev_tok = prev_tok;
-    psi_req_pos = pos;
     for (int k = 0; k < 4; ++k) {
         const int idx = pos - 4 + k;
         psi_req_hist_tail[k] = (idx >= 0 && idx < int(history.size())) ? history[idx] : -1;
@@ -335,7 +332,6 @@ void MetalExperts::psi_launch_async(const Tensor *emb_weight, std::span<const in
     for (int i = 0; i < n; ++i) psi_req_block[i] = live_tokens[i];
     psi_req_live = n;
     psi_req_prev_tok = prev_tok;
-    psi_req_pos = pos;
     for (int k = 0; k < 4; ++k) {
         const int idx = pos - 4 + k;
         psi_req_hist_tail[k] = (idx >= 0 && idx < int(history.size())) ? history[idx] : -1;
@@ -352,7 +348,6 @@ void MetalExperts::psi_launch_async(const Tensor *emb_weight, std::span<const in
         }
         if (sm_psi_metal_submit(psi_metal_eng, n, c_anchor != nullptr,
                                 psi_r_fast.data(), psi_r_slow.data(), psi_m_res.data())) {
-            psi_staged = false;
             psi_pending = false;
             return;
         }
@@ -369,7 +364,6 @@ void MetalExperts::psi_launch_async(const Tensor *emb_weight, std::span<const in
         psi_req_emb = emb_weight;
         for (int zi = 0; zi < 5; ++zi) psi_req_z[zi] = z_ptrs[zi];
         psi_req_c_anc = c_anchor;
-        psi_staged = false;
         psi_pending = true;
     }
     psi_cv.notify_one();
@@ -415,16 +409,6 @@ void MetalExperts::psi_kick_async() {
         }
         return;
     }
-    bool notify = false;
-    {
-        std::lock_guard lock(psi_mtx);
-        if (psi_staged) {
-            psi_staged = false;
-            psi_pending = true;
-            notify = true;
-        }
-    }
-    if (notify) psi_cv.notify_one();
 }
 
 

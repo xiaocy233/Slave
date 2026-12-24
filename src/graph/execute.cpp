@@ -341,8 +341,8 @@ std::vector<int> Plan::run(int pos, int back, std::span<const int> tokens, std::
         ggml_status status;
         if (kick_psi) {
             status = ggml_backend_sched_graph_compute_async(sched, graph);
-            if (kick_psi) split->psi_kick_async();
-            if (status == GGML_STATUS_SUCCESS && !async_seed)
+            split->psi_kick_async();
+            if (status == GGML_STATUS_SUCCESS)
                 ggml_backend_sched_synchronize(sched);
         } else {
             status = async_seed ? ggml_backend_sched_graph_compute_async(sched, graph)

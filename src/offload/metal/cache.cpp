@@ -347,7 +347,7 @@ void MetalExperts::plan_layer_cache(Layer &l, const int *ids, int map_rows, int 
         for (int e : missing) {
             int dst = -1;
             for (int s = 0; s < sp.slots_count; ++s) {
-                if (!pinned[s] && !sp.slot_inflight[s].load(std::memory_order_acquire) && sp.owners[s].layer < 0) { dst = s; break; }
+                if (!pinned[s] && sp.owners[s].layer < 0) { dst = s; break; }
             }
             if (dst < 0) {
                 const bool psi_ok = psi_round_valid.load(std::memory_order_acquire);
@@ -355,7 +355,7 @@ void MetalExperts::plan_layer_cache(Layer &l, const int *ids, int map_rows, int 
                 float best_sc = 1e30f;
                 int best_lu = INT_MAX;
                 for (int s = 0; s < sp.slots_count; ++s) {
-                    if (pinned[s] || sp.slot_inflight[s].load(std::memory_order_acquire)) continue;
+                    if (pinned[s]) continue;
                     const auto ow = sp.owners[s];
                     if (ow.layer < 0) { dst = s; break; }
                     if (ow.layer == forbid_layer) continue;
@@ -420,7 +420,7 @@ void MetalExperts::plan_layer_cache(Layer &l, const int *ids, int map_rows, int 
                 // Fallback if every non-pinned slot was floor-protected (relax floor on demand only)
                 float best_sc = 1e30f;
                 for (int s = 0; s < sp.slots_count; ++s) {
-                    if (pinned[s] || sp.slot_inflight[s].load(std::memory_order_acquire)) continue;
+                    if (pinned[s]) continue;
                     const auto ow = sp.owners[s];
                     const float sc = ow.layer < 0 ? -1.0f : (layers[ow.layer]->lrfu_score[ow.expert] + lrfu_ws * layers[ow.layer]->lrfu_slow[ow.expert] + layers[ow.layer]->lrfu_prior[ow.expert]);
                     if (sc < best_sc) { best_sc = sc; dst = s; }
@@ -1001,13 +1001,13 @@ void MetalExperts::prefetch_for_tokens(std::span<const int> tokens, int max_load
             for (const auto &tr : layers[li_m]->prefetch_transfers)
                 if (tr.slot >= 0 && tr.slot < 4096) pinned[tr.slot] = 1;
         for (int s = 0; s < sp.slots_count; ++s) {
-            if (!pinned[s] && !sp.slot_inflight[s].load(std::memory_order_acquire) && sp.owners[s].layer < 0) { dst = s; break; }
+            if (!pinned[s] && sp.owners[s].layer < 0) { dst = s; break; }
         }
         if (dst < 0) {
             float best_sc = 1e30f;
             int best_lu = INT_MAX;
             for (int s = 0; s < sp.slots_count; ++s) {
-                if (pinned[s] || sp.slot_inflight[s].load(std::memory_order_acquire)) continue;
+                if (pinned[s]) continue;
                 const auto ow = sp.owners[s];
                 if (ow.layer < 0) { dst = s; break; }
                 auto &ol = *layers[ow.layer];
@@ -1163,7 +1163,7 @@ void MetalExperts::warm_free_slots_global(int max_loads) {
 
         int dst = -1;
         for (int s = 0; s < sp.slots_count; ++s) {
-            if (!pinned[s] && !sp.slot_inflight[s].load(std::memory_order_acquire) && sp.owners[s].layer < 0) {
+            if (!pinned[s] && sp.owners[s].layer < 0) {
                 dst = s;
                 break;
             }
@@ -1171,7 +1171,7 @@ void MetalExperts::warm_free_slots_global(int max_loads) {
         if (dst < 0 && !cd.free_only && psi_ok) {
             float best_sc = -0.60f;
             for (int s = 0; s < sp.slots_count; ++s) {
-                if (pinned[s] || sp.slot_inflight[s].load(std::memory_order_acquire)) continue;
+                if (pinned[s]) continue;
                 const auto ow = sp.owners[s];
                 if (ow.layer < 1 || ow.layer >= 40) continue;
                 auto &ol = *layers[ow.layer];
@@ -1311,7 +1311,7 @@ bool MetalExperts::launch_psi_idle_prefetch(int cur_layer) {
     float best_vic_belady = -0.85f;
 
     for (int s = 0; s < sp.slots_count; ++s) {
-        if (pinned[s] || sp.slot_inflight[s].load(std::memory_order_acquire)) continue;
+        if (pinned[s]) continue;
         const auto ow = sp.owners[s];
         if (ow.layer < 0) {
             free_slot = s;
@@ -1438,7 +1438,6 @@ bool MetalExperts::launch_psi_idle_prefetch(int cur_layer) {
         if (ly.is_prefetch_busy()) return false;
         ly.finish_prefetch_gpu_map();
         if (ly.lookup[best_e] >= 0) return false;
-        if (sp.slot_inflight[cand_slot].load(std::memory_order_acquire)) return false;
 
         const auto old = sp.owners[cand_slot];
         if (old.layer >= 0 && layers[old.layer]->is_prefetch_busy()) return false;

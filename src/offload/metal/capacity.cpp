@@ -118,7 +118,6 @@ size_t MetalExperts::decode_expand_budget(size_t extra_state_bytes) const {
 }
 
 bool MetalExperts::expand_for_decode(size_t extra_state_bytes) {
-    edf_pause_and_drain();
     for(auto&sp:slot_pools){sp->recycling.reset(); sp->slot_prob.fill(0); sp->slot_prob_epoch.fill(0);}
     ensure_psi_metal();
 
@@ -483,7 +482,6 @@ bool MetalExperts::expand_for_decode(size_t extra_state_bytes) {
 }
 
 bool MetalExperts::shrink_for_prefill() {
-    edf_pause_and_drain();
     release_psi_metal();
 
     if (pool_resize_failed) throw std::runtime_error("Metal expert pool resize failed; recreate the session");
@@ -540,7 +538,6 @@ bool MetalExperts::shrink_for_prefill() {
 }
 
 int MetalExperts::pause_for_prefill(int trim_slots) {
-    edf_pause_and_drain();
     for(auto&sp:slot_pools){sp->recycling.reset(); sp->slot_prob.fill(0); sp->slot_prob_epoch.fill(0);}
     const int floor = manual_slots ? 32 : base_cap;
     int max_pool_cap = cap;

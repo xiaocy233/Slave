@@ -4,7 +4,7 @@
 //   - Call `observe_prefill_token(pos, tok0, tok1, tok2, top8_l1_39)` during Prefill for EVERY prompt token
 //   - Call `apply_round_boost(pos, block_ids, live, token_history, s_cal_live)` after L0 Psi inference
 //     (and/or after Mid-Flight CPU probe refinement!) to fuse centered log-odds boosts + Online TTT-Bias
-//   - Call `observe_decode_round(pos, block_ids, live, keep, token_history, s_cal_final, top8_l1_39)` after Target Verify
+//   - Call `observe_decode_round_tail(block_ids, live, keep, hist_m1, hist_m2, s_cal_final, top8_l1_39)` after Target Verify
 //
 // Memory footprint:
 //   - Unigram table: 4,096 slots x (8B tag + 2B cnt + 2x39x8B top8 = 634B -> 640B aligned) = 2.50 MiB
@@ -254,121 +254,6 @@ struct CompactAllLayerTokSketch {
         }
     }
 
-    inline void apply_boost(int pos, const int32_t *block_ids, int live,
-                            const std::vector<int32_t> &token_history,
-                            float *s_cal_live,
-                            int l_begin = 0, int l_end = kLayers) const {
-        auto hist_at = [&](int idx) -> int32_t {
-            return (idx >= 0 && idx < int(token_history.size())) ? token_history[idx] : -1;
-        };
-        for (int j = 0; j < live; ++j) {
-            const int32_t tok0 = block_ids[j];
-            const int32_t tok1 = (j >= 1) ? block_ids[j - 1] : hist_at(pos - 1);
-            const int32_t tok2 = (j >= 2) ? block_ids[j - 2] : hist_at(pos + j - 2);
-
-            const uint64_t hv1 = hash1(tok0);
-            const auto &u = uni[hv1 & (kUniSlots - 1)];
-            const bool hit1 = (u.tag == hv1 && u.cnt > 0);
-
-            bool hit2 = false;
-            const NgEntry *bp = nullptr;
-            if (tok1 >= 0) {
-                const uint64_t hv2 = hash2(tok1, tok0);
-                bp = &bi[hv2 & (kBiSlots - 1)];
-                hit2 = (bp->tag == hv2 && bp->cnt > 0);
-            }
-
-            bool hit3 = false;
-            const NgEntry *tp = nullptr;
-            if (tok2 >= 0 && tok1 >= 0) {
-                const uint64_t hv3 = hash3(tok2, tok1, tok0);
-                tp = &tri[hv3 & (kTriSlots - 1)];
-                hit3 = (tp->tag == hv3 && tp->cnt > 0);
-            }
-
-            const float wt2 = hit3 ? 0.35f : 1.0f;
-            const float wt1 = hit3 ? 0.15f : (hit2 ? 0.30f : 1.0f);
-
-            for (int l = l_begin; l < l_end; ++l) {
-                float *row = s_cal_live + (size_t(j) * kLayers + size_t(l)) * kExperts;
-                const float *db_l = db.data() + size_t(l) * kExperts;
-                for (int e = 0; e < kExperts; ++e) row[e] += db_l[e];
-
-                if (!hit1 && !hit2 && !hit3) continue;
-
-                const float ln = float(l) / float(kLayers - 1);
-                const float w1_l = w_uni * (1.15f - 0.60f * ln);
-                const float w2_l = w_bi  * (1.05f - 0.15f * ln);
-                const float w3_l = w_tri;
-
-                float sum_boost = 0.0f;
-                if (hit3) {
-                    const float b3 = w3_l * 1.95f;
-                    for (int k = 0; k < kTopK; ++k) { row[tp->e[l][k]] += b3; sum_boost += b3; }
-                }
-                if (hit2) {
-                    const float b2 = (wt2 * 1.75f) * w2_l;
-                    for (int k = 0; k < kTopK; ++k) { row[bp->e[l][k]] += b2; sum_boost += b2; }
-                }
-                if (hit1) {
-                    if (u.cnt >= 2) {
-                        const float b1 = (wt1 * 0.80f) * w1_l;
-                        for (int k = 0; k < kTopK; ++k) {
-                            row[u.e0[l][k]] += b1;
-                            row[u.e1[l][k]] += b1;
-                            sum_boost += 2.0f * b1;
-                        }
-                    } else {
-                        const float b1 = (wt1 * 1.40f) * w1_l;
-                        for (int k = 0; k < kTopK; ++k) { row[u.e0[l][k]] += b1; sum_boost += b1; }
-                    }
-                }
-                // Center boost per (row, layer) so cross-layer calibration stays pristine!
-                const float mean_b = sum_boost * (1.0f / float(kExperts));
-                for (int e = 0; e < kExperts; ++e) row[e] -= mean_b;
-            }
-        }
-    }
-
-    // Strictly causal post-Verify update: updates Online TTT-Bias (on all verified `live` rows)
-    // and commits accepted `keep` tokens into Unigram/Bigram/Trigram sketch.
-    inline void observe_decode_round(int pos, const int32_t *block_ids, int live, int keep,
-                                     const std::vector<int32_t> &token_history,
-                                     const float *s_cal_final,
-                                     const uint8_t *top8_live_l1_39) {
-        if (live <= 0) return;
-        const float inv_live = 1.0f / float(live);
-        // 1. Online TTT-Bias logistic gradient step (9,984 floats -> < 0.005 ms)
-        if (ttt_eta > 0.0f && s_cal_final) {
-            for (int l = 0; l < kLayers; ++l) {
-                float *db_l = db.data() + size_t(l) * kExperts;
-                float grad[kExperts]{};
-                for (int j = 0; j < live; ++j) {
-                    const float *row = s_cal_final + (size_t(j) * kLayers + size_t(l)) * kExperts;
-                    for (int e = 0; e < kExperts; ++e) {
-                        const float x = std::clamp(row[e], -20.0f, 20.0f);
-                        grad[e] -= 1.0f / (1.0f + std::exp(-x));
-                    }
-                    const uint8_t *t8 = top8_live_l1_39 + (size_t(j) * kLayers + size_t(l)) * kTopK;
-                    for (int k = 0; k < kTopK; ++k) grad[t8[k]] += 1.0f;
-                }
-                for (int e = 0; e < kExperts; ++e) {
-                    db_l[e] = ttt_decay * db_l[e] + ttt_eta * (grad[e] * inv_live);
-                }
-            }
-        }
-        // 2. Online N-gram sketch update on committed rows [0..keep-1]
-        auto hist_at = [&](int idx) -> int32_t {
-            return (idx >= 0 && idx < int(token_history.size())) ? token_history[idx] : -1;
-        };
-        const int n_commit = std::min(keep, live);
-        for (int j = 0; j < n_commit; ++j) {
-            const int32_t tok0 = block_ids[j];
-            const int32_t tok1 = (j >= 1) ? block_ids[j - 1] : hist_at(pos - 1);
-            const int32_t tok2 = (j >= 2) ? block_ids[j - 2] : hist_at(pos + j - 2);
-            insert(tok0, tok1, tok2, top8_live_l1_39 + size_t(j) * kLayers * kTopK);
-        }
-    }
 };
 
 }  // namespace qwenedge::psi_acc

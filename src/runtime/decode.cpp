@@ -179,13 +179,8 @@ void Session::State::decode(Output &output, int output_end, const RoundModes &mo
     const float min_confidence = o.draft_min_p;
     SuffixPolicy suffix_policy;
     native::SpecIoController spec_ctrl;
-    native::PromptSuffixIndex prompt_sidx;
     native::FullSuffixIndex full_sidx;
-    const bool use_full_suf = spec_io_on;
-    if (spec_io_on) {
-        if (use_full_suf) full_sidx.sync(history);
-        else prompt_sidx.build(history);
-    }
+    if (spec_io_on) full_sidx.sync(history);
 #ifdef QWENEDGE_HAS_CUDA
     FullSuffixIndex full_suffix;
     JoinedLiveController live_ctrl;
@@ -226,15 +221,10 @@ void Session::State::decode(Output &output, int output_end, const RoundModes &mo
         const int k = std::min(depth, remaining);
 #else
         const int ceiling = std::min(width, o.context - position - 1);
-        if (spec_io_on) {
-            if (use_full_suf) full_sidx.sync(history);
-            else prompt_sidx.extend(history);
-        }
+        if (spec_io_on) full_sidx.sync(history);
         std::vector<int> continuation;
-        if (use_full_suf && remaining > 0) {
+        if (spec_io_on && remaining > 0) {
             continuation = full_sidx.query(history, ceiling);
-        } else if (spec_io_on && suffix_policy.use(result.rounds) && remaining > 0) {
-            continuation = prompt_sidx.lookup_skip(history, ceiling);
         } else if (dflash_suffix && suffix_policy.use(result.rounds) && remaining > 0) {
             continuation = consensus_suffix(history, ceiling);
         }

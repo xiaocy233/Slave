@@ -340,8 +340,6 @@ struct SlotPool {
     std::vector<SlotOwner> owners;
     std::array<uint8_t, 4096> slot_prob{};
     std::array<int, 4096> slot_prob_epoch{};
-    std::array<std::atomic<uint8_t>, 4096> slot_inflight{};
-    std::array<std::atomic<uint8_t>, 4096> slot_urgent{};
     std::array<float, 4096> slot_belady0{};
     std::array<float, 4096> slot_belady1{};
     std::array<uint64_t, 4096> slot_belady_tag{};
@@ -397,30 +395,6 @@ struct Layer {
     bool prefetch_busy = false;
     std::atomic<bool> prefetch_busy_fast{false};
     sm_expert_job job{};
-
-    void load_expert_v2_part6(ShardFiles &files, int expert, int slot, int part) const {
-        char *dsts[3] = {
-            static_cast<char *>(gate.resident->data) + size_t(slot) * v2_gate_bytes,
-            static_cast<char *>(up.resident->data)   + size_t(slot) * v2_up_bytes,
-            static_cast<char *>(down.resident->data) + size_t(slot) * v2_down_bytes
-        };
-        const size_t lens[3] = { v2_gate_bytes, v2_up_bytes, v2_down_bytes };
-        const size_t offs[3] = {
-            v2_offset + size_t(expert) * v2_stride,
-            v2_offset + size_t(expert) * v2_stride + v2_gate_bytes,
-            v2_offset + size_t(expert) * v2_stride + v2_gate_bytes + v2_up_bytes
-        };
-        const int mat = part / 2;
-        const int sub = part & 1;
-        const size_t h = (lens[mat] / 2) & ~size_t(4095);
-        const size_t len = (sub == 0) ? h : (lens[mat] - h);
-        const size_t sub_off = (sub == 1) ? h : 0;
-        char *dst = dsts[mat] + sub_off;
-        if (((len | reinterpret_cast<uintptr_t>(dst)) & 4095u) == 0) {
-            if (files.read_aligned(v2_shard, offs[mat] + sub_off, dst, len)) return;
-        }
-        if (part == 0) load_expert_v2(files, expert, slot);
-    }
 
     void load_expert_v2(ShardFiles &files, int expert, int slot) const {
         char *g_dst = static_cast<char *>(gate.resident->data) + size_t(slot) * v2_gate_bytes;

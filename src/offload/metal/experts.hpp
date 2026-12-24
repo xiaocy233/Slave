@@ -169,7 +169,6 @@ class MetalExperts final : public Experts {
     static void load_demand_matrix(void *opaque, size_t task);
     static void load_demand_expert_v2(void *opaque, size_t task);
     static void load_demand_expert_v2_part3(void *opaque, size_t task);
-    static void load_demand_expert_v2_part6(void *opaque, size_t task);
 
     struct ScratchLoadCtx {
         MetalExperts &self;
@@ -265,7 +264,7 @@ class MetalExperts final : public Experts {
 
     void coord_loop();
 
-    // PsiBridgeV3 + 3-matrix preemptible EDF prefetcher + S3/Belady state
+    // Psi predictor + online cost-benefit prefetcher + probationary/Belady cache state
     std::unique_ptr<PsiBridgeV3> psi_bridge;
     PsiMetalEngineOpaque *psi_metal_eng = nullptr;
     void ensure_psi_metal();
@@ -277,7 +276,6 @@ class MetalExperts final : public Experts {
     std::vector<uint8_t> pf_chunk_top8; // [ubatch * 39 * 8]
     int pf_chunk_len = 0;
     int32_t pf_prev_tok1 = -1, pf_prev_tok2 = -1;
-    int psi_req_pos = 0;
     std::array<int, 4> psi_req_hist_tail{-1, -1, -1, -1}; // history[pos-4..pos-1]
     bool psi_pf_initialized = false;
     std::vector<uint8_t> psi_cur_routed;
@@ -309,12 +307,10 @@ class MetalExperts final : public Experts {
     }
     std::atomic<bool> psi_round_valid{false};
     std::atomic<uint32_t> psi_round_gen{1};
-    std::atomic<int> cur_verify_layer{-1};
     std::unique_ptr<CpuPool> psi_pool;
     std::thread psi_worker;
     std::mutex psi_mtx;
     std::condition_variable psi_cv;
-    bool psi_staged = false;
     bool psi_pending = false;
     bool psi_busy = false;
     bool psi_stopping = false;
@@ -326,31 +322,7 @@ class MetalExperts final : public Experts {
     const ggml_fp16_t *psi_req_c_anc = nullptr;
     void psi_worker_loop();
     void psi_wait_idle();
-    std::mutex pool_meta_mtx;
-
-    struct EdfItem {
-        int layer = 0;
-        int expert = 0;
-        float score = 0.0f;
-        bool is_inter_round = false;
-        uint8_t dispatched = 0;
-    };
-    std::vector<EdfItem> edf_queue;
-    size_t edf_head = 0;
-    uint64_t edf_epoch = 0;
-    std::mutex edf_mtx;
-    std::condition_variable edf_cv;
-    std::condition_variable edf_idle_cv;
-    std::atomic<bool> edf_abort{false};
-    std::atomic<int> edf_active_workers{0};
-    bool edf_stopping = false;
-    bool edf_started = false;
-    std::array<std::thread, 2> edf_threads;
-
-    void edf_pause_and_drain();
-    void edf_shutdown();
-    void edf_worker_loop();
-    void edf_notify_layer_progress();
+    void psi_shutdown();
 
   public:
     ExpertWorkspace measure_layout(const std::vector<ExpertMatrices> &weights, const MetalSlotLayout &layout,

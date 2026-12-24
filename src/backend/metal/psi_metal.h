@@ -69,7 +69,5 @@ bool sm_psi_metal_submit(PsiMetalEngineOpaque *eng, int n_rows, bool has_c_anc,
                          const float *r_fast_9984, const float *r_slow_9984, const float *m_res_9984);
 bool sm_psi_metal_wait(PsiMetalEngineOpaque *eng);
 bool sm_psi_metal_has_inflight(PsiMetalEngineOpaque *eng);
-bool sm_psi_metal_run(PsiMetalEngineOpaque *eng, int n_rows, bool has_c_anc,
-                      const float *r_fast_9984, const float *r_slow_9984, const float *m_res_9984);
 
 } // namespace qwenedge::native::metal

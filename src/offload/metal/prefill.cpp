@@ -120,7 +120,6 @@ void MetalExperts::stage_loop() {
 }
 
 void MetalExperts::begin_prefill(int total_new_rows) {
-    edf_pause_and_drain();
     psi_round_valid = false;
     for(auto&sp:slot_pools){sp->recycling.reset(); sp->slot_prob.fill(0);}
     end_prefill();

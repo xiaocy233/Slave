@@ -49,11 +49,6 @@ void MetalExperts::load_demand_expert_v2_part3(void *opaque, size_t task) {
     const auto &tr = ctx.layer.demand_transfers[task / 3];
     ctx.layer.load_expert_v2_part(ctx.files, tr.expert, tr.slot, int(task % 3));
 }
-void MetalExperts::load_demand_expert_v2_part6(void *opaque, size_t task) {
-    auto &ctx = *static_cast<DemandLoadCtx *>(opaque);
-    const auto &tr = ctx.layer.demand_transfers[task / 6];
-    ctx.layer.load_expert_v2_part6(ctx.files, tr.expert, tr.slot, int(task % 6));
-}
 
 void MetalExperts::load_scratch_matrix(void *opaque, size_t task) {
     auto &ctx = *static_cast<ScratchLoadCtx *>(opaque);
@@ -286,8 +281,6 @@ void MetalExperts::handle_job(const sm_dispatched_job &dj) {
 
         const bool psi_on = (psi_bridge && psi_bridge->loaded());
         if (psi_on) {
-            cur_verify_layer.store(l.index, std::memory_order_release);
-            edf_notify_layer_progress();
             if (l.index >= 1 && l.index < 40 && !psi_cur_routed.empty()) {
                 const int l0 = l.index - 1;
                 uint8_t *rp = psi_cur_routed.data() + size_t(l0) * 256;
@@ -307,30 +300,12 @@ void MetalExperts::handle_job(const sm_dispatched_job &dj) {
         bool need_prefetch_wait = false;
         int wait_exps[32], wait_slots[32];
         int n_wait_exps = 0;
-        int edf_wait_slots[32], edf_wait_exps[32];
-        int n_edf_wait = 0;
         {
-            std::unique_lock meta_lk(pool_meta_mtx, std::defer_lock);
-            if (false) meta_lk.lock();
             if (l.pool_ref) {
                 SlotPool &sp = *l.pool_ref;
                 for (int j = 0; j < n_assign; ++j) {
-                    const int eid = ids[j];
-                    const int sl = l.lookup[eid];
-                    if (sl >= 0) {
-                        if (sp.slot_prob[sl]) sp.slot_prob[sl] = 0;
-                        if (sp.slot_inflight[sl].load(std::memory_order_acquire)) {
-                            sp.slot_urgent[sl].store(1, std::memory_order_release);
-                            bool dup = false;
-                            for (int wi = 0; wi < n_edf_wait; ++wi)
-                                if (edf_wait_slots[wi] == sl) { dup = true; break; }
-                            if (!dup && n_edf_wait < 32) {
-                                edf_wait_slots[n_edf_wait] = sl;
-                                edf_wait_exps[n_edf_wait] = eid;
-                                ++n_edf_wait;
-                            }
-                        }
-                    }
+                    const int sl = l.lookup[ids[j]];
+                    if (sl >= 0 && sp.slot_prob[sl]) sp.slot_prob[sl] = 0;
                 }
             }
             plan_layer_cache(l, ids, active_map_rows, live, /*predict=*/false,
@@ -387,7 +362,7 @@ void MetalExperts::handle_job(const sm_dispatched_job &dj) {
         }
         const bool next_qsa = (layers.size() % 4 == 0) && (((l.index + 1) % 4) == 3);
         const bool allow_legacy_next = !next_qsa;
-        if (!pref_in_flight && n_edf_wait == 0 && l.demand_transfers.empty()) {
+        if (!pref_in_flight && l.demand_transfers.empty()) {
             last_demand_layer = l.index;
             last_demand_zero = true;
             if (!l.prefetch_transfers.empty())
@@ -418,41 +393,16 @@ void MetalExperts::handle_job(const sm_dispatched_job &dj) {
                 } else {
                     pool.run(ntr * 3, load_demand_matrix, &dctx);
                 }
-                if (psi_on) {
-                    std::lock_guard mlk(pool_meta_mtx);
-                    l.finish_demand_gpu_map();
-                } else {
-                    l.finish_demand_gpu_map();
-                }
+                l.finish_demand_gpu_map();
                 if (l.dynamic_cache) {
                     ema_dem_us += std::chrono::duration<float, std::micro>(
                         std::chrono::steady_clock::now() - t_dem0).count();
                     ema_dem_cnt += float(ntr);
                 }
             }
-            const bool will_wait_pref = (n_edf_wait > 0 && l.pool_ref) || (pref_in_flight && need_prefetch_wait);
+            const bool will_wait_pref = pref_in_flight && need_prefetch_wait;
             const auto t_wait0 = will_wait_pref ? std::chrono::steady_clock::now()
                                                 : std::chrono::steady_clock::time_point{};
-            if (n_edf_wait > 0 && l.pool_ref) {
-                SlotPool &sp = *l.pool_ref;
-                for (int wi = 0; wi < n_edf_wait; ++wi) {
-                    const int sl = edf_wait_slots[wi];
-                    while (sp.slot_inflight[sl].load(std::memory_order_acquire)) {
-#if defined(__aarch64__)
-                        asm volatile("yield" ::: "memory");
-#else
-                        std::this_thread::yield();
-#endif
-                    }
-                }
-                std::lock_guard mlk(pool_meta_mtx);
-                if (l.gpu_lookup) {
-                    for (int wi = 0; wi < n_edf_wait; ++wi) {
-                        if (l.lookup[edf_wait_exps[wi]] == edf_wait_slots[wi])
-                            __atomic_store_n(&l.gpu_lookup[edf_wait_exps[wi]], edf_wait_slots[wi], __ATOMIC_RELEASE);
-                    }
-                }
-            }
             if (pref_in_flight && need_prefetch_wait) {
                 if (l.v2_shard >= 0 && l.gpu_lookup) {
                     for (int wi = 0; wi < n_wait_exps; ++wi) {

@@ -864,11 +864,4 @@ bool sm_psi_metal_has_inflight(PsiMetalEngineOpaque *eng) {
     return eng && eng->inflight_cb != nil;
 }
 
-bool sm_psi_metal_run(PsiMetalEngineOpaque *eng, int n_rows_in, bool has_c_anc,
-                      const float *r_fast_9984, const float *r_slow_9984, const float *m_res_9984) {
-    if (!sm_psi_metal_submit(eng, n_rows_in, has_c_anc, r_fast_9984, r_slow_9984, m_res_9984))
-        return false;
-    return sm_psi_metal_wait(eng);
-}
-
 } // namespace qwenedge::native::metal
