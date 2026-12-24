@@ -1295,8 +1295,6 @@ bool MetalExperts::launch_psi_idle_prefetch(int cur_layer) {
     const int end_l = std::min(int(layers.size()) - 1, std::min(39, cur_layer + 16));
     if (start_l > end_l) return false;
 
-    const bool kv_ovf = kv_overflow_active.load(std::memory_order_relaxed);
-    const float tau_evict_res = kv_ovf ? 0.56f : 0.48f;
     const uint64_t psi_gen_hi = uint64_t(psi_round_gen.load(std::memory_order_relaxed)) << 32;
 
     SlotPool *sp_ptr = layers[start_l]->pool_ref;
@@ -1370,24 +1368,65 @@ bool MetalExperts::launch_psi_idle_prefetch(int cur_layer) {
     const int cand_slot = (free_slot >= 0) ? free_slot : evict_slot;
     if (cand_slot < 0) return false;
     const bool best_is_free = (free_slot >= 0);
-    const float min_pu = best_is_free ? 0.20f : tau_evict_res;
+
+    // Online cost-benefit admission inequality (normalized to single-demand-read equivalents):
+    //   P_hit_cal(c) * (1 + P_fut_4(c)) * deadline_factor(l) > C_io + C_vic(cand_slot)
+    constexpr float kSubMatrices = 3.0f; // gate, up, down sub-block preemption granularity
+    const float t_dem_us = ema_dem_us / std::max(0.5f, ema_dem_cnt);
+    const float t_wait_per_pref = ema_pref_wait_us / std::max(1.0f, ema_pref_cnt);
+    const float io_preempt_cost = ema_urgent_layer_prob / (2.0f * kSubMatrices) +
+                                  std::clamp(t_wait_per_pref / std::max(1.0f, t_dem_us), 0.0f, 0.50f);
+
+    float victim_cost = 0.0f;
+    if (!best_is_free) {
+        const auto vow = sp.owners[cand_slot];
+        if (vow.layer >= 1 && vow.layer < 40 && vow.expert >= 0 && vow.expert < total) {
+            const int vpi = (vow.layer - 1) * 256 + vow.expert;
+            const float p_rem = (vow.layer > cur_layer) ? calibrate_psi_union(psi_p_union[vpi]) : 0.0f;
+            const float p_near = std::max({psi_p_fut[0 * PsiBridgeV3::kOutDim + vpi],
+                                           psi_p_fut[1 * PsiBridgeV3::kOutDim + vpi],
+                                           psi_r_fast[vpi]});
+            victim_cost = p_rem + (1.0f - p_rem) * p_near;
+        }
+    }
+    const float required_cost = io_preempt_cost + victim_cost;
+    const float inv_two_dyn_layers = 1.0f / float(2 * std::max(1, int(layers.size()) - 1));
+    // Exact monotone pre-filter: since 1 + pf4 <= 2 and deadline_factor <= 1, any candidate with
+    // calibrate_psi_union(pu) <= required_cost * 0.5 cannot satisfy net_benefit > 0.
+    const float min_p_hit_lb = 0.5f * required_cost;
+    float pu_lb = 0.0f;
+    {
+        float lo = 0.0f, hi = 1.0f;
+        if (calibrate_psi_union(hi) <= min_p_hit_lb) {
+            return false;
+        }
+        for (int it = 0; it < 10; ++it) {
+            const float mid = 0.5f * (lo + hi);
+            if (calibrate_psi_union(mid) <= min_p_hit_lb) lo = mid;
+            else hi = mid;
+        }
+        pu_lb = lo;
+    }
 
     int best_l = -1, best_e = -1;
-    float best_sc = 0.0f;
+    float best_net_benefit = 0.0f;
 
     for (int li = start_l; li <= end_l; ++li) {
         auto &ly = *layers[li];
         if (!ly.dynamic_cache || ly.pool_ref != &sp || ly.is_prefetch_busy()) continue;
-        const float dist_pen = 0.005f * float(li - cur_layer);
+        const float deadline_factor = 1.0f - float(li - start_l) * inv_two_dyn_layers;
+        const float layer_p_hit_lb = 0.5f * (required_cost + best_net_benefit) / std::max(1e-3f, deadline_factor);
         const int base = (li - 1) * 256;
         for (int e = 0; e < total; ++e) {
             if (ly.lookup[e] >= 0) continue;
             const float pu = psi_p_union[base + e];
-            if (pu < min_pu) continue;
-            const float pf1 = psi_p_fut[1 * PsiBridgeV3::kOutDim + base + e];
-            const float sc = pu + 0.22f * pf1 - dist_pen;
-            if (sc > best_sc) {
-                best_sc = sc;
+            if (pu <= pu_lb) continue;
+            const float p_hit = calibrate_psi_union(pu);
+            if (p_hit <= layer_p_hit_lb) continue;
+            const float pf4 = psi_p_fut[1 * PsiBridgeV3::kOutDim + base + e];
+            const float net_benefit = p_hit * (1.0f + pf4) * deadline_factor - required_cost;
+            if (net_benefit > best_net_benefit) {
+                best_net_benefit = net_benefit;
                 best_l = li;
                 best_e = e;
             }
@@ -1450,6 +1489,7 @@ bool MetalExperts::launch_psi_idle_prefetch(int cur_layer) {
             ly.prefetch_transfers.clear();
             return false;
         }
+        ema_pref_cnt += 1.0f;
         return true;
     }
     return false;

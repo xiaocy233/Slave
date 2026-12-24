@@ -325,6 +325,7 @@ MetalExperts::MetalExperts(const Weights &m, ggml_backend_t gpu, int slots, int 
         l->sync_gpu_lookup();
     }
 
+    init_psi_calibrator();
     if (pin_layers >= 0 && prefetch_budget > 0)
         prefetcher = std::make_unique<PrefetchWorker>(shard_files);
     stage_thread = std::thread([this] { stage_loop(); });
@@ -379,6 +380,19 @@ void MetalExperts::reserve_rows(int rows, bool trim) {
 
 void MetalExperts::decode_io(bool enabled) {
     shard_files.decode_io(enabled);
+    if (!psi_io_prior_seeded && total > 0) {
+        int dyn_slots = 0, dyn_cap = 0;
+        for (const auto &lp : layers) {
+            if (lp && lp->dynamic_cache) {
+                dyn_slots += lp->slots_count;
+                dyn_cap += total;
+            }
+        }
+        if (dyn_cap > 0) {
+            ema_urgent_layer_prob = std::clamp(1.0f - float(dyn_slots) / float(dyn_cap), 0.05f, 0.95f);
+        }
+        psi_io_prior_seeded = true;
+    }
     if(enabled && cpu_cap==0){
         for(auto&l:layers)l->finish_prefetch_gpu_map();
         for(auto&ptr:slot_pools){auto&sp=*ptr;sp.recycle_serial=1;

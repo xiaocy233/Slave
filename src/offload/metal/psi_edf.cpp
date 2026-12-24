@@ -52,7 +52,71 @@ bool MetalExperts::load_psi_bridge(const std::string &path) {
     psi_round_valid.store(false, std::memory_order_release);
     psi_round_gen.store(1, std::memory_order_release);
     tok_sketch.reset();
+    init_psi_calibrator();
     return true;
+}
+
+void MetalExperts::rebuild_psi_cal_rates() noexcept {
+    struct Block {
+        float hit;
+        float tot;
+        int l;
+        int r;
+    };
+    Block stk[10];
+    int top_b = 0;
+    for (int b = 0; b < 10; ++b) {
+        stk[top_b++] = {psi_cal_hit[b], psi_cal_tot[b], b, b};
+        while (top_b >= 2 &&
+               stk[top_b - 2].hit * stk[top_b - 1].tot > stk[top_b - 1].hit * stk[top_b - 2].tot) {
+            stk[top_b - 2].hit += stk[top_b - 1].hit;
+            stk[top_b - 2].tot += stk[top_b - 1].tot;
+            stk[top_b - 2].r = stk[top_b - 1].r;
+            --top_b;
+        }
+    }
+    for (int k = 0; k < top_b; ++k) {
+        const float rate = std::clamp(stk[k].hit / std::max(1e-4f, stk[k].tot), 0.0f, 1.0f);
+        for (int b = stk[k].l; b <= stk[k].r; ++b) psi_cal_rate[b] = rate;
+    }
+    float num = 0.0f, den = 0.0f;
+    for (int b = 1; b < 10; ++b) {
+        const float c = (float(b) + 0.5f) * 0.1f;
+        num += psi_cal_hit[b];
+        den += psi_cal_tot[b] * c;
+    }
+    const float alpha_lin = std::clamp(num / std::max(1e-4f, den), 0.10f, 2.00f);
+    for (int b = 0; b < 10; ++b) {
+        const float c = (float(b) + 0.5f) * 0.1f;
+        const float lin = std::clamp(alpha_lin * c, 0.0f, 1.0f);
+        psi_cal_rate[b] = 0.85f * psi_cal_rate[b] + 0.15f * lin;
+    }
+}
+
+void MetalExperts::init_psi_calibrator() noexcept {
+    for (int b = 0; b < 10; ++b) {
+        const float center = (float(b) + 0.5f) * 0.1f;
+        const float prior_rate = 0.50f * center;
+        psi_cal_tot[b] = 6.0f;
+        psi_cal_hit[b] = 6.0f * prior_rate;
+        psi_cal_rate[b] = prior_rate;
+    }
+    psi_cal_armed = false;
+    psi_io_prior_seeded = false;
+    int dyn_slots = 0, dyn_cap = 0;
+    for (const auto &lp : layers) {
+        if (lp && lp->dynamic_cache && total > 0) {
+            dyn_slots += lp->slots_count;
+            dyn_cap += total;
+        }
+    }
+    ema_urgent_layer_prob = (dyn_cap > 0)
+        ? std::clamp(1.0f - float(dyn_slots) / float(dyn_cap), 0.05f, 0.95f)
+        : 0.50f;
+    ema_dem_us = 500.0f;
+    ema_dem_cnt = 1.0f;
+    ema_pref_wait_us = 0.0f;
+    ema_pref_cnt = 2.0f;
 }
 
 void MetalExperts::edf_notify_layer_progress() {}
@@ -225,6 +289,7 @@ void MetalExperts::psi_eval_token_only_round(std::span<const int> block_tokens, 
         }
         vst1q_f32(psi_p_union.data() + i, vsubq_f32(v_one, p_not));
     }
+    psi_cal_armed = false;
     std::fill(psi_cur_routed.begin(), psi_cur_routed.end(), 0);
     psi_round_gen.fetch_add(1, std::memory_order_acq_rel);
     psi_round_valid.store(true, std::memory_order_release);
@@ -264,6 +329,7 @@ void MetalExperts::psi_launch_async(const Tensor *emb_weight, std::span<const in
         for (int e = 0; e < PsiBridgeV3::kExperts; ++e)
             dst[e] = (ly.lookup[e] >= 0) ? 1.0f : 0.0f;
     }
+    psi_cal_armed = true;
 
     const int n = std::min<int>(int(live_tokens.size()), PsiBridgeV3::kMaxRows);
     for (int i = 0; i < n; ++i) psi_req_block[i] = live_tokens[i];
@@ -315,6 +381,7 @@ void MetalExperts::psi_invalidate_round() {
     }
     psi_wait_idle();
     psi_round_valid.store(false, std::memory_order_release);
+    psi_cal_armed = false;
     psi_req_live = 0;
 }
 
@@ -365,7 +432,33 @@ void MetalExperts::psi_end_round(int keep, std::span<const int> history) {
     if (!psi_bridge || !psi_bridge->loaded()) return;
     if (psi_metal_eng && sm_psi_metal_has_inflight(psi_metal_eng)) sm_psi_metal_wait(psi_metal_eng);
     psi_wait_idle();
-    psi_round_valid.store(false, std::memory_order_release);
+    const bool was_valid = psi_round_valid.exchange(false, std::memory_order_acq_rel);
+    const bool do_cal = was_valid && psi_cal_armed && keep > 0 &&
+                        psi_m_res.size() == PsiBridgeV3::kOutDim &&
+                        psi_p_union.size() == PsiBridgeV3::kOutDim &&
+                        psi_cur_routed.size() == PsiBridgeV3::kOutDim;
+    psi_cal_armed = false;
+    if (do_cal) {
+        int cnt[10]{};
+        int hits[10]{};
+        for (int i = 0; i < PsiBridgeV3::kOutDim; ++i) {
+            if (psi_m_res[i] >= 0.5f) continue;
+            const float pu = psi_p_union[i];
+            if (!(pu >= 0.0f)) continue;
+            const int b = std::clamp(int(pu * 10.0f), 0, 9);
+            ++cnt[b];
+            hits[b] += int(psi_cur_routed[i] != 0);
+        }
+        constexpr float kCalDecay = 0.95f;
+        for (int b = 0; b < 10; ++b) {
+            if (cnt[b] <= 0) continue;
+            const float w = std::min(float(cnt[b]), 32.0f);
+            const float r_obs = float(hits[b]) / float(cnt[b]);
+            psi_cal_tot[b] = kCalDecay * psi_cal_tot[b] + w;
+            psi_cal_hit[b] = kCalDecay * psi_cal_hit[b] + w * r_obs;
+        }
+        rebuild_psi_cal_rates();
+    }
     (void)history;
     if (keep > 0 && psi_req_live > 0 && !psi_s_final.empty()) {
         tok_sketch.observe_decode_round_tail(psi_req_block.data(), psi_req_live, keep,

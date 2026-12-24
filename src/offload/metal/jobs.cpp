@@ -188,6 +188,7 @@ void MetalExperts::launch_pending_preattn(int forbid_layer, bool zero_demand) {
         for (const auto &tr : l.prefetch_transfers) {
             if (l.pa_last_cnt < 4) l.pa_last_exps[l.pa_last_cnt++] = tr.expert;
         }
+        ema_pref_cnt += float(l.prefetch_transfers.size());
         prefetcher->submit(l);
     } else if (psi_bridge && psi_bridge->loaded() && prefetcher->is_idle()) {
         launch_psi_idle_prefetch(l.index);
@@ -373,6 +374,17 @@ void MetalExperts::handle_job(const sm_dispatched_job &dj) {
 
         // On 3:1 GDN:QSA hybrid models, skip legacy unaligned prefetch directly before QSA layers
         // so background expert reads do not contend with synchronous QSA KV SSD reads.
+        if (l.dynamic_cache) {
+            const bool qsa_kv_io = kv_overflow_active.load(std::memory_order_relaxed) &&
+                                   (layers.size() % 4 == 0) && ((l.index % 4) == 3);
+            const float urgent_obs = (!l.demand_transfers.empty() || qsa_kv_io) ? 1.0f : 0.0f;
+            ema_urgent_layer_prob = 0.994f * ema_urgent_layer_prob + 0.006f * urgent_obs;
+            constexpr float kIoDecay = 0.992f;
+            ema_dem_us *= kIoDecay;
+            ema_dem_cnt *= kIoDecay;
+            ema_pref_wait_us *= kIoDecay;
+            ema_pref_cnt *= kIoDecay;
+        }
         const bool next_qsa = (layers.size() % 4 == 0) && (((l.index + 1) % 4) == 3);
         const bool allow_legacy_next = !next_qsa;
         if (!pref_in_flight && n_edf_wait == 0 && l.demand_transfers.empty()) {
@@ -394,6 +406,7 @@ void MetalExperts::handle_job(const sm_dispatched_job &dj) {
         } else {
             bool had_dem = !l.demand_transfers.empty();
             if (had_dem) {
+                const auto t_dem0 = std::chrono::steady_clock::now();
                 NvmeUrgentGuard urgent_guard;
                 const size_t ntr = l.demand_transfers.size();
                 DemandLoadCtx dctx{shard_files, l};
@@ -411,7 +424,15 @@ void MetalExperts::handle_job(const sm_dispatched_job &dj) {
                 } else {
                     l.finish_demand_gpu_map();
                 }
+                if (l.dynamic_cache) {
+                    ema_dem_us += std::chrono::duration<float, std::micro>(
+                        std::chrono::steady_clock::now() - t_dem0).count();
+                    ema_dem_cnt += float(ntr);
+                }
             }
+            const bool will_wait_pref = (n_edf_wait > 0 && l.pool_ref) || (pref_in_flight && need_prefetch_wait);
+            const auto t_wait0 = will_wait_pref ? std::chrono::steady_clock::now()
+                                                : std::chrono::steady_clock::time_point{};
             if (n_edf_wait > 0 && l.pool_ref) {
                 SlotPool &sp = *l.pool_ref;
                 for (int wi = 0; wi < n_edf_wait; ++wi) {
@@ -453,6 +474,10 @@ void MetalExperts::handle_job(const sm_dispatched_job &dj) {
                 }
             } else if (!pref_in_flight && !l.prefetch_transfers.empty()) {
                 l.finish_prefetch_gpu_map();
+            }
+            if (will_wait_pref && l.dynamic_cache) {
+                ema_pref_wait_us += std::chrono::duration<float, std::micro>(
+                    std::chrono::steady_clock::now() - t_wait0).count();
             }
             sm_storage_signal_done(storage.get(), dj.seq);
             if (l.index == int(layers.size()) - 1) {

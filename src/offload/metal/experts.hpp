@@ -281,6 +281,32 @@ class MetalExperts final : public Experts {
     std::array<int, 4> psi_req_hist_tail{-1, -1, -1, -1}; // history[pos-4..pos-1]
     bool psi_pf_initialized = false;
     std::vector<uint8_t> psi_cur_routed;
+    std::array<float, 10> psi_cal_hit{};
+    std::array<float, 10> psi_cal_tot{};
+    std::array<float, 10> psi_cal_rate{};
+    bool psi_cal_armed = false;
+    bool psi_io_prior_seeded = false;
+    float ema_urgent_layer_prob = 0.50f;
+    float ema_dem_us = 500.0f;
+    float ema_dem_cnt = 1.0f;
+    float ema_pref_wait_us = 0.0f;
+    float ema_pref_cnt = 2.0f;
+    void init_psi_calibrator() noexcept;
+    void rebuild_psi_cal_rates() noexcept;
+    inline float calibrate_psi_union(float pu) const noexcept {
+        if (!(pu > 0.0f)) return 0.0f;
+        if (pu < 0.05f) return (pu * 20.0f) * psi_cal_rate[0];
+        if (pu >= 0.95f) {
+            const float u = pu < 1.0f ? pu : 1.0f;
+            const float slope = psi_cal_rate[9] - psi_cal_rate[8];
+            const float v = psi_cal_rate[9] + (u - 0.95f) * 10.0f * slope;
+            return v < 1.0f ? v : 1.0f;
+        }
+        const float x = pu * 10.0f - 0.5f;
+        const int b = x < 0.0f ? 0 : (x > 8.0f ? 8 : int(x));
+        const float frac = x - float(b);
+        return psi_cal_rate[b] + frac * (psi_cal_rate[b + 1] - psi_cal_rate[b]);
+    }
     std::atomic<bool> psi_round_valid{false};
     std::atomic<uint32_t> psi_round_gen{1};
     std::atomic<int> cur_verify_layer{-1};
